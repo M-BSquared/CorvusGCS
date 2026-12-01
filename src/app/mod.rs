@@ -319,8 +319,7 @@ impl App {
             self.panel.console_line(&level, &text);
         }
         for (name, level, text) in out.notices {
-            self.board.add_local(level, &format!("{name}: {text}"), now);
-            self.board.toast(level, &text, &name, "", now);
+            self.board.plugin_notice(&name, level, &text, now);
         }
         for (conn, reattach, existing_only) in out.terminals {
             self.panel.open_terminal_window(ctx, &conn, reattach, existing_only);

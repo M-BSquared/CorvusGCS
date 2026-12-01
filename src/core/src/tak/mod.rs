@@ -4,7 +4,8 @@
 //! The module speaks Cursor on Target ([`cot`]) over UDP multicast, UDP, TCP and
 //! TLS ([`service`]): it listens for the contacts and markers of the others,
 //! keeps them for the map, and, when the operator allows it, shares the
-//! aircraft as a friendly unmanned aircraft and sends markers and chat.
+//! aircraft as a friendly unmanned aircraft and sends markers, routes,
+//! circles, polygons, rectangles and chat.
 //!
 //! It lives in the core and not in the plugin so that it has the lifecycle
 //! every socket here has (started in `start`, joined in `stop`), runs without a
@@ -76,6 +77,9 @@ impl Module for TakModule {
         reg.post("/api/tak/connection", api_connection);
         reg.post("/api/tak/connection/remove", api_connection_remove);
         reg.post("/api/tak/marker", api_marker);
+        reg.post("/api/tak/route", api_route);
+        reg.post("/api/tak/circle", api_circle);
+        reg.post("/api/tak/shape", api_shape);
         reg.post("/api/tak/chat", api_chat_post);
         reg.post("/api/tak/delete", api_delete);
     }
@@ -144,6 +148,27 @@ fn text(v: Option<&Value>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// The uid of something Corvus itself places: the one in the payload, or
+/// `{settings.uid}.{tag}.{random}` when there is none.
+fn own_uid(p: &Map<String, Value>, own: &str, tag: &str) -> Result<String, &'static str> {
+    match text(p.get("uid")) {
+        Some(u) if u.len() <= 64 && u.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) => Ok(u),
+        Some(_) => Err("uid may hold letters, digits, . - and _ (64 at most)"),
+        None => Ok(format!("{own}.{tag}.{}", cot::random_id())),
+    }
+}
+
+/// One `[lat, lon]` pair of a route's payload, or why it cannot be a vertex.
+fn vertex(v: &Value) -> Result<[f64; 2], &'static str> {
+    const PAIR: &str = "each point is a [lat, lon] pair of two numbers";
+    let a = v.as_array().filter(|a| a.len() == 2).ok_or(PAIR)?;
+    let (lat, lon) = (number(a.first()).ok_or(PAIR)?, number(a.get(1)).ok_or(PAIR)?);
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return Err("lat and lon must be on the globe");
+    }
+    Ok([lat, lon])
 }
 
 /// Where the aircraft is, when it is known.
@@ -278,10 +303,9 @@ fn api_marker(core: &Core, req: &Request) -> Response {
         );
     }
     let settings = svc.settings();
-    let uid = match text(p.get("uid")) {
-        Some(u) if u.len() <= 64 && u.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) => u,
-        Some(_) => return Response::not_ok(400, "uid may hold letters, digits, . - and _ (64 at most)"),
-        None => format!("{}.m.{}", settings.uid, cot::random_id()),
+    let uid = match own_uid(p, &settings.uid, "m") {
+        Ok(u) => u,
+        Err(why) => return Response::not_ok(400, why),
     };
     let stale_s = number(p.get("stale_s"))
         .unwrap_or(MARKER_STALE_S)
@@ -298,6 +322,156 @@ fn api_marker(core: &Core, req: &Request) -> Response {
         stale_s,
         t,
     );
+    match svc.send(&event) {
+        Ok(n) => {
+            svc.record_own_marker(event);
+            Response::json(json!({"ok": true, "uid": uid, "sent_to": n}))
+        }
+        Err(why) => Response::not_ok(409, &why),
+    }
+}
+
+fn api_route(core: &Core, req: &Request) -> Response {
+    let svc = svc!(core);
+    let p = req.payload();
+    let Some(list) = p.get("points").and_then(Value::as_array) else {
+        return Response::not_ok(400, "points is a required array of [lat, lon] pairs");
+    };
+    if !(2..=100).contains(&list.len()) {
+        return Response::not_ok(400, "points needs 2 to 100 vertices");
+    }
+    let mut points = Vec::with_capacity(list.len());
+    for v in list {
+        match vertex(v) {
+            Ok(pt) => points.push(pt),
+            Err(why) => return Response::not_ok(400, why),
+        }
+    }
+    let settings = svc.settings();
+    let uid = match own_uid(p, &settings.uid, "r") {
+        Ok(u) => u,
+        Err(why) => return Response::not_ok(400, why),
+    };
+    let stale_s = number(p.get("stale_s"))
+        .unwrap_or(MARKER_STALE_S)
+        .clamp(10.0, 604_800.0);
+    let t = service::now();
+    let event = cot::route(
+        &uid,
+        &text(p.get("callsign")).unwrap_or_else(|| "Route".into()),
+        &text(p.get("remarks")).unwrap_or_default(),
+        &points,
+        stale_s,
+        t,
+    );
+    match svc.send(&event) {
+        Ok(n) => {
+            svc.record_own_marker(event);
+            Response::json(json!({"ok": true, "uid": uid, "sent_to": n}))
+        }
+        Err(why) => Response::not_ok(409, &why),
+    }
+}
+
+fn api_circle(core: &Core, req: &Request) -> Response {
+    let svc = svc!(core);
+    let p = req.payload();
+    let (Some(lat), Some(lon)) = (number(p.get("lat")), number(p.get("lon"))) else {
+        return Response::not_ok(400, "lat and lon are required numbers");
+    };
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return Response::not_ok(400, "lat and lon must be on the globe");
+    }
+    let Some(radius) = number(p.get("radius")) else {
+        return Response::not_ok(400, "radius is a required number of metres");
+    };
+    if !(1.0..=100_000.0).contains(&radius) {
+        return Response::not_ok(400, "radius is 1 to 100000 metres");
+    }
+    let settings = svc.settings();
+    let uid = match own_uid(p, &settings.uid, "c") {
+        Ok(u) => u,
+        Err(why) => return Response::not_ok(400, why),
+    };
+    let stale_s = number(p.get("stale_s"))
+        .unwrap_or(MARKER_STALE_S)
+        .clamp(10.0, 604_800.0);
+    let t = service::now();
+    let event = cot::circle(
+        &uid,
+        &text(p.get("callsign")).unwrap_or_else(|| "Circle".into()),
+        &text(p.get("remarks")).unwrap_or_default(),
+        lat,
+        lon,
+        radius,
+        stale_s,
+        t,
+    );
+    match svc.send(&event) {
+        Ok(n) => {
+            svc.record_own_marker(event);
+            Response::json(json!({"ok": true, "uid": uid, "sent_to": n}))
+        }
+        Err(why) => Response::not_ok(409, &why),
+    }
+}
+
+fn api_shape(core: &Core, req: &Request) -> Response {
+    let svc = svc!(core);
+    let p = req.payload();
+    let (kind, wanted, count_why) = match text(p.get("kind")).as_deref() {
+        Some("polygon") => ("polygon", (3, 100), "a polygon needs 3 to 100 points"),
+        Some("rectangle") => ("rectangle", (4, 4), "a rectangle needs exactly 4 corners"),
+        _ => return Response::not_ok(400, "kind is polygon or rectangle"),
+    };
+    let Some(list) = p.get("points").and_then(Value::as_array) else {
+        return Response::not_ok(400, "points is a required array of [lat, lon] pairs");
+    };
+    if !(wanted.0..=wanted.1).contains(&list.len()) {
+        return Response::not_ok(400, count_why);
+    }
+    let mut points = Vec::with_capacity(list.len());
+    for v in list {
+        match vertex(v) {
+            Ok(pt) => points.push(pt),
+            Err(why) => return Response::not_ok(400, why),
+        }
+    }
+    let settings = svc.settings();
+    let uid = match own_uid(p, &settings.uid, "s") {
+        Ok(u) => u,
+        Err(why) => return Response::not_ok(400, why),
+    };
+    let stale_s = number(p.get("stale_s"))
+        .unwrap_or(MARKER_STALE_S)
+        .clamp(10.0, 604_800.0);
+    let t = service::now();
+    let callsign = text(p.get("callsign")).unwrap_or_else(|| {
+        if kind == "polygon" {
+            "Polygon".into()
+        } else {
+            "Rectangle".into()
+        }
+    });
+    let event = if kind == "polygon" {
+        cot::polygon(
+            &uid,
+            &callsign,
+            &text(p.get("remarks")).unwrap_or_default(),
+            &points,
+            stale_s,
+            t,
+        )
+    } else {
+        cot::rectangle(
+            &uid,
+            &callsign,
+            &text(p.get("remarks")).unwrap_or_default(),
+            &points,
+            stale_s,
+            t,
+        )
+    };
     match svc.send(&event) {
         Ok(n) => {
             svc.record_own_marker(event);

@@ -134,7 +134,7 @@ pub const PERMISSIONS: [Permission; 18] = [
     Permission {
         id: "tak_read",
         label: "Read TAK contacts and chat",
-        hint: "The people, vehicles and markers heard on the TAK network (ATAK, CivTAK, WinTAK), their chat, and the state of the connections. Other people's positions: off until you allow it.",
+        hint: "The people, vehicles, markers, routes and drawings heard on the TAK network (ATAK, CivTAK, WinTAK), their chat, and the state of the connections. Other people's positions: off until you allow it.",
         writes: false,
         default_on: false,
         default_confirm: false,
@@ -142,7 +142,7 @@ pub const PERMISSIONS: [Permission; 18] = [
     Permission {
         id: "tak_send",
         label: "Send to TAK",
-        hint: "Put markers and chat lines on the TAK network and delete a contact for everybody on it. Whoever is on a switched on connection sees it.",
+        hint: "Put markers, routes, circles, drawings and chat lines on the TAK network and delete a contact for everybody on it. Whoever is on a switched on connection sees it.",
         writes: true,
         default_on: false,
         default_confirm: true,

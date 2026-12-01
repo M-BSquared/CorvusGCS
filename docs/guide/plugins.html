@@ -423,10 +423,17 @@
   A contact is a marker in the TAK colours: blue for friend, red for hostile,
   green for neutral and yellow for unknown, with a symbol for a person, a
   vehicle, an aircraft, a boat or a drone, and a spot marker keeps its own
-  colour. A contact that stopped reporting is dimmed, hidden unless you switch
-  on <strong>Show contacts that stopped reporting</strong> in the plugin's
-  gear, and dropped five minutes after it went stale. Under <strong>On the
-  map</strong> you choose which affiliations and kinds are drawn. The list
+  colour. What arrives from other clients is drawn too: their routes as a line
+  through the route's points, in the contact's colour, their circle drawings as
+  a lightly filled circle, and their other drawings as a closed ring. Each of
+  them still has its marker, is selected by a click, fades when it goes stale,
+  and is taken off every client by <strong>Delete for everyone</strong>. A
+  contact that stopped reporting is dimmed, hidden
+  unless you switch on <strong>Show contacts that stopped reporting</strong>
+  in the plugin's gear, and dropped five minutes after it went stale. Under
+  <strong>On the map</strong> you choose which affiliations and kinds are
+  drawn; the <strong>Routes</strong> and <strong>Drawings</strong> boxes govern
+  the geometry exactly as the other boxes govern the markers. The list
   shows the nearest to the aircraft first with distance and age; a click frames
   one and opens its type, position, height, movement, team and remarks. At most
   1000 contacts are kept.
@@ -437,12 +444,29 @@
   <strong>Share the aircraft's position</strong> sends the aircraft as a
   friendly unmanned aircraft (course, speed, battery and height with it) every
   two seconds to everybody on the connections that are on and allowed to send;
-  ATAK draws it as a drone. <strong>Place a marker</strong> sends a spot marker
-  or a friendly, hostile, neutral or unknown ground marker where you click the
-  map, with a name and remarks. <strong>Delete for everyone</strong> orders
+  ATAK draws it as a drone. What you place with <strong>Place on the map</strong>
+  below goes to the same connections, and the station says how many it reached.
+  <strong>Delete for everyone</strong> orders
   every client to drop a contact. <strong>Chat</strong> reads and writes the
   all-chat line. The height sent is the aircraft's altitude above sea level.
 </p>
+<h3 id="tak-place">Place on the map</h3>
+<p>
+  The TAK view, its own tab with <strong>Own tab</strong> on in its gear or
+  otherwise the card under PLUGINS, has a <strong>Place on the map</strong>
+  toolbox: four buttons choose what you place, and <strong>Name</strong> and
+  <strong>Remarks</strong> go with it.
+</p>
+<dl>
+  <dt>Marker</dt>
+  <dd><strong>Affiliation</strong> picks the colour (Friend, Hostile, Neutral or Unknown) and <strong>Symbol</strong> the figure (Person, Vehicle, Installation, HQ, Fixed wing aircraft, Helicopter, Drone, Ship or Submarine); the group <strong>Point</strong> has no colour and places the plain spot marker instead. Press <strong>Place on the map</strong> and click the map once. <kbd>Esc</kbd> or a right click cancels.</dd>
+  <dt>Route</dt>
+  <dd><strong>Draw</strong> starts the drawing: every click on the map adds a point, and a dashed line joins the points drawn so far. <strong>Undo</strong> drops the last point; <kbd>Esc</kbd> or a right click ends the drawing and keeps the points; <strong>Cancel</strong> clears it. <strong>Send</strong> needs at least two points and sends up to 100 points as a route; the name becomes the route's callsign. A send that is refused keeps the points for another try.</dd>
+  <dt>Circle</dt>
+  <dd>A <strong>Radius</strong> in metres, at most 100 km. One click on the map places the centre and sends the circle. A radius that is not a number greater than 0 warns and sends nothing.</dd>
+  <dt>Drawing</dt>
+  <dd><strong>Kind</strong> picks Polygon or Rectangle. <strong>Draw</strong> works as for the route: every click on the map adds a corner, and a dashed preview closes into a ring from three corners. <strong>Undo</strong> drops the last corner; <kbd>Esc</kbd> or a right click ends the drawing and keeps the corners; <strong>Cancel</strong> clears it. A polygon takes 3 to 100 corners and a rectangle exactly four; a click too many says so and changes nothing. <strong>Send</strong> places it as a closed drawing; the name becomes its callsign, Polygon or Rectangle when the field is empty. A send that is refused keeps the corners, as with a route.</dd>
+</dl>
 <h3 id="tak-entities">Together with Map Entities</h3>
 <p>
   TAK and Map Entities work alone and need neither of the other. If you use
@@ -473,9 +497,10 @@
   The network side is in the core, so an AI client reaches it without this
   window, with three switches of its own (see
   <a href="mcp.html#permissions">What the AI client may do</a>): reading
-  contacts and chat, sending markers and chat and deleting a contact, and
-  setting up connections and sharing. Reading is off until you allow it,
-  because it shows where other people are, and the other two ask you first.
+  contacts and chat, sending markers, routes, circles, drawings and chat, and
+  deleting a contact, and setting up connections and sharing. Reading is off
+  until you allow it, because it shows where other people are, and the other
+  two ask you first.
   With <strong>Let an AI client steer the map layer</strong> on in the plugin's
   gear, and Plugin tools on, it can also frame a contact and choose what the
   map shows.

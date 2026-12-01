@@ -157,6 +157,12 @@ CI has no Python job left (`rust-gui`, `rust-windows`, the three bundle jobs,
 
 ### 0.1 Vehicle and control (`src/core/src/vehicle.rs`)
 
+* P3 The startup dial of the built in default link (`udp:0.0.0.0:14550`) runs
+  even when the autoconnect block is switched off in the settings: with no
+  configured link the core still dials it, so on a shared laptop the window
+  attaches to whatever broadcasts there (seen live by `verify`: an operator's
+  SITL was silently attached and the Home map followed it). `start()` should
+  honour the switch.
 * P3 Two root crate tests in `net::backend` take their port from
   `free_port()` and can collide when run in parallel.
 
@@ -185,6 +191,10 @@ CI has no Python job left (`rust-gui`, `rust-windows`, the three bundle jobs,
 
 ### 0.5 AI and plugins (`src/core/src/plugins/`, `mcp/`)
 
+* P3 The together rigs (`src/plugins/together.rs`) pump against a 10 s wall
+  clock. One full workspace run under heavy load (compile) timed a rig out
+  once; five later runs were green. A CI runner under load can hit the same
+  timeout, so the pump needs slack or the rigs need to run one at a time.
 * P2 See the Rust side of the MCP window (heartbeat, plugin calls) against the
   running interface; test Direct Control (5 Hz, then hold) against a simulated
   vehicle, not only a fake clock.
@@ -215,12 +225,18 @@ CI has no Python job left (`rust-gui`, `rust-windows`, the three bundle jobs,
 ### 0.5a TAK (`src/core/src/tak/`, `plugins/tak/`)
 
 Cursor on Target over UDP multicast, UDP, TCP and TLS, the contacts on the Home
-map, the aircraft as a friendly drone, markers, chat, and the `tak_*` MCP tools
-with their three permissions. Held by `tak_scenarios.rs` (a scripted TAK server
-on loopback) and the unit tests of the codec. Not seen against a real ATAK,
-CivTAK, WinTAK or TAK Server: the XML is what their documentation and traces
-show, nothing more.
+map, the aircraft as a friendly drone, markers, routes, circles, drawings, chat,
+and the `tak_*` MCP tools with their three permissions. Held by `tak_scenarios.rs` (a
+scripted TAK server on loopback) and the unit tests of the codec. Not seen
+against a real ATAK, CivTAK, WinTAK or TAK Server: the XML is what their
+documentation and traces show, nothing more.
 
+* P2 The route (`b-m-r` with its `<link>` points), the circle (`u-d-c-c` with its
+  ellipse), the drawings (`u-d-f`, `u-d-r`) and the palette's marker types follow
+  ATAK's documentation and traces, not a live client: verify that a route, a
+  circle, a polygon and a palette marker sent from Corvus arrive in ATAK, and
+  that a route, a circle and a drawing drawn in ATAK appear as a line, a circle
+  and a ring here, when verifying with the item below.
 * P2 Verify with ATAK or WinTAK on the same Wi-Fi (multicast 239.2.3.1:6969) and
   with a TAK Server or FreeTAKServer over TCP and TLS: that the aircraft shows as
   a drone, that a marker and a chat line sent from Corvus arrive and that the
@@ -233,9 +249,7 @@ show, nothing more.
 * P3 The TAK protocol version 1 (the protobuf framing a server may negotiate) is
   not spoken; a server that insists on it sends bytes that are counted as
   rejected. Streaming CoT XML is what every TAK Server still accepts.
-* P3 Drawings and routes are listed and drawn as one marker at their first
-  point; their shapes (`u-d-*` links, `b-m-r`) are not drawn. Corvus' own mission
-  and geofence are not shared as a route or a shape.
+* P3 Corvus' own mission and geofence are not shared as a route or a shape.
 * P3 The aircraft's height is sent as the altitude above sea level in the height
   above ellipsoid field (the geoid offset, up to about 100 m, is not applied).
 * P3 A connect that is waiting on an unreachable host (3 s) or a DNS answer holds

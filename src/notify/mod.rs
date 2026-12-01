@@ -338,6 +338,19 @@ impl Board {
 
     /// A refused command or an application error; toasted as well.
     pub fn add_local(&mut self, level: &str, message: &str, now: f64) -> u64 {
+        let id = self.add_local_line(level, message);
+        if let Some(n) = self.local.get(&id) {
+            let lvl = n.level().to_string();
+            let msg = n.msg.clone();
+            self.toast(&lvl, &msg, "", "", now);
+        }
+        id
+    }
+
+    /// The line only, without the card that goes with `add_local`: for
+    /// notices whose card carries a title of its own (a plugin's name, not
+    /// the level's generic one).
+    pub fn add_local_line(&mut self, level: &str, message: &str) -> u64 {
         self.next_local += 1;
         let id = self.next_local;
         let msg = if message.is_empty() {
@@ -348,17 +361,23 @@ impl Board {
         let n = Notification {
             local_id: Some(id),
             level: level.into(),
-            msg: msg.clone(),
+            msg,
             meta: local_time(),
             resolved: false,
             event: String::new(),
         };
-        let lvl = n.level().to_string();
         self.local.insert(id, n);
         while self.local.len() > LOCAL_MAX {
             self.local.pop_first();
         }
-        self.toast(&lvl, &msg, "", "", now);
+        id
+    }
+
+    /// A plugin's `notify`: the line on the board carries the plugin's name,
+    /// and the card's title is that name instead of the level's generic one.
+    pub fn plugin_notice(&mut self, name: &str, level: &str, text: &str, now: f64) -> u64 {
+        let id = self.add_local_line(level, &format!("{name}: {text}"));
+        self.toast(level, text, name, "", now);
         id
     }
 
@@ -713,6 +732,28 @@ mod tests {
         let s = b.summary(101.0);
         assert_eq!(s.items.len(), 1);
         assert_eq!(s.items[0].msg, "Arming denied: no GPS");
+    }
+
+    #[test]
+    fn a_plugin_notice_is_one_line_and_one_card() {
+        let mut b = Board::default();
+        b.plugin_notice("TAK", "warning", "A rectangle has four corners.", 0.0);
+        let lines = b.visible(0.0);
+        assert_eq!(lines.len(), 1, "one line on the board");
+        assert_eq!(lines[0].msg, "TAK: A rectangle has four corners.");
+        assert_eq!(b.toasts.len(), 1, "one card, not a second generic one");
+        assert_eq!(
+            (b.toasts[0].title.as_str(), b.toasts[0].text.as_str(), b.toasts[0].level),
+            ("TAK", "A rectangle has four corners.", "warning")
+        );
+    }
+
+    #[test]
+    fn a_plugin_notice_of_info_takes_no_card() {
+        let mut b = Board::default();
+        b.plugin_notice("Probe", "info", "Connected.", 0.0);
+        assert!(b.toasts.is_empty(), "info is not toasted, as ui.js keeps it");
+        assert_eq!(b.visible(10.0)[0].msg, "Probe: Connected.");
     }
 
     #[test]

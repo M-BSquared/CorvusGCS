@@ -346,6 +346,51 @@ fn tak_tools() -> Vec<Tool> {
             &["lat", "lon"],
             Run::Post("/api/tak/marker", Some(|a| pick(a, &["lat", "lon", "callsign", "type", "remarks", "hae", "stale_s", "uid"]))),
             |a| Some(format!("send a TAK marker at {}, {}", fmt(a.get("lat")), fmt(a.get("lon")))), false, false),
+        tool("tak_send_route", "tak_send", "Send a TAK route",
+            "Draw a route on every TAK client that hears a switched on connection that may send: 2 to 100 vertices, each a [lat, lon] pair, in the order to fly them. It stays for stale_s seconds (an hour by default). Returns its uid; send again with the same uid to move it.",
+            obj(json!({
+                "callsign": {"type": "string", "description": "The label ATAK shows"},
+                "remarks": {"type": "string"},
+                "points": {"type": "array", "minItems": 2, "maxItems": 100,
+                    "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}}},
+                "stale_s": {"type": "number", "minimum": 10, "maximum": 604800, "default": 3600},
+                "uid": {"type": "string", "description": "An uid you sent before, to move that route"},
+            })), &["points"],
+            Run::Post("/api/tak/route", Some(|a| pick(a, &["callsign", "remarks", "points", "stale_s", "uid"]))),
+            |a| Some(match a.get("points") {
+                Some(Value::Array(list)) => format!("send a TAK route of {} points", list.len()),
+                _ => "send a TAK route".into(),
+            }), false, false),
+        tool("tak_send_circle", "tak_send", "Send a TAK circle",
+            "Draw a circle on every TAK client that hears a switched on connection that may send: lat and lon its centre, radius its size in metres (1 to 100000). It stays for stale_s seconds (an hour by default). Returns its uid; send again with the same uid to move it.",
+            {
+                let mut p = latlon();
+                p.insert("radius".into(), json!({"type": "number", "minimum": 1, "maximum": 100000, "description": "The circle's size, metres"}));
+                p.insert("callsign".into(), json!({"type": "string", "description": "The label ATAK shows"}));
+                p.insert("remarks".into(), json!({"type": "string"}));
+                p.insert("stale_s".into(), json!({"type": "number", "minimum": 10, "maximum": 604800, "default": 3600}));
+                p.insert("uid".into(), json!({"type": "string", "description": "An uid you sent before, to move that circle"}));
+                p
+            },
+            &["lat", "lon", "radius"],
+            Run::Post("/api/tak/circle", Some(|a| pick(a, &["lat", "lon", "radius", "callsign", "remarks", "stale_s", "uid"]))),
+            |a| Some(format!("send a TAK circle at {}, {}", fmt(a.get("lat")), fmt(a.get("lon")))), false, false),
+        tool("tak_send_shape", "tak_send", "Send a TAK drawing",
+            "Draw a point based drawing on every TAK client that hears a switched on connection that may send: kind polygon takes 3 to 100 vertices, kind rectangle exactly 4 corners, each a [lat, lon] pair, in order, and the client closes the ring. It stays for stale_s seconds (an hour by default). Returns its uid; send again with the same uid to move it.",
+            obj(json!({
+                "kind": {"type": "string", "enum": ["polygon", "rectangle"]},
+                "callsign": {"type": "string", "description": "The label ATAK shows"},
+                "remarks": {"type": "string"},
+                "points": {"type": "array", "minItems": 3, "maxItems": 100,
+                    "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}}},
+                "stale_s": {"type": "number", "minimum": 10, "maximum": 604800, "default": 3600},
+                "uid": {"type": "string", "description": "An uid you sent before, to move that drawing"},
+            })), &["kind", "points"],
+            Run::Post("/api/tak/shape", Some(|a| pick(a, &["kind", "callsign", "remarks", "points", "stale_s", "uid"]))),
+            |a| Some(match a.get("kind") {
+                Some(Value::String(k)) => format!("send a TAK {k} drawing"),
+                _ => "send a TAK drawing".into(),
+            }), false, false),
         tool("tak_send_chat", "tak_send", "Send TAK chat",
             "Write one chat line to everybody on the TAK network (room All Chat Rooms) or to a named room. At most 500 characters.",
             obj(json!({"text": {"type": "string", "maxLength": 500}, "room": {"type": "string"}})), &["text"],

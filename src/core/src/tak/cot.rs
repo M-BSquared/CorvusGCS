@@ -1,7 +1,8 @@
 //! Cursor on Target: the event ATAK, CivTAK, WinTAK, iTAK and a TAK server
 //! exchange, as plain XML. Parsing is bounded and never panics on what a
 //! stranger sends; building makes the handful of events Corvus itself puts on
-//! the network (its own position, a marker, a chat line, a delete).
+//! the network (its own position, a marker, a route, a circle, a polygon or
+//! rectangle drawing, a chat line, a delete).
 
 use serde_json::{json, Value};
 
@@ -46,6 +47,22 @@ fn clip(s: &str, max: usize) -> String {
 
 fn number(s: Option<&str>) -> Option<f64> {
     s.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite())
+}
+
+/// The `[lat, lon]` of a `<link>`'s `point` attribute: ATAK writes comma
+/// separated numbers, some clients space separated, 2 to 5 of them, the first
+/// two latitude and longitude.
+fn link_point(v: &str) -> Option<[f64; 2]> {
+    let nums: Vec<f64> = v
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim().parse::<f64>().ok().filter(|n| n.is_finite()))
+        .collect::<Option<Vec<_>>>()?;
+    if !(2..=5).contains(&nums.len()) {
+        return None;
+    }
+    let (lat, lon) = (nums.first()?, nums.get(1)?);
+    ((-90.0..=90.0).contains(lat) && (-180.0..=180.0).contains(lon)).then_some([*lat, *lon])
 }
 
 // ---- time ---------------------------------------------------------------------
@@ -301,6 +318,35 @@ impl Event {
             .collect()
     }
 
+    /// The vertices of a route, rectangle or freehand line: the `[lat, lon]`
+    /// pairs of its `<link point>` children, in order, at most 128 of them. A
+    /// link without a usable point (a style link, a malformed one) is skipped.
+    pub fn points(&self) -> Vec<[f64; 2]> {
+        const MOST: usize = 128;
+        let mut out = Vec::new();
+        for n in self.detail.iter().filter(|n| n.name == "link") {
+            if out.len() >= MOST {
+                break;
+            }
+            if let Some(p) = n.get("point").and_then(link_point) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// `(major_m, minor_m, angle_deg)` of the `<shape><ellipse/>` a circle
+    /// drawing carries, when its axes and angle say something usable.
+    pub fn ellipse(&self) -> Option<(f64, f64, f64)> {
+        let e = self.part("shape")?.find("ellipse")?;
+        let (major, minor, angle) = (
+            number(e.get("major"))?,
+            number(e.get("minor"))?,
+            number(e.get("angle"))?,
+        );
+        (major > 0.0 && minor > 0.0).then_some((major, minor, angle))
+    }
+
     /// The chat line of a GeoChat event: `(room, sender callsign, text)`.
     pub fn chat(&self) -> Option<(String, String, String)> {
         if !self.kind.starts_with("b-t-f") {
@@ -325,7 +371,7 @@ impl Event {
         let known = |v: f64| (v.is_finite() && v < UNKNOWN).then_some(v);
         let track = self.track();
         let group = self.group();
-        json!({
+        let mut v = json!({
             "uid": self.uid,
             "type": self.kind,
             "how": self.how,
@@ -347,7 +393,17 @@ impl Event {
             "time": format_time(self.time),
             "stale_in_s": (self.stale - now).round(),
             "stale": self.stale <= now,
-        })
+        });
+        if let Some(o) = v.as_object_mut() {
+            let points = self.points();
+            if !points.is_empty() {
+                o.insert("points".into(), json!(points));
+            }
+            if let Some((major, ..)) = self.ellipse() {
+                o.insert("radius_m".into(), major.round().into());
+            }
+        }
+        v
     }
 
     pub fn to_xml(&self) -> String {
@@ -481,6 +537,146 @@ pub fn marker(
         },
         detail,
     }
+}
+
+/// A route with named end points: the vertices as `<link>` children, the
+/// first and the last `b-m-p-w` waypoints and the ones between control
+/// points, which is how ATAK, CivTAK and WinTAK draw one.
+pub fn route(uid: &str, callsign: &str, remarks: &str, points: &[[f64; 2]], stale_s: f64, now: f64) -> Event {
+    let mut detail = vec![Node::new("contact").attr("callsign", clip(callsign, NAME_MAX))];
+    if !remarks.is_empty() {
+        detail.push(Node::new("remarks").with_text(&clip(remarks, TEXT_MAX)));
+    }
+    let last = points.len().saturating_sub(1);
+    for (i, [lat, lon]) in points.iter().enumerate() {
+        let kind = if i == 0 || i == last { "b-m-p-w" } else { "b-m-p-c" };
+        detail.push(
+            Node::new("link")
+                .attr("uid", random_id())
+                .attr("callsign", "")
+                .attr("type", kind)
+                .attr("point", format!("{lat},{lon},0.0"))
+                .attr("remarks", "")
+                .attr("relation", "c"),
+        );
+    }
+    detail.push(
+        Node::new("link_attr")
+            .attr("method", "Flying")
+            .attr("direction", "Infil")
+            .attr("prefix", "CP")
+            .attr("routetype", "Primary")
+            .attr("order", "Ascending Check Points"),
+    );
+    let [lat, lon] = points.first().copied().unwrap_or([0.0, 0.0]);
+    Event {
+        uid: uid.to_string(),
+        kind: "b-m-r".into(),
+        how: "h-g-i-g-o".into(),
+        time: now,
+        start: now,
+        stale: now + stale_s,
+        point: Point {
+            lat,
+            lon,
+            hae: UNKNOWN,
+            ce: UNKNOWN,
+            le: UNKNOWN,
+        },
+        detail,
+    }
+}
+
+/// A circle drawing: the event's point is the centre, the radius an ellipse
+/// with equal axes, per the CoT shape sub schema.
+#[allow(clippy::too_many_arguments)]
+pub fn circle(
+    uid: &str,
+    callsign: &str,
+    remarks: &str,
+    lat: f64,
+    lon: f64,
+    radius_m: f64,
+    stale_s: f64,
+    now: f64,
+) -> Event {
+    let mut detail = vec![
+        Node::new("shape").child(
+            Node::new("ellipse")
+                .attr("major", radius_m.to_string())
+                .attr("minor", radius_m.to_string())
+                .attr("angle", "360"),
+        ),
+        Node::new("contact").attr("callsign", clip(callsign, NAME_MAX)),
+    ];
+    if !remarks.is_empty() {
+        detail.push(Node::new("remarks").with_text(&clip(remarks, TEXT_MAX)));
+    }
+    Event {
+        uid: uid.to_string(),
+        kind: "u-d-c-c".into(),
+        how: "h-g-i-g-o".into(),
+        time: now,
+        start: now,
+        stale: now + stale_s,
+        point: Point {
+            lat,
+            lon,
+            hae: UNKNOWN,
+            ce: UNKNOWN,
+            le: UNKNOWN,
+        },
+        detail,
+    }
+}
+
+/// A point based drawing (a freehand polygon `u-d-f`, a rectangle `u-d-r`):
+/// the vertices as `<link>` children and the first repeated as the last one,
+/// the closed ring ATAK draws.
+fn drawing(kind: &str, uid: &str, callsign: &str, remarks: &str, points: &[[f64; 2]], stale_s: f64, now: f64) -> Event {
+    let mut detail = vec![Node::new("contact").attr("callsign", clip(callsign, NAME_MAX))];
+    if !remarks.is_empty() {
+        detail.push(Node::new("remarks").with_text(&clip(remarks, TEXT_MAX)));
+    }
+    let link = |[lat, lon]: [f64; 2]| {
+        Node::new("link")
+            .attr("point", format!("{lat},{lon},0.0"))
+            .attr("relation", "c")
+    };
+    for p in points {
+        detail.push(link(*p));
+    }
+    if let Some(first) = points.first().copied() {
+        detail.push(link(first));
+    }
+    let [lat, lon] = points.first().copied().unwrap_or([0.0, 0.0]);
+    Event {
+        uid: uid.to_string(),
+        kind: kind.to_string(),
+        how: "h-g-i-g-o".into(),
+        time: now,
+        start: now,
+        stale: now + stale_s,
+        point: Point {
+            lat,
+            lon,
+            hae: UNKNOWN,
+            ce: UNKNOWN,
+            le: UNKNOWN,
+        },
+        detail,
+    }
+}
+
+/// A freehand drawing: a polygon whose ring ATAK closes by repeating the
+/// first vertex as the last link.
+pub fn polygon(uid: &str, callsign: &str, remarks: &str, points: &[[f64; 2]], stale_s: f64, now: f64) -> Event {
+    drawing("u-d-f", uid, callsign, remarks, points, stale_s, now)
+}
+
+/// A rectangle: four corners and the ring closed, as ATAK writes one.
+pub fn rectangle(uid: &str, callsign: &str, remarks: &str, corners: &[[f64; 2]], stale_s: f64, now: f64) -> Event {
+    drawing("u-d-r", uid, callsign, remarks, corners, stale_s, now)
 }
 
 /// A GeoChat line to everybody (`All Chat Rooms`) or to one room.
@@ -619,6 +815,28 @@ mod tests {
 <contact callsign="ALPHA-1" endpoint="*:-1:stcp"/><__group name="Cyan" role="Team Lead"/>
 <status battery="87"/><track course="123.4" speed="1.5"/><remarks>at the gate</remarks></detail></event>"#;
 
+    const ROUTE: &str = r#"<event version="2.0" uid="139A3009-681E-4B1A-8F23-DBB49A2C338D" type="b-m-r" how="h-e"
+ time="2026-01-04T06:48:00.000Z" start="2026-01-04T06:48:00.000Z" stale="2026-01-05T06:48:00.000Z">
+<point lat="38.87481" lon="-77.03521" hae="0.0" ce="9.9" le="9.9"/>
+<detail><contact callsign="Route Alfa"/>
+<link uid="D71306C3" callsign="SP" type="b-m-p-w" point="38.87481,-77.03521" remarks="" relation="c"/>
+<link uid="06BDF9C8" callsign="" type="b-m-p-c" point="38.87482,-77.03522" remarks="" relation="c"/>
+<link uid="A5449578" callsign="VDO" type="b-m-p-w" point="38.87483,-77.03523" remarks="" relation="c"/>
+<link uid="1E7F0C42" callsign="" type="b-m-p-c" point="38.87484 -77.03524 12.5" remarks="" relation="c"/>
+<link type="b-x-KmlStyle" style=";1.0;0;238;0;0;;;;;;;;;;;;;;;;;;;;;;;;"/>
+<link uid="BAD1" type="b-m-p-c" point="not,a,number" remarks="" relation="c"/>
+<link uid="OFF1" type="b-m-p-c" point="91,-77" remarks="" relation="c"/>
+<link uid="ONE1" type="b-m-p-c" point="38.87485" remarks="" relation="c"/>
+<link_attr method="Walking" prefix="CP" direction="Infil" routetype="Primary" order="Ascending Check Points"/>
+<marti/></detail></event>"#;
+
+    const CIRCLE: &str = r#"<event version="2.0" uid="67EBAF59-A216-4B0C-BD24-9AE5EE4D65E6" type="u-d-c-c" how="h-e"
+ time="2026-01-04T06:48:00.000Z" start="2026-01-04T06:48:00.000Z" stale="2026-01-05T06:48:00.000Z">
+<point lat="38.8814" lon="-77.0502" hae="9999999.0" ce="9.9" le="9.9"/>
+<detail><shape><ellipse major="393.14" minor="393.14" angle="360"/></shape>
+<strokeColor value="-48571"/><strokeWeight value="3.0"/><fillColor value="0"/>
+<contact callsign="Shape 324"/><labels_on value="false"/><archive/></detail></event>"#;
+
     #[test]
     fn reads_an_atak_position_report() {
         let now = parse_time("2026-11-17T10:00:10Z").unwrap();
@@ -749,6 +967,159 @@ mod tests {
             vec!["M1".to_string()]
         );
         assert!(back.deletes().is_empty());
+    }
+
+    #[test]
+    fn routes_and_circles_from_the_wire_are_read() {
+        let now = parse_time("2026-01-04T06:48:00Z").unwrap();
+        let e = Event::parse(ROUTE, now).unwrap();
+        assert_eq!(e.classify().class, "route");
+        assert_eq!(e.callsign().as_deref(), Some("Route Alfa"));
+        assert_eq!(
+            e.points(),
+            vec![
+                [38.87481, -77.03521],
+                [38.87482, -77.03522],
+                [38.87483, -77.03523],
+                [38.87484, -77.03524],
+            ]
+        );
+        assert_eq!(e.ellipse(), None);
+        let j = e.to_json(now);
+        assert_eq!(j["points"][3], json!([38.87484, -77.03524]));
+        assert!(j.get("radius_m").is_none());
+
+        let e = Event::parse(CIRCLE, now).unwrap();
+        assert_eq!(e.classify().class, "drawing");
+        assert!(e.points().is_empty());
+        assert_eq!(e.ellipse(), Some((393.14, 393.14, 360.0)));
+        assert_eq!(
+            e.detail.iter().find(|n| n.name == "strokeColor").unwrap().get("value"),
+            Some("-48571")
+        );
+        let j = e.to_json(now);
+        assert_eq!(j["radius_m"], json!(393.0));
+        assert!(j.get("points").is_none());
+
+        let j = Event::parse(SA, now).unwrap().to_json(now);
+        assert!(j.get("points").is_none() && j.get("radius_m").is_none());
+
+        for bad in [
+            r#"<event uid="s" type="u-d-c-c"><point lat="1" lon="2"/><detail><shape><ellipse major="0" minor="0" angle="360"/></shape></detail></event>"#,
+            r#"<event uid="s" type="u-d-c-c"><point lat="1" lon="2"/><detail><shape><ellipse major="-1" minor="2" angle="360"/></shape></detail></event>"#,
+            r#"<event uid="s" type="u-d-c-c"><point lat="1" lon="2"/><detail><shape><ellipse major="1" minor="NaN" angle="360"/></shape></detail></event>"#,
+            r#"<event uid="s" type="u-d-c-c"><point lat="1" lon="2"/><detail><shape/></detail></event>"#,
+        ] {
+            assert_eq!(Event::parse(bad, now).unwrap().ellipse(), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn what_corvus_draws_it_can_read_back() {
+        let now = 1_800_000_000.0;
+        let pts = [[48.07951234, 11.63859999], [48.1, 11.7], [48.2, 11.8]];
+        let r = route("CORVUS-1.r.1c0ffee0", "Patrol <1>", "fly & report", &pts, 600.0, now);
+        let back = Event::parse(&r.to_xml(), now).unwrap();
+        assert_eq!(back.kind, "b-m-r");
+        assert_eq!(back.how, "h-g-i-g-o");
+        assert_eq!(back.callsign().as_deref(), Some("Patrol <1>"));
+        assert_eq!(back.remarks(), "fly & report");
+        assert_eq!(back.points(), pts.to_vec());
+        assert!(
+            (back.point.lat - 48.07951234).abs() < 1e-6,
+            "the event point is the first vertex"
+        );
+        let kinds: Vec<&str> = back
+            .detail
+            .iter()
+            .filter(|n| n.name == "link")
+            .filter_map(|n| n.get("type"))
+            .collect();
+        assert_eq!(kinds, ["b-m-p-w", "b-m-p-c", "b-m-p-w"]);
+        let attr = back.detail.iter().find(|n| n.name == "link_attr").unwrap();
+        assert_eq!(attr.get("method"), Some("Flying"));
+        assert_eq!(attr.get("routetype"), Some("Primary"));
+        assert_eq!(back.to_json(now)["points"][2], json!([48.2, 11.8]));
+
+        let c = circle(
+            "CORVUS-1.c.1c0ffee0",
+            "Keep out",
+            "stay clear",
+            48.05,
+            11.65,
+            250.5,
+            600.0,
+            now,
+        );
+        let back = Event::parse(&c.to_xml(), now).unwrap();
+        assert_eq!(back.kind, "u-d-c-c");
+        assert_eq!(back.classify().class, "drawing");
+        assert_eq!(back.ellipse(), Some((250.5, 250.5, 360.0)));
+        assert_eq!(back.callsign().as_deref(), Some("Keep out"));
+        assert_eq!(back.remarks(), "stay clear");
+        assert!(back.points().is_empty());
+        assert_eq!(back.to_json(now)["radius_m"], json!(251.0));
+
+        let bare = circle("CORVUS-1.c.2", "Hold", "", 1.0, 2.0, 1000.0, 60.0, now);
+        let back = Event::parse(&bare.to_xml(), now).unwrap();
+        assert_eq!(back.remarks(), "");
+        assert_eq!(back.ellipse(), Some((1000.0, 1000.0, 360.0)));
+    }
+
+    #[test]
+    fn polygons_and_rectangles_close_their_ring() {
+        let now = 1_800_000_000.0;
+        let corners = [[48.07951234, 11.63859999], [48.1, 11.7], [48.2, 11.8], [48.15, 11.65]];
+        let mut ring = corners.to_vec();
+        ring.push(corners[0]);
+
+        let p = polygon("CORVUS-1.s.1c0ffee0", "Zone <A>", "stay out", &corners, 600.0, now);
+        let back = Event::parse(&p.to_xml(), now).unwrap();
+        assert_eq!(back.kind, "u-d-f");
+        assert_eq!(back.how, "h-g-i-g-o");
+        assert_eq!(back.classify().class, "drawing");
+        assert_eq!(back.callsign().as_deref(), Some("Zone <A>"));
+        assert_eq!(back.remarks(), "stay out");
+        assert_eq!(back.points(), ring);
+        assert_eq!(
+            back.detail.iter().filter(|n| n.name == "link").count(),
+            5,
+            "four corners and the closure"
+        );
+        assert!(
+            (back.point.lat - 48.07951234).abs() < 1e-6,
+            "the event point is the first vertex"
+        );
+        assert_eq!(back.to_json(now)["points"][4], json!([48.07951234, 11.63859999]));
+
+        let r = rectangle("CORVUS-1.s.2c0ffee0", "Pad", "", &corners, 600.0, now);
+        let back = Event::parse(&r.to_xml(), now).unwrap();
+        assert_eq!(back.kind, "u-d-r");
+        assert_eq!(back.classify().class, "drawing");
+        assert_eq!(back.remarks(), "");
+        assert_eq!(back.points(), ring);
+        assert_eq!(
+            back.detail.iter().filter(|n| n.name == "link").count(),
+            5,
+            "four corners and the closure"
+        );
+    }
+
+    #[test]
+    fn a_stranger_cannot_flood_link_points() {
+        let mut links = String::new();
+        for i in 0..130 {
+            links.push_str(&format!(
+                r#"<link uid="L{i}" type="b-m-p-c" point="1.{i:02},2.{i:02}"/>"#
+            ));
+        }
+        let e = Event::parse(
+            &format!(r#"<event uid="many" type="b-m-r"><point lat="1" lon="2"/><detail>{links}</detail></event>"#),
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(e.points().len(), 128);
+        assert!(e.points().iter().all(|p| p[0] >= 1.0 && p[1] >= 2.0));
     }
 
     #[test]

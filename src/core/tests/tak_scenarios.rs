@@ -165,6 +165,39 @@ fn nothing_is_on_until_the_operator_switches_it_on() {
     let (status, e) = call(&core, "POST", "/api/tak/marker", json!({"lat": 48.0, "lon": 11.0}));
     assert_eq!(status, 409, "{e}");
     assert!(e["error"].as_str().unwrap().contains("switched on"), "{e}");
+    assert_eq!(
+        call(
+            &core,
+            "POST",
+            "/api/tak/route",
+            json!({"points": [[48.0, 11.0], [48.1, 11.1]]})
+        )
+        .0,
+        409,
+        "a route needs a connection that may send"
+    );
+    assert_eq!(
+        call(
+            &core,
+            "POST",
+            "/api/tak/circle",
+            json!({"lat": 48.0, "lon": 11.0, "radius": 10})
+        )
+        .0,
+        409,
+        "a circle needs a connection that may send"
+    );
+    assert_eq!(
+        call(
+            &core,
+            "POST",
+            "/api/tak/shape",
+            json!({"kind": "polygon", "points": [[48.0, 11.0], [48.1, 11.1], [48.2, 11.2]]})
+        )
+        .0,
+        409,
+        "a shape needs a connection that may send"
+    );
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(d.join("config.json")).unwrap()).unwrap();
     assert_eq!(saved["tak"]["uid"], s["uid"], "the identity is kept");
     core.stop();
@@ -301,6 +334,327 @@ fn contacts_arrive_markers_leave_and_stop_closes_the_socket() {
     let mut server = Server::accept(&listener);
     core.stop();
     assert!(server.closed(), "stop closed the socket");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn routes_and_circles_are_sent_and_heard() {
+    let d = dir("draw");
+    let core = core_in(&d);
+    core.start().unwrap();
+    let svc = core.service::<TakService>().unwrap();
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    svc.add_listener(Arc::new(move |v: &Value| sink.lock().unwrap().push(v.clone())));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (mut server, _) = connect(&core, &listener);
+
+    // A route goes out as ATAK expects one.
+    let (status, sent) = call(
+        &core,
+        "POST",
+        "/api/tak/route",
+        json!({"callsign": "Patrol", "remarks": "fly & report",
+               "points": [[48.0, 11.0], [48.01, 11.01], [48.02, 11.02]]}),
+    );
+    assert_eq!(status, 200, "{sent}");
+    assert_eq!(sent["sent_to"], 1);
+    let uid = sent["uid"].as_str().unwrap().to_string();
+    assert!(uid.starts_with("CORVUS-") && uid.contains(".r."), "{uid}");
+    let r = server.hear("b-m-r");
+    assert_eq!(r.uid, uid);
+    assert_eq!(r.callsign().as_deref(), Some("Patrol"));
+    assert_eq!(r.remarks(), "fly & report");
+    assert_eq!(r.points(), vec![[48.0, 11.0], [48.01, 11.01], [48.02, 11.02]]);
+    let kinds: Vec<&str> = r
+        .detail
+        .iter()
+        .filter(|n| n.name == "link")
+        .filter_map(|n| n.get("type"))
+        .collect();
+    assert_eq!(kinds, ["b-m-p-w", "b-m-p-c", "b-m-p-w"]);
+    wait("the route on the map", || {
+        call(&core, "GET", "/api/tak/tracks?query=patrol", json!({})).1["count"] == 1
+    });
+    let (_, own_route) = call(&core, "GET", "/api/tak/tracks?query=patrol", json!({}));
+    assert_eq!(own_route["contacts"][0]["uid"], uid.as_str());
+    assert_eq!(own_route["contacts"][0]["source"], "corvus");
+    assert_eq!(
+        own_route["contacts"][0]["points"],
+        json!([[48.0, 11.0], [48.01, 11.01], [48.02, 11.02]])
+    );
+
+    // Sending again with the same uid moves the route, as the tool text promises.
+    let (status, _) = call(
+        &core,
+        "POST",
+        "/api/tak/route",
+        json!({"uid": uid, "callsign": "Patrol", "points": [[48.0, 11.0], [48.03, 11.03]]}),
+    );
+    assert_eq!(status, 200);
+    wait("the moved route", || {
+        let (_, t) = call(&core, "GET", "/api/tak/tracks?query=patrol", json!({}));
+        t["count"] == 1 && t["contacts"][0]["points"] == json!([[48.0, 11.0], [48.03, 11.03]])
+    });
+
+    // A circle goes out with the radius in an ellipse.
+    let (status, sent) = call(
+        &core,
+        "POST",
+        "/api/tak/circle",
+        json!({"callsign": "Keep out", "remarks": "restricted", "lat": 48.5, "lon": 11.5, "radius": 800}),
+    );
+    assert_eq!(status, 200, "{sent}");
+    assert!(sent["uid"].as_str().unwrap().contains(".c."), "{sent}");
+    let c = server.hear("u-d-c-c");
+    assert_eq!(c.ellipse(), Some((800.0, 800.0, 360.0)));
+    assert_eq!(c.callsign().as_deref(), Some("Keep out"));
+    wait("the circle on the map", || {
+        call(&core, "GET", "/api/tak/tracks?query=keep", json!({})).1["count"] == 1
+    });
+
+    // A peer's route and circle, as ATAK and iTAK write them, arrive with geometry.
+    let now = corvus_core::tak::service::now();
+    let t = corvus_core::tak::cot::format_time(now);
+    let stale = corvus_core::tak::cot::format_time(now + 300.0);
+    server.say(&format!(
+        r#"<event version="2.0" uid="PEER-R" type="b-m-r" how="h-e" time="{t}" start="{t}" stale="{stale}">
+<point lat="38.87481" lon="-77.03521" hae="0.0" ce="9.9" le="9.9"/>
+<detail><contact callsign="Route Alfa"/>
+<link uid="D71306C3" callsign="SP" type="b-m-p-w" point="38.87481,-77.03521" remarks="" relation="c"/>
+<link uid="06BDF9C8" callsign="" type="b-m-p-c" point="38.87482,-77.03522" remarks="" relation="c"/>
+<link uid="A5449578" callsign="VDO" type="b-m-p-w" point="38.87483,-77.03523" remarks="" relation="c"/>
+<link type="b-x-KmlStyle"/>
+<link_attr method="Walking" prefix="CP" direction="Infil" routetype="Primary" order="Ascending Check Points"/>
+<marti/></detail></event>"#
+    ));
+    server.say(&format!(
+        r#"<event version="2.0" uid="PEER-C" type="u-d-c-c" how="h-e" time="{t}" start="{t}" stale="{stale}">
+<point lat="38.8814" lon="-77.0502" hae="9999999.0" ce="9.9" le="9.9"/>
+<detail><shape><ellipse major="393.14" minor="393.14" angle="360"/></shape>
+<strokeColor value="-48571"/><strokeWeight value="3.0"/><fillColor value="0"/>
+<contact callsign="Shape 324"/><labels_on value="false"/><archive/></detail></event>"#
+    ));
+    wait("the peer's route", || {
+        call(&core, "GET", "/api/tak/tracks?query=alfa", json!({})).1["count"] == 1
+    });
+    let (_, peer_route) = call(&core, "GET", "/api/tak/tracks?query=alfa", json!({}));
+    assert_eq!(
+        peer_route["contacts"][0]["points"],
+        json!([[38.87481, -77.03521], [38.87482, -77.03522], [38.87483, -77.03523]])
+    );
+    wait("the peer's circle", || {
+        call(&core, "GET", "/api/tak/tracks?query=shape", json!({})).1["count"] == 1
+    });
+    let (_, peer_circle) = call(&core, "GET", "/api/tak/tracks?query=shape", json!({}));
+    assert_eq!(peer_circle["contacts"][0]["radius_m"], 393.0);
+    assert!(peer_circle["contacts"][0].get("points").is_none());
+    server.say(&format!(
+        r#"<event version="2.0" uid="PEER-F" type="u-d-f" how="h-e" time="{t}" start="{t}" stale="{stale}">
+<point lat="38.8810" lon="-77.0498" hae="0.0" ce="9.9" le="9.9"/>
+<detail><contact callsign="Sketch"/>
+<link uid="F1" type="b-m-p-c" point="38.8810,-77.0498" remarks="" relation="c"/>
+<link uid="F2" type="b-m-p-c" point="38.8811,-77.0497" remarks="" relation="c"/>
+<link uid="F3" type="b-m-p-c" point="38.8812,-77.0496" remarks="" relation="c"/>
+<link uid="F4" type="b-m-p-c" point="38.8813,-77.0495" remarks="" relation="c"/></detail></event>"#
+    ));
+    wait("the peer's freehand", || {
+        call(&core, "GET", "/api/tak/tracks?query=sketch", json!({})).1["count"] == 1
+    });
+    let (_, peer_free) = call(&core, "GET", "/api/tak/tracks?query=sketch", json!({}));
+    assert_eq!(peer_free["contacts"][0]["class"], "drawing");
+    assert_eq!(
+        peer_free["contacts"][0]["points"],
+        json!([
+            [38.8810, -77.0498],
+            [38.8811, -77.0497],
+            [38.8812, -77.0496],
+            [38.8813, -77.0495]
+        ])
+    );
+    assert!(peer_free["contacts"][0].get("radius_m").is_none());
+    wait("the topic told of the geometry", || {
+        seen.lock().unwrap().iter().any(|u| {
+            u["upsert"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|c| c["uid"] == "PEER-R" && c.get("points").is_some()))
+        })
+    });
+
+    // A delete order takes the peer's drawings off the map again.
+    for uid in ["PEER-R", "PEER-C", "PEER-F"] {
+        let (status, gone) = call(&core, "POST", "/api/tak/delete", json!({"uid": uid}));
+        assert_eq!((status, gone["removed"].clone()), (200, json!(true)), "{uid}");
+    }
+    wait("only Corvus's own left", || {
+        call(&core, "GET", "/api/tak/tracks", json!({})).1["count"] == 2
+    });
+
+    // What cannot be a route or a circle is refused with a reason.
+    let mut many: Vec<Value> = Vec::new();
+    for _ in 0..101 {
+        many.push(json!([48.0, 11.0]));
+    }
+    assert_eq!(
+        call(&core, "POST", "/api/tak/route", json!({"points": many})).0,
+        400,
+        "more than 100 vertices is refused"
+    );
+    for bad in [
+        json!({}),
+        json!({"points": "no"}),
+        json!({"points": [[48.0, 11.0]]}),
+        json!({"points": [[48.0, 11.0], [91.0, 11.0]]}),
+        json!({"points": [[48.0, 11.0], [48.0]]}),
+        json!({"points": [[48.0, 11.0], [48.1, "x"]]}),
+        json!({"points": [[48.0, 11.0], [48.1, 11.1]], "uid": "a b"}),
+    ] {
+        assert_eq!(call(&core, "POST", "/api/tak/route", bad.clone()).0, 400, "{bad}");
+    }
+    for bad in [
+        json!({"lat": 48.0, "lon": 11.0}),
+        json!({"lat": 48.0, "lon": 11.0, "radius": 0}),
+        json!({"lat": 48.0, "lon": 11.0, "radius": 100001}),
+        json!({"lat": 91.0, "lon": 11.0, "radius": 10}),
+        json!({"lat": 48.0, "lon": 11.0, "radius": "wide"}),
+    ] {
+        assert_eq!(call(&core, "POST", "/api/tak/circle", bad.clone()).0, 400, "{bad}");
+    }
+    core.stop();
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn shapes_are_sent_and_heard() {
+    let d = dir("shape");
+    let core = core_in(&d);
+    core.start().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (mut server, _) = connect(&core, &listener);
+
+    // A polygon goes out as a closed ring of links.
+    let (status, sent) = call(
+        &core,
+        "POST",
+        "/api/tak/shape",
+        json!({"kind": "polygon", "callsign": "Zone A", "remarks": "stay out",
+               "points": [[48.0, 11.0], [48.1, 11.1], [48.2, 11.0], [48.1, 10.9]]}),
+    );
+    assert_eq!(status, 200, "{sent}");
+    assert_eq!(sent["sent_to"], 1);
+    let uid = sent["uid"].as_str().unwrap().to_string();
+    assert!(uid.starts_with("CORVUS-") && uid.contains(".s."), "{uid}");
+    let p = server.hear("u-d-f");
+    assert_eq!(p.uid, uid);
+    assert_eq!(p.callsign().as_deref(), Some("Zone A"));
+    assert_eq!(p.remarks(), "stay out");
+    assert_eq!(
+        p.points(),
+        vec![[48.0, 11.0], [48.1, 11.1], [48.2, 11.0], [48.1, 10.9], [48.0, 11.0]]
+    );
+    assert_eq!(
+        p.detail.iter().filter(|n| n.name == "link").count(),
+        5,
+        "four corners and the closure"
+    );
+
+    // A rectangle goes out the same way.
+    let (status, sent_r) = call(
+        &core,
+        "POST",
+        "/api/tak/shape",
+        json!({"kind": "rectangle", "callsign": "Pad",
+               "points": [[48.3, 11.3], [48.3, 11.4], [48.4, 11.4], [48.4, 11.3]]}),
+    );
+    assert_eq!(status, 200, "{sent_r}");
+    let rect_uid = sent_r["uid"].as_str().unwrap().to_string();
+    assert!(rect_uid.contains(".s."), "{rect_uid}");
+    let r = server.hear("u-d-r");
+    assert_eq!(r.uid, rect_uid);
+    assert_eq!(r.callsign().as_deref(), Some("Pad"));
+
+    // Both are drawings on the map, with their ring.
+    wait("both shapes on the map", || {
+        call(&core, "GET", "/api/tak/tracks?class=drawing", json!({})).1["count"] == 2
+    });
+    let (_, poly) = call(&core, "GET", "/api/tak/tracks?query=zone", json!({}));
+    assert_eq!(poly["contacts"][0]["class"], "drawing");
+    assert_eq!(
+        poly["contacts"][0]["points"],
+        json!([[48.0, 11.0], [48.1, 11.1], [48.2, 11.0], [48.1, 10.9], [48.0, 11.0]])
+    );
+    assert!(
+        poly["contacts"][0].get("radius_m").is_none(),
+        "a point drawing carries no radius"
+    );
+    let (_, rect) = call(&core, "GET", "/api/tak/tracks?query=pad", json!({}));
+    assert_eq!(
+        rect["contacts"][0]["points"],
+        json!([[48.3, 11.3], [48.3, 11.4], [48.4, 11.4], [48.4, 11.3], [48.3, 11.3]])
+    );
+
+    // The same uid sent again moves the shape: one track, the new ring.
+    let (status, moved) = call(
+        &core,
+        "POST",
+        "/api/tak/shape",
+        json!({"kind": "polygon", "uid": uid, "callsign": "Zone A",
+               "points": [[48.5, 11.5], [48.6, 11.6], [48.7, 11.5]]}),
+    );
+    assert_eq!(status, 200, "{moved}");
+    assert_eq!(moved["uid"], uid.as_str(), "the same uid moves the shape");
+    server.hear("u-d-f");
+    wait("one track with the new ring", || {
+        let (_, l) = call(&core, "GET", "/api/tak/tracks?query=zone", json!({}));
+        l["count"] == 1 && l["contacts"][0]["points"] == json!([[48.5, 11.5], [48.6, 11.6], [48.7, 11.5], [48.5, 11.5]])
+    });
+
+    // A delete order takes both off the map again.
+    for uid in [uid.as_str(), rect_uid.as_str()] {
+        let (status, gone) = call(&core, "POST", "/api/tak/delete", json!({"uid": uid}));
+        assert_eq!((status, gone["removed"].clone()), (200, json!(true)), "{uid}");
+    }
+    wait("the shapes gone", || {
+        call(&core, "GET", "/api/tak/tracks", json!({})).1["count"] == 0
+    });
+
+    // The default callsigns reach the wire when the field is empty.
+    let (status, _) = call(
+        &core,
+        "POST",
+        "/api/tak/shape",
+        json!({"kind": "polygon", "points": [[48.0, 11.0], [48.1, 11.1], [48.2, 11.0]]}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(server.hear("u-d-f").callsign().as_deref(), Some("Polygon"));
+    let (status, _) = call(
+        &core,
+        "POST",
+        "/api/tak/shape",
+        json!({"kind": "rectangle", "points": [[48.0, 11.0], [48.0, 11.1], [48.1, 11.1], [48.1, 11.0]]}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(server.hear("u-d-r").callsign().as_deref(), Some("Rectangle"));
+
+    // What cannot be a shape is refused with a reason.
+    let mut many: Vec<Value> = Vec::new();
+    for _ in 0..101 {
+        many.push(json!([48.0, 11.0]));
+    }
+    for bad in [
+        json!({"kind": "polygon", "points": [[48.0, 11.0], [48.1, 11.1]]}),
+        json!({"kind": "polygon", "points": many}),
+        json!({"kind": "rectangle", "points": [[48.0, 11.0], [48.1, 11.1], [48.2, 11.2]]}),
+        json!({"kind": "rectangle",
+               "points": [[48.0, 11.0], [48.1, 11.1], [48.2, 11.2], [48.3, 11.3], [48.4, 11.4]]}),
+        json!({"kind": "square", "points": [[48.0, 11.0], [48.1, 11.1], [48.2, 11.2]]}),
+        json!({"kind": "polygon"}),
+        json!({"kind": "polygon", "points": [[48.0, 11.0], [91.0, 11.1], [48.2, 11.2]]}),
+    ] {
+        assert_eq!(call(&core, "POST", "/api/tak/shape", bad.clone()).0, 400, "{bad}");
+    }
+    core.stop();
     let _ = std::fs::remove_dir_all(d);
 }
 
@@ -557,7 +911,11 @@ fn an_ai_client_gets_only_the_tak_tools_it_was_given_and_they_do_what_the_button
         json!({"permissions": {"tak_send": true, "tak_setup": true}, "confirm": {"tak_send": false, "tak_setup": false}}),
     );
     assert_eq!(status, 200);
-    assert_eq!(ai.listed().len(), 10);
+    let listed = ai.listed();
+    assert_eq!(listed.len(), 13, "{listed:?}");
+    for name in ["tak_send_route", "tak_send_circle", "tak_send_shape"] {
+        assert!(listed.iter().any(|n| n == name), "{name} is missing: {listed:?}");
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -596,6 +954,39 @@ fn an_ai_client_gets_only_the_tak_tools_it_was_given_and_they_do_what_the_button
     assert!(
         ai.call("tak_send_marker", json!({"lat": 48.5, "lon": 11.5, "type": "t-x-d-d"}))
             .0
+    );
+    let sent_route = ai.ok(
+        "tak_send_route",
+        json!({"callsign": "Patrol", "points": [[48.4, 11.4], [48.5, 11.5], [48.6, 11.6]]}),
+    );
+    let heard = server.hear("b-m-r");
+    assert_eq!(heard.uid, sent_route["uid"].as_str().unwrap());
+    assert_eq!(heard.points(), vec![[48.4, 11.4], [48.5, 11.5], [48.6, 11.6]]);
+    let kinds: Vec<&str> = heard
+        .detail
+        .iter()
+        .filter(|n| n.name == "link")
+        .filter_map(|n| n.get("type"))
+        .collect();
+    assert_eq!(kinds, ["b-m-p-w", "b-m-p-c", "b-m-p-w"]);
+    let sent_circle = ai.ok(
+        "tak_send_circle",
+        json!({"callsign": "Keep out", "lat": 48.7, "lon": 11.7, "radius": 800}),
+    );
+    let heard = server.hear("u-d-c-c");
+    assert_eq!(heard.uid, sent_circle["uid"].as_str().unwrap());
+    assert_eq!(heard.ellipse(), Some((800.0, 800.0, 360.0)));
+    let sent_shape = ai.ok(
+        "tak_send_shape",
+        json!({"kind": "polygon", "callsign": "Zone A",
+               "points": [[48.8, 11.8], [48.9, 11.9], [49.0, 11.8], [48.9, 11.7]]}),
+    );
+    let heard = server.hear("u-d-f");
+    assert_eq!(heard.uid, sent_shape["uid"].as_str().unwrap());
+    assert_eq!(
+        heard.points(),
+        vec![[48.8, 11.8], [48.9, 11.9], [49.0, 11.8], [48.9, 11.7], [48.8, 11.8]],
+        "the ring is closed with the first vertex"
     );
     ai.ok("tak_send_chat", json!({"text": "contact north"}));
     assert_eq!(server.hear("b-t-f").chat().unwrap().2, "contact north");
