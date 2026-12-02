@@ -298,3 +298,98 @@ fn the_matrix_is_not_empty() {
     }
     assert!(n > 5000, "{n}");
 }
+
+/// PX4's autotune stop is a mode switch, so the dialect picks the mode:
+/// HOLD first, then POSCTL, then ALTCTL, then the first of its own table,
+/// each only when the vehicle offers it and it is not already flying it.
+#[test]
+fn the_px4_autotune_stop_mode_is_picked_safe_first() {
+    let px4 = stack_of("px4");
+    let offers = |names: &[&str]| {
+        let owned: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
+        move |m: &str| owned.iter().any(|n| n == m)
+    };
+    let full = offers(&["MANUAL", "ALTCTL", "POSCTL", "STABILIZED", "ACRO", "LOITER", "RTL"]);
+    assert_eq!(px4.autotune_stop_mode(2, "POSCTL", &full), "LOITER", "HOLD first");
+    assert_eq!(
+        px4.autotune_stop_mode(2, "LOITER", &full),
+        "POSCTL",
+        "never the mode it is in"
+    );
+    let alt_only = offers(&["MANUAL", "ALTCTL", "STABILIZED", "ACRO", "RTL"]);
+    assert_eq!(px4.autotune_stop_mode(2, "LOITER", &alt_only), "ALTCTL", "then ALTCTL");
+    let stabilise_only = offers(&["MANUAL", "STABILIZED"]);
+    assert_eq!(
+        px4.autotune_stop_mode(2, "MANUAL", &stabilise_only),
+        "STABILIZED",
+        "then the first mode the table knows that differs"
+    );
+    assert_eq!(
+        px4.autotune_stop_mode(2, "POSCTL", &offers(&["POSCTL"])),
+        "",
+        "nothing to switch to"
+    );
+    assert_eq!(
+        px4.autotune_stop_mode(2, "LOITER", &|_: &str| true),
+        "POSCTL",
+        "HOLD is skipped when it is the current mode"
+    );
+    let ap = stack_of("ardupilot");
+    assert_eq!(
+        ap.autotune_stop_mode(2, "AUTOTUNE", &|_: &str| true),
+        "",
+        "the mode-style stop keeps its own path"
+    );
+    assert_eq!(
+        stack_of("generic").autotune_stop_mode(2, "POSCTL", &|_: &str| true),
+        "",
+        "an unknown stack has no stop mode either"
+    );
+}
+
+/// Whether a flight mode change ends a running PX4 autotune depends on the
+/// module and the version: the fixed wing module always aborts on the
+/// switch, the multicopter module (which a VTOL tunes through) only from
+/// v1.18, and an unknown version gets the safe answer.
+#[test]
+fn the_mode_change_stop_knows_the_module_and_the_version() {
+    let fw = |t: &str| -> Option<(i64, i64, i64)> {
+        let f: Vec<i64> = t.split('.').map(|n| n.parse().unwrap()).collect();
+        Some((f[0], f[1], f[2]))
+    };
+    let px4 = stack_of("px4");
+    assert!(
+        px4.autotune_mode_change_ends_run(2, fw("1.18.0")),
+        "a v1.18 multicopter aborts on the switch"
+    );
+    assert!(px4.autotune_mode_change_ends_run(2, fw("1.19.0")));
+    assert!(
+        !px4.autotune_mode_change_ends_run(2, fw("1.16.0")),
+        "a v1.16 multicopter keeps injecting through the switch"
+    );
+    assert!(!px4.autotune_mode_change_ends_run(2, fw("1.17.3")));
+    assert!(
+        !px4.autotune_mode_change_ends_run(2, None),
+        "an unknown multicopter gets the advice true on every version"
+    );
+    assert!(
+        px4.autotune_mode_change_ends_run(1, fw("1.16.0")),
+        "the fixed wing module has the abort on every version"
+    );
+    assert!(px4.autotune_mode_change_ends_run(1, None));
+    assert!(
+        px4.autotune_mode_change_ends_run(28, fw("1.16.0")),
+        "a parafoil is a genuine fixed wing"
+    );
+    assert!(
+        !px4.autotune_mode_change_ends_run(20, fw("1.16.0")),
+        "a VTOL tunes its hover through the multicopter module"
+    );
+    assert!(px4.autotune_mode_change_ends_run(20, fw("1.18.0")));
+    assert!(
+        stack_of("ardupilot").autotune_mode_change_ends_run(2, fw("1.16.0")),
+        "leaving the mode is the stop on the mode-style stack"
+    );
+    assert!(is_vtol(19) && is_vtol(20) && is_vtol(21) && is_vtol(25));
+    assert!(!is_vtol(1) && !is_vtol(28) && !is_vtol(2));
+}

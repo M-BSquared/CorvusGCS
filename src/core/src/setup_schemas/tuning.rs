@@ -5,7 +5,9 @@
 //! field whose parameter the firmware does not answer for is dropped, a section
 //! with no surviving field is dropped, and a group with no surviving section is
 //! dropped, which is what makes one schema serve a multicopter and a fixed wing,
-//! and PX4 v1.16 to v1.18, without a version switch.
+//! and PX4 v1.16 to v1.18, without a version switch. Where a firmware answers
+//! both controllers' parameters (a VTOL build), the vehicle class orders the
+//! two tables and breaks the tie between the two autotune modules.
 //!
 //! PX4 runs the autotune in flight, so the preconditions travel with the schema
 //! and the page states them before the operator takes off.
@@ -60,9 +62,16 @@ pub fn param_names() -> Vec<String> {
         names.extend(tbl().array(table).iter().map(|f| text_row(f, 0).to_string()));
     }
     names.extend(
-        ["MC_AT_EN", "MC_AT_APPLY", "FW_AT_EN", "FW_AT_APPLY", "FW_AT_AXES"]
-            .iter()
-            .map(|s| s.to_string()),
+        [
+            "MC_AT_EN",
+            "MC_AT_APPLY",
+            "FW_AT_EN",
+            "FW_AT_START",
+            "FW_AT_APPLY",
+            "FW_AT_AXES",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
     );
     let mut seen = std::collections::HashSet::new();
     names.retain(|n| seen.insert(n.clone()));
@@ -84,7 +93,24 @@ fn gain(name: &str, label: &str, values: &Values, unit: &str, hint: &str) -> Fie
 pub(super) fn fields_of(table: &[Value], values: &Values) -> Vec<Value> {
     table
         .iter()
-        .filter_map(|r| gain(text_row(r, 0), text_row(r, 1), values, text_row(r, 2), text_row(r, 3)).into_value())
+        .filter_map(|r| {
+            // A row that carries an option list is a choice, not a gain.
+            let field = match r.get(4).and_then(Value::as_array) {
+                Some(options) => {
+                    let mut f = enum_(text_row(r, 0), text_row(r, 1), values, options);
+                    let (unit, hint) = (text_row(r, 2), text_row(r, 3));
+                    if !unit.is_empty() {
+                        f = f.unit(unit);
+                    }
+                    if !hint.is_empty() {
+                        f = f.hint(hint);
+                    }
+                    f
+                }
+                None => gain(text_row(r, 0), text_row(r, 1), values, text_row(r, 2), text_row(r, 3)),
+            };
+            field.into_value()
+        })
         .collect()
 }
 
@@ -117,10 +143,40 @@ fn first_non_empty(a: Vec<Value>, b: Vec<Value>) -> Vec<Value> {
     }
 }
 
-fn rate_group(values: &Values) -> Option<Value> {
+/// The two controllers' tables of one loop, in the order this vehicle reads
+/// them.
+fn mc_fw_order(mc: &'static str, fw: &'static str, fw_page: bool) -> (&'static str, &'static str) {
+    if fw_page {
+        (fw, mc)
+    } else {
+        (mc, fw)
+    }
+}
+
+/// True when the page serves this vehicle as a fixed wing: a plane class whose
+/// firmware answers no multicopter rate loop. PX4 runs both rate controllers
+/// on a VTOL and starts the autotune that fits the current flight state, so a
+/// VTOL, which is a plane class here, keeps the multicopter page.
+fn fixed_wing(vehicle: &str, values: &Values) -> bool {
+    vehicle == "plane" && !has_mc_rate_loop(values)
+}
+
+/// Did the firmware answer a multicopter rate gain?
+fn has_mc_rate_loop(values: &Values) -> bool {
+    tbl().array("MC_RATE_SECTIONS").iter().any(|section| {
+        section[2]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .any(|field| values.contains_key(text_row(field, 0)))
+    })
+}
+
+fn rate_group(values: &Values, fw_page: bool) -> Option<Value> {
+    let (first, second) = mc_fw_order("MC_RATE_SECTIONS", "FW_RATE_SECTIONS", fw_page);
     let sections = first_non_empty(
-        sections_of(tbl().array("MC_RATE_SECTIONS"), values),
-        sections_of(tbl().array("FW_RATE_SECTIONS"), values),
+        sections_of(tbl().array(first), values),
+        sections_of(tbl().array(second), values),
     );
     group(
         "rate",
@@ -131,10 +187,11 @@ fn rate_group(values: &Values) -> Option<Value> {
     )
 }
 
-fn attitude_group(values: &Values) -> Option<Value> {
+fn attitude_group(values: &Values, fw_page: bool) -> Option<Value> {
+    let (first, second) = mc_fw_order("MC_ATTITUDE_SECTIONS", "FW_ATTITUDE_SECTIONS", fw_page);
     let sections = first_non_empty(
-        sections_of(tbl().array("MC_ATTITUDE_SECTIONS"), values),
-        sections_of(tbl().array("FW_ATTITUDE_SECTIONS"), values),
+        sections_of(tbl().array(first), values),
+        sections_of(tbl().array(second), values),
     );
     group(
         "attitude",
@@ -165,16 +222,23 @@ fn position_group(values: &Values) -> Option<Value> {
     )
 }
 
-/// Which autotune the connected firmware has, as (prefix, label): decided by
-/// which enable parameter answered rather than by the vehicle type, because a
-/// firmware built without the module has neither and a VTOL has both.
-fn autotune_family(values: &Values) -> Option<(&'static str, &'static str)> {
-    if values.contains_key("MC_AT_EN") {
-        Some(("MC", "Multicopter autotune"))
-    } else if values.contains_key("FW_AT_EN") {
-        Some(("FW", "Fixed-wing autotune"))
-    } else {
-        None
+/// Which autotune the connected firmware has, as (prefix, label): a module is
+/// a candidate when one of its parameters answered, because a firmware built
+/// without the module answers none of them. No PX4 release carries `FW_AT_EN`,
+/// so the fixed-wing candidate rides on `FW_AT_START` (v1.16 and v1.17) or
+/// `FW_AT_APPLY`; a firmware that answers both modules also runs both (PX4
+/// starts a VTOL's modules side by side), and PX4 starts there whichever tune
+/// fits the flight state, so such a vehicle keeps the multicopter family
+/// unless the page serves it as a fixed wing.
+fn autotune_family(values: &Values, fw_page: bool) -> Option<(&'static str, &'static str)> {
+    let mc = values.contains_key("MC_AT_EN") || values.contains_key("MC_AT_APPLY");
+    let fw =
+        values.contains_key("FW_AT_EN") || values.contains_key("FW_AT_START") || values.contains_key("FW_AT_APPLY");
+    match (mc, fw) {
+        (true, true) if fw_page => Some(("FW", "Fixed-wing autotune")),
+        (true, _) => Some(("MC", "Multicopter autotune")),
+        (_, true) => Some(("FW", "Fixed-wing autotune")),
+        _ => None,
     }
 }
 
@@ -182,7 +246,7 @@ fn autotune_family(values: &Values) -> Option<(&'static str, &'static str)> {
 fn autotune_axes(prefix: &str, values: &Values) -> Value {
     if prefix == "FW" {
         let field = bitmask("FW_AT_AXES", "Axes to tune", values, tbl().options("FW_AXES_BITS"))
-            .hint(tbl().get("AXES_HINT").as_str().unwrap_or(""));
+            .hint(tbl().get("FW_AXES_HINT").as_str().unwrap_or(""));
         return match field.into_value() {
             Some(f) => json!({"selectable": true, "label": "Axes to tune", "field": f}),
             None => Value::Null,
@@ -209,15 +273,25 @@ fn done_text(values: &Values, prefix: &str) -> String {
         .to_string()
 }
 
-fn autotune_group(values: &Values) -> Option<Value> {
-    let (prefix, label) = autotune_family(values)?;
+fn autotune_group(values: &Values, fw_page: bool) -> Option<Value> {
+    let (prefix, label) = autotune_family(values, fw_page)?;
+    // The module switch: `MC_AT_EN` starts the multicopter module, and only
+    // after the reboot that follows. No PX4 release carries `FW_AT_EN`; the
+    // fixed-wing module is compiled in when its parameters answer and starts
+    // on the command, so the fixed-wing family has nothing to switch on and no
+    // reboot to wait for, exactly like the ArduPilot group.
+    let fw = prefix == "FW";
     let enable_param = format!("{prefix}_AT_EN");
-    let enabled = values.get(&enable_param).map_or(0, |v| round_int(*v)) == 1;
+    let enabled = fw || values.get(&enable_param).map_or(0, |v| round_int(*v)) == 1;
 
     let mut settings = present(vec![
-        enum_(&enable_param, "Autotune module", values, &tbl().options("ON_OFF_OPTIONS")).hint(
-            "The module has to be running before it can be commanded. Switching this on takes effect after the autopilot reboots.",
-        ),
+        if fw {
+            Field::default()
+        } else {
+            enum_(&enable_param, "Autotune module", values, &tbl().options("ON_OFF_OPTIONS")).hint(
+                "The module has to be running before it can be commanded. Switching this on takes effect after the autopilot reboots.",
+            )
+        },
         enum_(
             &format!("{prefix}_AT_APPLY"),
             "Apply the tuned gains",
@@ -239,12 +313,18 @@ fn autotune_group(values: &Values) -> Option<Value> {
         "label": label,
         "family": prefix,
         "enabled": enabled,
-        "enable_param": if values.contains_key(&enable_param) { json!(enable_param) } else { Value::Null },
+        "enable_param": if fw {
+            Value::Null
+        } else if values.contains_key(&enable_param) {
+            json!(enable_param)
+        } else {
+            Value::Null
+        },
         "axes": autotune_axes(prefix, values),
         "progress": true,
-        "running_text": tbl().get("AUTOTUNE_RUNNING_TEXT"),
+        "running_text": if prefix == "FW" { tbl().get("FW_AUTOTUNE_RUNNING_TEXT") } else { tbl().get("AUTOTUNE_RUNNING_TEXT") },
         "done_text": done_text(values, prefix),
-        "steps": tbl().get("AUTOTUNE_STEPS"),
+        "steps": if prefix == "FW" { tbl().get("FW_AUTOTUNE_STEPS") } else { tbl().get("AUTOTUNE_STEPS") },
         "sections": if settings.is_empty() { json!([]) } else { json!([{"id": "settings", "title": "Autotune settings", "fields": settings}]) },
         "charts": [],
     }))
@@ -261,6 +341,11 @@ fn attach_tune(groups: &mut [Value], family: Option<&str>) {
         let lp = g["id"].as_str().unwrap_or("").to_string();
         let entry = match family {
             None => tune("manual", &none_text, ""),
+            Some("FW") if lp == "rate" => tune(
+                "run",
+                "Tunes the rate gains of the selected axes in one flight, from cruise. The tune injects its own sweeps, so no hover is needed.",
+                "",
+            ),
             Some(_) if lp == "rate" => tune(
                 "run",
                 "Tunes the roll, pitch and yaw rate gains in one flight. It needs a stable hover.",
@@ -289,18 +374,19 @@ fn attach_tune(groups: &mut [Value], family: Option<&str>) {
 /// Turns the raw `{param: value}` into the PID Tuning page description
 /// (`GET /api/tuning`): `groups` (innermost loop first; a controller also carries
 /// `tune`, how the autotune reaches it) and `received`.
-pub fn build(values: &Values) -> Value {
+pub fn build(values: &Values, vehicle: &str) -> Value {
+    let fw_page = fixed_wing(vehicle, values);
     let mut groups: Vec<Value> = [
-        rate_group(values),
-        attitude_group(values),
+        rate_group(values, fw_page),
+        attitude_group(values, fw_page),
         velocity_group(values),
         position_group(values),
-        autotune_group(values),
+        autotune_group(values, fw_page),
     ]
     .into_iter()
     .flatten()
     .collect();
-    attach_tune(&mut groups, autotune_family(values).map(|f| f.0));
+    attach_tune(&mut groups, autotune_family(values, fw_page).map(|f| f.0));
     json!({"groups": groups, "received": values.len()})
 }
 

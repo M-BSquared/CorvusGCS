@@ -80,6 +80,11 @@ pub const RECONNECT_BASE_S: f64 = 0.5;
 pub const RECONNECT_CAP_S: f64 = 8.0;
 pub const RECONNECT_JITTER: f64 = 0.25;
 pub const RECONNECT_MIN_S: f64 = 0.1;
+/// How often a running command-style autotune is polled: PX4 answers
+/// `DO_AUTOTUNE_ENABLE` only when spoken to, so the tune's progress needs
+/// the command re-sent at a regular interval (the PX4 user guide's own
+/// polling cadence).
+pub const AUTOTUNE_POLL_S: f64 = 2.0;
 const HEARTBEAT_WARN_TIMEOUT_SERIAL: f64 = 6.0;
 const HEARTBEAT_WARN_TIMEOUT_UDP: f64 = 3.0;
 const HEARTBEAT_DROP_TIMEOUT_SERIAL: f64 = 15.0;
@@ -246,6 +251,7 @@ struct State {
     mode_values: Vec<(String, ModeCommand)>,
     last_error: String,
     reconnect_attempt: i64,
+    autotune_poll_at: f64,
 }
 
 /// The bridge's state and the host its engines ask.
@@ -318,6 +324,7 @@ impl Bridge {
                     mode_values: Vec::new(),
                     last_error: String::new(),
                     reconnect_attempt: 1,
+                    autotune_poll_at: 0.0,
                 }),
                 threads: Mutex::new(Threads::default()),
                 lifecycle: Mutex::new(()),
@@ -769,6 +776,7 @@ impl Shared {
         self.status.forget_link();
         self.engines.params.reset();
         self.engines.shell.reset();
+        self.engines.setup.forget_link();
         self.engines.remote_id.forget_session();
         self.engines.missions.forget_link();
         self.engines.missions.forget_vehicle_mission(self.as_ref(), "");
@@ -1079,7 +1087,58 @@ impl Shared {
             if self.store.get("connected").is_some_and(|v| v.as_bool() == Some(true)) {
                 self.engines.remote_id.send_remote_id(self);
             }
+            // The autotune poll rides the heartbeat for the same reason: it is
+            // the bridge's own steady cadence and lifetime, and the tune is
+            // silent unless the command keeps arriving.
+            self.autotune_poll_tick();
             self.interruptible_sleep(1.0);
+        }
+    }
+
+    /// Polls a running command-style autotune: PX4 answers
+    /// `DO_AUTOTUNE_ENABLE` only when spoken to, with the tune's progress in
+    /// the ack, so the bridge re-sends the command while the store says the
+    /// tune runs. Fire and forget, so the poll takes no command lock and
+    /// never queues in front of an operator command; the ack flows back
+    /// through the receive path. The state leaving "running" (or the link
+    /// dropping, which the store marks) ends the polling by itself.
+    fn autotune_poll_tick(&self) {
+        if self.stopping() {
+            return;
+        }
+        let (dialect, mav_type) = {
+            let st = self.st();
+            (st.dialect, st.mav_type)
+        };
+        if dialect.autotune_style() != "command" {
+            return;
+        }
+        let running = self
+            .store
+            .get("autotune_state")
+            .is_some_and(|v| v.as_str() == Some("running"));
+        {
+            let mut st = self.st();
+            let now = clock::monotonic();
+            if !running || now - st.autotune_poll_at < AUTOTUNE_POLL_S {
+                return;
+            }
+            st.autotune_poll_at = now;
+        }
+        let plan = dialect.autotune_plan(mav_type, true);
+        if !plan.ok() {
+            return;
+        }
+        let mut params = plan.params.clone();
+        params.resize(7, f64::NAN);
+        let mut msg = targeted("COMMAND_LONG", self.st().target)
+            .with("command", int(plan.command))
+            .with("confirmation", int(0));
+        for (i, value) in params.iter().take(7).enumerate() {
+            msg = msg.with(&format!("param{}", i + 1), Wv::Float(*value));
+        }
+        if let Err(e) = self.do_send(msg) {
+            self.log_line("warning", &format!("autotune poll failed: {e}"));
         }
     }
 
@@ -1282,6 +1341,11 @@ impl StatusHost for Shared {
     }
     fn kill_switch(&self) -> bool {
         self.store.get("kill_switch").is_some_and(|v| v.as_bool() == Some(true))
+    }
+    fn autotune_running(&self) -> bool {
+        self.store
+            .get("autotune_state")
+            .is_some_and(|v| v.as_str() == Some("running"))
     }
     fn resolve_warnings(&self, kinds: &[&str]) {
         self.store.resolve_warnings(kinds);
@@ -1596,11 +1660,16 @@ impl ReceiveHost for Shared {
         self.store.update(fields);
     }
     fn store_flags(&self) -> StoreFlags {
-        let flag = |k: &str| self.store.get(k).is_some_and(|v| v.as_bool() == Some(true));
+        let get = |k: &str| self.store.get(k);
+        let flag = |k: &str| get(k).is_some_and(|v| v.as_bool() == Some(true));
         StoreFlags {
             armed: flag("armed"),
             kill_switch: flag("kill_switch"),
             flight_termination: flag("flight_termination"),
+            mode: get("mode")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default(),
+            autotune_running: get("autotune_state").is_some_and(|v| v.as_str() == Some("running")),
         }
     }
     fn resolve_warnings(&self, kinds: &[&str]) {
@@ -1690,6 +1759,9 @@ impl ReceiveHost for Shared {
     }
     fn handle_autotune_ack(&self, result: i64, progress: i64) {
         self.engines.setup.handle_autotune_ack(self, result, progress);
+    }
+    fn handle_autotune_left(&self, mode: &str) {
+        self.engines.setup.note_autotune_left(self, mode);
     }
     fn handle_mission_request(&self, msg: &Message, as_int: bool) {
         self.engines.missions.handle_mission_request(self, msg, as_int);
@@ -2074,6 +2146,9 @@ impl SetupHost for Shared {
     }
     fn mav_type(&self) -> i64 {
         self.st().mav_type
+    }
+    fn firmware_version(&self) -> Option<(i64, i64, i64)> {
+        self.st().firmware
     }
     fn send_command(
         &self,

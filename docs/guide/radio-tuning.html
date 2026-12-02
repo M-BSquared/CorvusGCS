@@ -266,15 +266,16 @@
 <p>
   Both stacks tune the rate and attitude controllers <strong>in
   flight</strong>: the autopilot injects small steps and measures the
-  response, so the vehicle has to be armed and hovering. The page says that up
+  response, so the vehicle has to be armed and in steady flight, a stable
+  hover for a multicopter, steady cruise for a fixed wing. The page says that up
   front, lists the preconditions before you take off, and refuses to start on
   the ground.
 </p>
 <dl>
   <dt>On PX4</dt>
-  <dd>Autotune is a command. The page follows its progress, with a stop button that works throughout.</dd>
+  <dd>Autotune is a command, and the page follows its progress with a stop button. Stopping changes the vehicle's flight mode, HOLD first, because PX4 ignores the command's disable flag. That ends the tune on a fixed wing on 1.16 to 1.18 and on a multicopter from 1.18; on a multicopter on 1.16 or 1.17 the page refuses to stop, the run stays shown as running, and you end it by moving the sticks or landing.</dd>
   <dt>On ArduPilot</dt>
-  <dd>Autotune <em>is</em> a flight mode. Starting it switches the vehicle into AUTOTUNE, stopping it returns to the mode you were in, and the autopilot narrates the run in the console.</dd>
+  <dd>Autotune <em>is</em> a flight mode. Starting it switches the vehicle into AUTOTUNE, stopping it returns to the mode you were in, and the autopilot narrates the run in the console. On a Copter, switch out of AUTOTUNE and back in to test the tuned gains, land and disarm in AUTOTUNE to keep them, and disarm in another mode to discard them.</dd>
 </dl>
 
 <h3 id="axes">Choosing the axes</h3>

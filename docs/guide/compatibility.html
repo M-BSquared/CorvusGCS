@@ -200,7 +200,7 @@
     <tr><th scope="row">Accelerometer positions</th><td>Detected by the autopilot</td><td>Confirmed by the ground station, one button per position</td></tr>
     <tr><th scope="row">Motor test</th><td><code>MAV_CMD_ACTUATOR_TEST</code></td><td><code>DO_MOTOR_TEST</code></td></tr>
     <tr><th scope="row">ESC calibration</th><td>Offered</td><td>Not offered (see below)</td></tr>
-    <tr><th scope="row">Autotune</th><td>A command with a progress stream</td><td>The AUTOTUNE flight mode</td></tr>
+    <tr><th scope="row">Autotune</th><td>A command; the stop is a flight mode change, which ends the tune on a fixed wing and from 1.18 on a multicopter (on 1.16 or 1.17 a multicopter ends its tune on stick input or landing instead)</td><td>The AUTOTUNE flight mode</td></tr>
     <tr><th scope="row">Mission</th><td>Items from 0, flown in Mission mode</td><td>Item 0 is home, flown in AUTO</td></tr>
     <tr><th scope="row">Mission start</th><td><code>MISSION_START</code>, which also arms</td><td>Arm in GUIDED (AUTO on a plane), then <code>MISSION_START</code></td></tr>
     <tr><th scope="row">Mission circle</th><td>No such item: sent as waypoints around the rim</td><td><code>NAV_LOITER_TURNS</code>, flown as drawn</td></tr>

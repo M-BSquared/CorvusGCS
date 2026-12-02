@@ -59,6 +59,9 @@ impl StatusHost for Fake {
     fn kill_switch(&self) -> bool {
         self.flag("kill_switch")
     }
+    fn autotune_running(&self) -> bool {
+        self.st().snap.get("autotune_state").and_then(Json::as_str) == Some("running")
+    }
     fn resolve_warnings(&self, kinds: &[&str]) {
         let mut sorted = kinds.to_vec();
         sorted.sort_unstable();

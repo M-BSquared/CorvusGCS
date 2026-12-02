@@ -6303,6 +6303,112 @@
     ],
     "final": {}
    }
+  },
+  {
+   "scenario": {
+    "name": "autotune_success_line_latches_done",
+    "stack": "ardupilot",
+    "snapshot": {
+     "autotune_state": "running"
+    },
+    "steps": [
+     {
+      "op": "text",
+      "text": "AutoTune: Success",
+      "severity": 6
+     },
+     {
+      "op": "text",
+      "text": "AutoTune: Success",
+      "severity": 6
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": null,
+      "events": [
+       [
+        "console",
+        "STATUSTEXT",
+        "AutoTune: Success",
+        "info"
+       ],
+       [
+        "update",
+        {
+         "autotune_state": "done",
+         "autotune_progress": 100
+        }
+       ],
+       [
+        "warning",
+        "AutoTune: Success",
+        "info",
+        null
+       ]
+      ],
+      "t": 0.0
+     },
+     {
+      "result": null,
+      "events": [
+       [
+        "console",
+        "STATUSTEXT",
+        "AutoTune: Success",
+        "info"
+       ],
+       [
+        "warning",
+        "AutoTune: Success",
+        "info",
+        null
+       ]
+      ],
+      "t": 0.0
+     }
+    ]
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_success_line_is_stack_specific",
+    "stack": "px4",
+    "snapshot": {
+     "autotune_state": "running"
+    },
+    "steps": [
+     {
+      "op": "text",
+      "text": "AutoTune: Success",
+      "severity": 6
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": null,
+      "events": [
+       [
+        "console",
+        "STATUSTEXT",
+        "AutoTune: Success",
+        "info"
+       ],
+       [
+        "warning",
+        "AutoTune: Success",
+        "info",
+        null
+       ]
+      ],
+      "t": 0.0
+     }
+    ]
+   }
   }
  ]
 }

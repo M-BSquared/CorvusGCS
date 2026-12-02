@@ -151,11 +151,13 @@ fn autotune_group(values: &Values, vehicle: &str) -> Option<Value> {
         None => Value::Null,
         Some(f) => json!({"selectable": true, "label": "Axes to tune", "field": f}),
     };
-    let mut settings = present(vec![enum_(
+    // `AUTOTUNE_OPTIONS` is a bitmask and exists on Plane and QuadPlane only
+    // (Copter has no such parameter), so it renders where it answers.
+    let mut settings = present(vec![bitmask(
         "AUTOTUNE_OPTIONS",
         "Options",
         values,
-        &opts(&[(0, "Default"), (1, "Re-tune after a failed attempt")]),
+        t.options("AUTOTUNE_OPTIONS_BITS"),
     )]);
     settings.extend(fields_of(t.array(fields), values));
     Some(json!({

@@ -460,6 +460,45 @@ neither PX4 SITL nor QGroundControl. From a source checkout, `./run.sh`.
 
 ## 2. MAVLink and PX4 (audit 2026-09-22)
 
+### 2.1 Autotune and PID Tuning (verified online 2026-12-02)
+
+Fixed against the PX4 v1.16 to v1.18 parameter sources and receiver, the PX4
+docs and the ArduPilot 4.3 to 4.6 sources, held by `setup_tuning_cases.rs`,
+`autotune_scenarios.rs`, `dialect_cases.rs` and the setup, receive and status
+scenarios:
+
+* No PX4 release carries `FW_AT_EN`: the fixed-wing autotune family is now
+  detected from `FW_AT_START`/`FW_AT_APPLY` (v1.16/v1.17) or `FW_AT_APPLY`
+  alone (v1.18), the page offers the v1.18 sweep fields
+  (`FW_AT_SYSID_F0/F1/TIME/TYPE`), and a plane gets fixed-wing steps, a cruise
+  running text and a cruise start refusal, not hover ones.
+* `MAV_CMD_DO_AUTOTUNE_ENABLE` only starts a tune: PX4 ignores param1, so
+  stopping is a flight mode change (HOLD first) and the progress is polled by
+  re-sending the command every 2 s; a heartbeat mode change clears a running
+  tune on both stacks, and ArduPilot's "AutoTune: Success" latches done. The
+  mode change ends the tune only where the module aborts on it: the fixed wing
+  on every version, the multicopter from v1.18 (verified in the module
+  sources; v1.16 and v1.17 abort on stick input or timeout only, so there the
+  stop refuses honestly, the state stays "running" because the tune truly is,
+  and a pilot mode change no longer clears it either). A stale answer after a
+  stop is ignored (`autotune_stale` in the setup engine), so it cannot
+  resurrect the run and the poll cannot re-arm a new tune on the idle module,
+  pinned by `autotune_stop_race.rs`.
+* `AUTOTUNE_OPTIONS` is Plane's FLTD/FLTT bitmask (Copter has none), the
+  Copter steps teach the documented test (out and back into AUTOTUNE), keep
+  (land and disarm in it) and discard (disarm elsewhere) semantics, and the
+  fixed-wing excitation amplitude (`FW_AT_SYSID_AMP`) is gone with v1.18.
+
+* [ ] **P2 Verify** on a SITL the operator runs: the polled progress and the
+      final ACCEPTED after disarm on a PX4 of 1.16 to 1.18, the stop as a
+      flight mode change on a v1.18 multicopter and on a fixed wing of any
+      version, the honest refusal on a v1.16 or v1.17 multicopter (the state
+      stays running while the tune truly is), the transmitter abort clearing
+      the state where the module aborts, and the "AutoTune: Success" latch on
+      a Copter of 4.3 to 4.6. All of it is read from the PX4 module and
+      receiver sources and the docs and proven against a scripted PX4 that
+      answers only when polled, never against hardware.
+
 ### 2.2 Telemetry and messages
 
 - [ ] **P3** PX4's events protocol itself (`EVENT`, `CURRENT_EVENT_SEQUENCE`,

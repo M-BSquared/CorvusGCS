@@ -728,7 +728,8 @@ impl TuningPage {
             }
             cy = r.bottom();
         } else {
-            let gate = model::gate_text(v.connected, v.armed, v.landed, model::no_axis_selected(axes_field(g)));
+            let no_axis = model::no_axis_selected(axes_field(g));
+            let gate = model::gate_text(v.connected, v.armed, v.landed, no_axis, g.fixed_wing);
             if !gate.is_empty() && v.phase != "running" {
                 cy = pagekit::warning_banner(ui, ix, cy + 9.0, iw, gate);
             }

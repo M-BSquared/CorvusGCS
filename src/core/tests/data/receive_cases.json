@@ -9925,6 +9925,563 @@
     ],
     "final": {}
    }
+  },
+  {
+   "scenario": {
+    "name": "autotune_left_by_the_mode_change",
+    "firmware": "1.18.0",
+    "snapshot": {
+     "connected": true,
+     "armed": true,
+     "mode": "POSCTL",
+     "autotune_state": "running"
+    },
+    "steps": [
+     {
+      "op": "dispatch",
+      "frame": {
+       "name": "HEARTBEAT",
+       "fields": {
+        "type": 2,
+        "autopilot": 12,
+        "base_mode": 209,
+        "custom_mode": 84148224,
+        "system_status": 4,
+        "mavlink_version": 3
+       }
+      }
+     },
+     {
+      "op": "dispatch",
+      "frame": {
+       "name": "HEARTBEAT",
+       "fields": {
+        "type": 2,
+        "autopilot": 12,
+        "base_mode": 209,
+        "custom_mode": 84148224,
+        "system_status": 4,
+        "mavlink_version": 3
+       }
+      }
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": null,
+      "events": [
+       [
+        "call",
+        "fleet",
+        [
+         "HEARTBEAT",
+         true
+        ]
+       ],
+       [
+        "store_heartbeat"
+       ],
+       [
+        "update",
+        {
+         "heartbeat_jitter_ms": 0.0
+        }
+       ],
+       [
+        "update",
+        {
+         "vehicle_type": "QUADROTOR",
+         "autopilot": "PX4",
+         "armed": true,
+         "mode": "RTL",
+         "mode_label": "RETURN",
+         "autopilot_stack": "px4",
+         "flight_termination": false
+        }
+       ],
+       [
+        "resolve_warnings",
+        [
+         "prearm"
+        ]
+       ],
+       [
+        "call",
+        "handle_autotune_left",
+        [
+         "RTL"
+        ]
+       ],
+       [
+        "call",
+        "roll_tlog_on_disarm",
+        [
+         true
+        ]
+       ],
+       [
+        "update",
+        {
+         "link_quality": "good"
+        }
+       ]
+      ],
+      "t": 0.0
+     },
+     {
+      "result": null,
+      "events": [
+       [
+        "call",
+        "fleet",
+        [
+         "HEARTBEAT",
+         true
+        ]
+       ],
+       [
+        "store_heartbeat"
+       ],
+       [
+        "update",
+        {
+         "heartbeat_jitter_ms": 0.0
+        }
+       ],
+       [
+        "update",
+        {
+         "vehicle_type": "QUADROTOR",
+         "autopilot": "PX4",
+         "armed": true,
+         "mode": "RTL",
+         "mode_label": "RETURN",
+         "autopilot_stack": "px4",
+         "flight_termination": false
+        }
+       ],
+       [
+        "resolve_warnings",
+        [
+         "prearm"
+        ]
+       ],
+       [
+        "call",
+        "roll_tlog_on_disarm",
+        [
+         true
+        ]
+       ],
+       [
+        "update",
+        {
+         "link_quality": "good"
+        }
+       ]
+      ],
+      "t": 0.0
+     }
+    ]
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_mode_change_on_ardupilot",
+    "snapshot": {
+     "connected": true,
+     "armed": true,
+     "mode": "LOITER",
+     "autotune_state": "running"
+    },
+    "steps": [
+     {
+      "op": "dispatch",
+      "frame": {
+       "name": "HEARTBEAT",
+       "fields": {
+        "type": 2,
+        "autopilot": 3,
+        "base_mode": 209,
+        "custom_mode": 15,
+        "system_status": 4,
+        "mavlink_version": 3
+       }
+      }
+     },
+     {
+      "op": "dispatch",
+      "frame": {
+       "name": "HEARTBEAT",
+       "fields": {
+        "type": 2,
+        "autopilot": 3,
+        "base_mode": 209,
+        "custom_mode": 15,
+        "system_status": 4,
+        "mavlink_version": 3
+       }
+      }
+     },
+     {
+      "op": "dispatch",
+      "frame": {
+       "name": "HEARTBEAT",
+       "fields": {
+        "type": 2,
+        "autopilot": 3,
+        "base_mode": 209,
+        "custom_mode": 5,
+        "system_status": 4,
+        "mavlink_version": 3
+       }
+      }
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": null,
+      "events": [
+       [
+        "call",
+        "fleet",
+        [
+         "HEARTBEAT",
+         true
+        ]
+       ],
+       [
+        "store_heartbeat"
+       ],
+       [
+        "update",
+        {
+         "heartbeat_jitter_ms": 0.0
+        }
+       ],
+       [
+        "call",
+        "build_mode_mapping",
+        []
+       ],
+       [
+        "update",
+        {
+         "vehicle_type": "QUADROTOR",
+         "autopilot": "ARDUPILOTMEGA",
+         "armed": true,
+         "mode": "AUTOTUNE",
+         "mode_label": "AUTOTUNE",
+         "autopilot_stack": "ardupilot",
+         "flight_termination": false
+        }
+       ],
+       [
+        "resolve_warnings",
+        [
+         "prearm"
+        ]
+       ],
+       [
+        "call",
+        "roll_tlog_on_disarm",
+        [
+         true
+        ]
+       ],
+       [
+        "update",
+        {
+         "link_quality": "good"
+        }
+       ]
+      ],
+      "t": 0.0
+     },
+     {
+      "result": null,
+      "events": [
+       [
+        "call",
+        "fleet",
+        [
+         "HEARTBEAT",
+         true
+        ]
+       ],
+       [
+        "store_heartbeat"
+       ],
+       [
+        "update",
+        {
+         "heartbeat_jitter_ms": 0.0
+        }
+       ],
+       [
+        "update",
+        {
+         "vehicle_type": "QUADROTOR",
+         "autopilot": "ARDUPILOTMEGA",
+         "armed": true,
+         "mode": "AUTOTUNE",
+         "mode_label": "AUTOTUNE",
+         "autopilot_stack": "ardupilot",
+         "flight_termination": false
+        }
+       ],
+       [
+        "resolve_warnings",
+        [
+         "prearm"
+        ]
+       ],
+       [
+        "call",
+        "roll_tlog_on_disarm",
+        [
+         true
+        ]
+       ],
+       [
+        "update",
+        {
+         "link_quality": "good"
+        }
+       ]
+      ],
+      "t": 0.0
+     },
+     {
+      "result": null,
+      "events": [
+       [
+        "call",
+        "fleet",
+        [
+         "HEARTBEAT",
+         true
+        ]
+       ],
+       [
+        "store_heartbeat"
+       ],
+       [
+        "update",
+        {
+         "heartbeat_jitter_ms": 0.0
+        }
+       ],
+       [
+        "update",
+        {
+         "vehicle_type": "QUADROTOR",
+         "autopilot": "ARDUPILOTMEGA",
+         "armed": true,
+         "mode": "LOITER",
+         "mode_label": "LOITER",
+         "autopilot_stack": "ardupilot",
+         "flight_termination": false
+        }
+       ],
+       [
+        "resolve_warnings",
+        [
+         "prearm"
+        ]
+       ],
+       [
+        "call",
+        "handle_autotune_left",
+        [
+         "LOITER"
+        ]
+       ],
+       [
+        "call",
+        "roll_tlog_on_disarm",
+        [
+         true
+        ]
+       ],
+       [
+        "update",
+        {
+         "link_quality": "good"
+        }
+       ]
+      ],
+      "t": 0.0
+     }
+    ]
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_running_without_a_mode_is_not_left",
+    "snapshot": {
+     "connected": true,
+     "autotune_state": "running"
+    },
+    "steps": [
+     {
+      "op": "dispatch",
+      "frame": {
+       "name": "HEARTBEAT",
+       "fields": {
+        "type": 2,
+        "autopilot": 12,
+        "base_mode": 81,
+        "custom_mode": 196608,
+        "system_status": 4,
+        "mavlink_version": 3
+       }
+      }
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": null,
+      "events": [
+       [
+        "call",
+        "fleet",
+        [
+         "HEARTBEAT",
+         true
+        ]
+       ],
+       [
+        "store_heartbeat"
+       ],
+       [
+        "update",
+        {
+         "heartbeat_jitter_ms": 0.0
+        }
+       ],
+       [
+        "update",
+        {
+         "vehicle_type": "QUADROTOR",
+         "autopilot": "PX4",
+         "armed": false,
+         "mode": "POSCTL",
+         "mode_label": "POSITION",
+         "autopilot_stack": "px4",
+         "flight_termination": false
+        }
+       ],
+       [
+        "call",
+        "roll_tlog_on_disarm",
+        [
+         false
+        ]
+       ],
+       [
+        "update",
+        {
+         "link_quality": "good"
+        }
+       ]
+      ],
+      "t": 0.0
+     }
+    ]
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_mode_change_keeps_an_old_multicopter_tuning",
+    "firmware": "1.16.0",
+    "snapshot": {
+     "connected": true,
+     "armed": true,
+     "mode": "POSCTL",
+     "autotune_state": "running"
+    },
+    "steps": [
+     {
+      "op": "dispatch",
+      "frame": {
+       "name": "HEARTBEAT",
+       "fields": {
+        "type": 2,
+        "autopilot": 12,
+        "base_mode": 209,
+        "custom_mode": 84148224,
+        "system_status": 4,
+        "mavlink_version": 3
+       }
+      }
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": null,
+      "events": [
+       [
+        "call",
+        "fleet",
+        [
+         "HEARTBEAT",
+         true
+        ]
+       ],
+       [
+        "store_heartbeat"
+       ],
+       [
+        "update",
+        {
+         "heartbeat_jitter_ms": 0.0
+        }
+       ],
+       [
+        "update",
+        {
+         "vehicle_type": "QUADROTOR",
+         "autopilot": "PX4",
+         "armed": true,
+         "mode": "RTL",
+         "mode_label": "RETURN",
+         "autopilot_stack": "px4",
+         "flight_termination": false
+        }
+       ],
+       [
+        "resolve_warnings",
+        [
+         "prearm"
+        ]
+       ],
+       [
+        "call",
+        "roll_tlog_on_disarm",
+        [
+         true
+        ]
+       ],
+       [
+        "update",
+        {
+         "link_quality": "good"
+        }
+       ]
+      ],
+      "t": 0.0
+     }
+    ]
+   }
   }
  ]
 }

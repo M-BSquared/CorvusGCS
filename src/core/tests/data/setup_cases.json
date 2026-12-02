@@ -3771,16 +3771,16 @@
   {
    "scenario": {
     "name": "autotune_px4_start_stop",
+    "firmware": "1.18.0",
     "snapshot": {
      "armed": true,
      "landed_state": 2,
-     "mode": "LOITER"
+     "mode": "POSCTL"
     },
     "results": {
      "212": [
       0,
-      5,
-      0
+      5
      ]
     },
     "steps": [
@@ -3889,21 +3889,8 @@
         ""
        ],
        [
-        "cmd",
-        212,
-        [
-         0.0,
-         0.0,
-         "nan",
-         "nan",
-         "nan",
-         "nan",
-         "nan"
-        ],
-        5.0,
-        0,
-        true,
-        []
+        "set_mode",
+        "LOITER"
        ],
        [
         "update",
@@ -3915,7 +3902,7 @@
        [
         "console",
         "AUTOTUNE",
-        "Autotune stopped",
+        "Autotune left, now in LOITER",
         "warning"
        ]
       ]
@@ -3928,7 +3915,7 @@
      "tested": [],
      "snapshot": {
       "armed": true,
-      "mode": "LOITER",
+      "mode": "POSCTL",
       "landed_state": 2,
       "autotune_state": "",
       "autotune_progress": 0
@@ -4165,7 +4152,7 @@
   },
   {
    "scenario": {
-    "name": "autotune_px4_stop_needs_nothing",
+    "name": "autotune_px4_stop_needs_a_run",
     "steps": [
      {
       "op": "autotune",
@@ -4177,47 +4164,21 @@
    "expected": {
     "steps": [
      {
-      "result": true,
+      "result": false,
       "events": [
        [
         "error",
         ""
        ],
        [
-        "cmd",
-        212,
-        [
-         0.0,
-         0.0,
-         "nan",
-         "nan",
-         "nan",
-         "nan",
-         "nan"
-        ],
-        5.0,
-        0,
-        true,
-        []
-       ],
-       [
-        "update",
-        {
-         "autotune_state": "",
-         "autotune_progress": 0
-        }
-       ],
-       [
-        "console",
-        "AUTOTUNE",
-        "Autotune stopped",
-        "warning"
+        "error",
+        "the autotune is not running"
        ]
       ]
      }
     ],
     "final": {
-     "last_error": "",
+     "last_error": "the autotune is not running",
      "active": "",
      "return_mode": "",
      "tested": [],
@@ -4225,19 +4186,18 @@
       "armed": false,
       "mode": "",
       "landed_state": null,
-      "autotune_state": "",
-      "autotune_progress": 0
+      "autotune_state": null
      }
     }
    }
   },
   {
    "scenario": {
-    "name": "autotune_px4_refused",
+    "name": "autotune_px4_start_refused",
     "snapshot": {
      "armed": true,
      "landed_state": 2,
-     "mode": "LOITER"
+     "mode": "POSCTL"
     },
     "results": {
      "212": 1
@@ -4303,26 +4263,71 @@
         ""
        ],
        [
-        "cmd",
-        212,
-        [
-         0.0,
-         0.0,
-         "nan",
-         "nan",
-         "nan",
-         "nan",
-         "nan"
-        ],
-        5.0,
-        0,
-        true,
-        []
+        "error",
+        "the autotune is not running"
+       ]
+      ]
+     }
+    ],
+    "final": {
+     "last_error": "the autotune is not running",
+     "active": "",
+     "return_mode": "",
+     "tested": [],
+     "snapshot": {
+      "armed": true,
+      "mode": "POSCTL",
+      "landed_state": 2,
+      "autotune_state": "failed",
+      "autotune_progress": 0
+     }
+    }
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_px4_stop_in_hold_picks_position",
+    "firmware": "1.18.0",
+    "snapshot": {
+     "armed": true,
+     "landed_state": 2,
+     "mode": "LOITER",
+     "autotune_state": "running",
+     "autotune_progress": 40
+    },
+    "steps": [
+     {
+      "op": "autotune",
+      "axis": "all",
+      "enable": false
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": true,
+      "events": [
+       [
+        "error",
+        ""
        ],
        [
-        "failure",
-        "Autotune all",
-        1
+        "set_mode",
+        "POSCTL"
+       ],
+       [
+        "update",
+        {
+         "autotune_state": "",
+         "autotune_progress": 0
+        }
+       ],
+       [
+        "console",
+        "AUTOTUNE",
+        "Autotune left, now in POSCTL",
+        "warning"
        ]
       ]
      }
@@ -4336,8 +4341,110 @@
       "armed": true,
       "mode": "LOITER",
       "landed_state": 2,
-      "autotune_state": "failed",
+      "autotune_state": "",
       "autotune_progress": 0
+     }
+    }
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_px4_stop_nothing_to_switch_to",
+    "firmware": "1.18.0",
+    "snapshot": {
+     "armed": true,
+     "landed_state": 2,
+     "mode": "POSCTL",
+     "autotune_state": "running"
+    },
+    "mode_values": [
+     "POSCTL"
+    ],
+    "steps": [
+     {
+      "op": "autotune",
+      "axis": "all",
+      "enable": false
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": false,
+      "events": [
+       [
+        "error",
+        ""
+       ],
+       [
+        "error",
+        "no mode to switch to. Change the flight mode on the transmitter to leave the autotune"
+       ]
+      ]
+     }
+    ],
+    "final": {
+     "last_error": "no mode to switch to. Change the flight mode on the transmitter to leave the autotune",
+     "active": "",
+     "return_mode": "",
+     "tested": [],
+     "snapshot": {
+      "armed": true,
+      "mode": "POSCTL",
+      "landed_state": 2,
+      "autotune_state": "running"
+     }
+    }
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_px4_stop_mode_refused",
+    "firmware": "1.18.0",
+    "snapshot": {
+     "armed": true,
+     "landed_state": 2,
+     "mode": "POSCTL",
+     "autotune_state": "running"
+    },
+    "set_mode_results": {
+     "LOITER": false
+    },
+    "steps": [
+     {
+      "op": "autotune",
+      "axis": "all",
+      "enable": false
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": false,
+      "events": [
+       [
+        "error",
+        ""
+       ],
+       [
+        "set_mode",
+        "LOITER"
+       ]
+      ]
+     }
+    ],
+    "final": {
+     "last_error": "",
+     "active": "",
+     "return_mode": "",
+     "tested": [],
+     "snapshot": {
+      "armed": true,
+      "mode": "POSCTL",
+      "landed_state": 2,
+      "autotune_state": "running"
      }
     }
    }
@@ -5658,6 +5765,538 @@
       "mode": "",
       "landed_state": null,
       "autotune_state": null
+     }
+    }
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_px4_fixed_wing_grounded",
+    "stack": "px4",
+    "mav_type": 1,
+    "snapshot": {
+     "armed": true,
+     "landed_state": 1
+    },
+    "steps": [
+     {
+      "op": "autotune",
+      "axis": "all",
+      "enable": true
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": false,
+      "events": [
+       [
+        "error",
+        ""
+       ],
+       [
+        "error",
+        "the vehicle is still on the ground: take off and reach steady cruise in an altitude stabilized mode before starting the autotune"
+       ]
+      ]
+     }
+    ],
+    "final": {
+     "last_error": "the vehicle is still on the ground: take off and reach steady cruise in an altitude stabilized mode before starting the autotune",
+     "active": "",
+     "return_mode": "",
+     "tested": [],
+     "snapshot": {
+      "armed": true,
+      "mode": "",
+      "landed_state": 1,
+      "autotune_state": null
+     }
+    }
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_ardupilot_plane_grounded",
+    "stack": "ardupilot",
+    "mav_type": 1,
+    "snapshot": {
+     "armed": true,
+     "landed_state": 1
+    },
+    "steps": [
+     {
+      "op": "autotune",
+      "axis": "all",
+      "enable": true
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": false,
+      "events": [
+       [
+        "error",
+        "the vehicle is still on the ground: take off and reach steady cruise in an altitude stabilized mode before starting the autotune"
+       ]
+      ]
+     }
+    ],
+    "final": {
+     "last_error": "the vehicle is still on the ground: take off and reach steady cruise in an altitude stabilized mode before starting the autotune",
+     "active": "",
+     "return_mode": "",
+     "tested": [],
+     "snapshot": {
+      "armed": true,
+      "mode": "",
+      "landed_state": 1,
+      "autotune_state": null
+     }
+    }
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_px4_stop_before_v118_multicopter",
+    "stack": "px4",
+    "mav_type": 2,
+    "firmware": "1.16.0",
+    "snapshot": {
+     "armed": true,
+     "landed_state": 2,
+     "mode": "POSCTL",
+     "autotune_state": "running"
+    },
+    "steps": [
+     {
+      "op": "autotune",
+      "axis": "all",
+      "enable": false
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": false,
+      "events": [
+       [
+        "error",
+        ""
+       ],
+       [
+        "error",
+        "this PX4 ends a multicopter autotune only on stick input or on landing: move the sticks or land and disarm, and the tuned gains are applied on disarm (MC_AT_APPLY)"
+       ]
+      ]
+     }
+    ],
+    "final": {
+     "last_error": "this PX4 ends a multicopter autotune only on stick input or on landing: move the sticks or land and disarm, and the tuned gains are applied on disarm (MC_AT_APPLY)",
+     "active": "",
+     "return_mode": "",
+     "tested": [],
+     "snapshot": {
+      "armed": true,
+      "mode": "POSCTL",
+      "landed_state": 2,
+      "autotune_state": "running"
+     }
+    }
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_px4_stop_without_a_version",
+    "stack": "px4",
+    "mav_type": 2,
+    "snapshot": {
+     "armed": true,
+     "landed_state": 2,
+     "mode": "POSCTL",
+     "autotune_state": "running"
+    },
+    "steps": [
+     {
+      "op": "autotune",
+      "axis": "all",
+      "enable": false
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": false,
+      "events": [
+       [
+        "error",
+        ""
+       ],
+       [
+        "error",
+        "this PX4 ends a multicopter autotune only on stick input or on landing: move the sticks or land and disarm, and the tuned gains are applied on disarm (MC_AT_APPLY)"
+       ]
+      ]
+     }
+    ],
+    "final": {
+     "last_error": "this PX4 ends a multicopter autotune only on stick input or on landing: move the sticks or land and disarm, and the tuned gains are applied on disarm (MC_AT_APPLY)",
+     "active": "",
+     "return_mode": "",
+     "tested": [],
+     "snapshot": {
+      "armed": true,
+      "mode": "POSCTL",
+      "landed_state": 2,
+      "autotune_state": "running"
+     }
+    }
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_px4_stop_before_v118_fixed_wing",
+    "stack": "px4",
+    "mav_type": 1,
+    "firmware": "1.16.0",
+    "snapshot": {
+     "armed": true,
+     "landed_state": 2,
+     "mode": "POSCTL",
+     "autotune_state": "running",
+     "autotune_progress": 40
+    },
+    "steps": [
+     {
+      "op": "autotune",
+      "axis": "all",
+      "enable": false
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": true,
+      "events": [
+       [
+        "error",
+        ""
+       ],
+       [
+        "set_mode",
+        "LOITER"
+       ],
+       [
+        "update",
+        {
+         "autotune_state": "",
+         "autotune_progress": 0
+        }
+       ],
+       [
+        "console",
+        "AUTOTUNE",
+        "Autotune left, now in LOITER",
+        "warning"
+       ]
+      ]
+     }
+    ],
+    "final": {
+     "last_error": "",
+     "active": "",
+     "return_mode": "",
+     "tested": [],
+     "snapshot": {
+      "armed": true,
+      "mode": "POSCTL",
+      "landed_state": 2,
+      "autotune_state": "",
+      "autotune_progress": 0
+     }
+    }
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_px4_stop_before_v118_vtol",
+    "stack": "px4",
+    "mav_type": 20,
+    "firmware": "1.16.0",
+    "snapshot": {
+     "armed": true,
+     "landed_state": 2,
+     "mode": "POSCTL",
+     "autotune_state": "running"
+    },
+    "steps": [
+     {
+      "op": "autotune",
+      "axis": "all",
+      "enable": false
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": false,
+      "events": [
+       [
+        "error",
+        ""
+       ],
+       [
+        "error",
+        "this PX4 ends a multicopter autotune only on stick input or on landing: move the sticks or land and disarm, and the tuned gains are applied on disarm (MC_AT_APPLY)"
+       ]
+      ]
+     }
+    ],
+    "final": {
+     "last_error": "this PX4 ends a multicopter autotune only on stick input or on landing: move the sticks or land and disarm, and the tuned gains are applied on disarm (MC_AT_APPLY)",
+     "active": "",
+     "return_mode": "",
+     "tested": [],
+     "snapshot": {
+      "armed": true,
+      "mode": "POSCTL",
+      "landed_state": 2,
+      "autotune_state": "running"
+     }
+    }
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_px4_vtol_grounded",
+    "stack": "px4",
+    "mav_type": 20,
+    "snapshot": {
+     "armed": true,
+     "landed_state": 1
+    },
+    "steps": [
+     {
+      "op": "autotune",
+      "axis": "all",
+      "enable": true
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": false,
+      "events": [
+       [
+        "error",
+        ""
+       ],
+       [
+        "error",
+        "the vehicle is still on the ground: hold a stable hover before starting the autotune"
+       ]
+      ]
+     }
+    ],
+    "final": {
+     "last_error": "the vehicle is still on the ground: hold a stable hover before starting the autotune",
+     "active": "",
+     "return_mode": "",
+     "tested": [],
+     "snapshot": {
+      "armed": true,
+      "mode": "",
+      "landed_state": 1,
+      "autotune_state": null
+     }
+    }
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_px4_stop_then_stale_answer",
+    "stack": "px4",
+    "firmware": "1.18.0",
+    "snapshot": {
+     "armed": true,
+     "landed_state": 2,
+     "mode": "POSCTL"
+    },
+    "results": {
+     "212": [
+      0
+     ]
+    },
+    "steps": [
+     {
+      "op": "autotune",
+      "axis": "all",
+      "enable": true
+     },
+     {
+      "op": "autotune",
+      "axis": "all",
+      "enable": false
+     },
+     {
+      "op": "ack",
+      "result": 5,
+      "progress": 60
+     },
+     {
+      "op": "autotune",
+      "axis": "all",
+      "enable": true
+     },
+     {
+      "op": "ack",
+      "result": 5,
+      "progress": 80
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": true,
+      "events": [
+       [
+        "error",
+        ""
+       ],
+       [
+        "cmd",
+        212,
+        [
+         1.0,
+         0.0,
+         "nan",
+         "nan",
+         "nan",
+         "nan",
+         "nan"
+        ],
+        5.0,
+        0,
+        true,
+        []
+       ],
+       [
+        "update",
+        {
+         "autotune_state": "running",
+         "autotune_progress": 0
+        }
+       ],
+       [
+        "console",
+        "AUTOTUNE",
+        "Autotune started",
+        "success"
+       ]
+      ]
+     },
+     {
+      "result": true,
+      "events": [
+       [
+        "error",
+        ""
+       ],
+       [
+        "set_mode",
+        "LOITER"
+       ],
+       [
+        "update",
+        {
+         "autotune_state": "",
+         "autotune_progress": 0
+        }
+       ],
+       [
+        "console",
+        "AUTOTUNE",
+        "Autotune left, now in LOITER",
+        "warning"
+       ]
+      ]
+     },
+     {
+      "result": null,
+      "events": []
+     },
+     {
+      "result": true,
+      "events": [
+       [
+        "error",
+        ""
+       ],
+       [
+        "cmd",
+        212,
+        [
+         1.0,
+         0.0,
+         "nan",
+         "nan",
+         "nan",
+         "nan",
+         "nan"
+        ],
+        5.0,
+        0,
+        true,
+        []
+       ],
+       [
+        "update",
+        {
+         "autotune_state": "running",
+         "autotune_progress": 0
+        }
+       ],
+       [
+        "console",
+        "AUTOTUNE",
+        "Autotune started",
+        "success"
+       ]
+      ]
+     },
+     {
+      "result": null,
+      "events": [
+       [
+        "update",
+        {
+         "autotune_state": "running",
+         "autotune_progress": 80
+        }
+       ]
+      ]
+     }
+    ],
+    "final": {
+     "last_error": "",
+     "active": "",
+     "return_mode": "",
+     "tested": [],
+     "snapshot": {
+      "armed": true,
+      "mode": "POSCTL",
+      "landed_state": 2,
+      "autotune_state": "running",
+      "autotune_progress": 80
      }
     }
    }

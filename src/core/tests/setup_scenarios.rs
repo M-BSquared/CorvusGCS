@@ -116,6 +116,19 @@ impl SetupHost for Fake {
     fn mav_type(&self) -> i64 {
         self.mav()
     }
+    fn firmware_version(&self) -> Option<(i64, i64, i64)> {
+        let parts: Vec<i64> = self.sc["firmware"]
+            .as_str()
+            .unwrap_or("none")
+            .split('.')
+            .filter(|n| !n.is_empty())
+            .map(|n| n.parse().unwrap_or_default())
+            .collect();
+        match parts.as_slice() {
+            [major, minor, patch] => Some((*major, *minor, *patch)),
+            _ => None,
+        }
+    }
     fn send_command(
         &self,
         command: i64,

@@ -716,18 +716,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -886,18 +878,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -1056,18 +1040,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -1226,18 +1202,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -1396,18 +1364,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -1566,18 +1526,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -1736,18 +1688,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -1906,18 +1850,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -2076,18 +2012,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -2246,18 +2174,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -2416,18 +2336,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [
             [
@@ -2595,18 +2507,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [
             [
@@ -2774,18 +2678,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -2944,18 +2840,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -3114,18 +3002,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -3284,18 +3164,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -3454,18 +3326,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -3624,18 +3488,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -3794,18 +3650,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -3964,18 +3812,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -4134,18 +3974,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -4304,18 +4136,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -4474,18 +4298,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -4644,18 +4460,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -4814,18 +4622,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -4984,18 +4784,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -5154,18 +4946,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -5324,18 +5108,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -5494,18 +5270,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -5664,18 +5432,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -5834,18 +5594,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -6004,18 +5756,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -6174,18 +5918,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -6344,18 +6080,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -6514,18 +6242,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -6684,18 +6404,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -6854,18 +6566,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -7024,18 +6728,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -7194,18 +6890,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -7364,18 +7052,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -7534,18 +7214,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -7704,18 +7376,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -7874,18 +7538,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -8044,18 +7700,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -8214,18 +7862,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -8384,18 +8024,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -8554,18 +8186,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {
@@ -8724,18 +8348,10 @@
             "unsupported": ""
           },
           "autotune_off": {
-            "command": 212,
-            "params": [
-              0.0,
-              0.0,
-              "nan",
-              "nan",
-              "nan",
-              "nan",
-              "nan"
-            ],
-            "ok": true,
-            "unsupported": ""
+            "command": 0,
+            "params": [],
+            "ok": false,
+            "unsupported": "PX4 aborts an autotune on a flight mode change, not on a command"
           },
           "mission_refusals": [],
           "capabilities": {

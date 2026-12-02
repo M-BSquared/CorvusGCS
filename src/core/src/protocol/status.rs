@@ -49,6 +49,8 @@ pub trait StatusHost: Send + Sync {
     /// The `armed` and `kill_switch` flags the store holds.
     fn armed(&self) -> bool;
     fn kill_switch(&self) -> bool;
+    /// Is the autotune state "running"?
+    fn autotune_running(&self) -> bool;
     fn resolve_warnings(&self, kinds: &[&str]);
     /// Merges a warning into the vehicle state, tagged with the event it belongs to.
     fn merge_warning(&self, text: &str, level: &str, event: Option<&str>);
@@ -262,6 +264,15 @@ impl StatusEngine {
         };
         host.console("STATUSTEXT", text, level);
         let dialect = host.dialect();
+        // A mode-style autotune ends with the stack's own success line while
+        // the vehicle stays in the autotune mode, so the mode report cannot
+        // say it: this line is what tells the operator the tune is done.
+        if host.autotune_running() && Some(text) == dialect.autotune_success_text() {
+            let mut done = Map::new();
+            done.insert("autotune_state".into(), Value::from("done"));
+            done.insert("autotune_progress".into(), Value::from(100));
+            host.store_update(done);
+        }
         if let Some(event) = dialect.vehicle_event(text) {
             self.note_vehicle_event(host, &event, level);
             return;

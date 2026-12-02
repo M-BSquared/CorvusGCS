@@ -15,7 +15,7 @@ use corvus_link::plain::defs::constant_or;
 
 use super::common::{known_result_text, py_g};
 use super::flight::FlightSnapshot;
-use crate::dialect::Dialect;
+use crate::dialect::{is_vtol, vehicle_class, Dialect, VehicleClass};
 use crate::priority_lock::PriorityLock;
 
 /// How long a cancel waits for the calibration routine's own ACK.
@@ -37,6 +37,8 @@ pub trait SetupHost: Send + Sync {
     fn autotune_state(&self) -> String;
     fn dialect(&self) -> Dialect;
     fn mav_type(&self) -> i64;
+    /// The firmware version from AUTOPILOT_VERSION, or None before it arrived.
+    fn firmware_version(&self) -> Option<(i64, i64, i64)>;
     /// COMMAND_LONG and its ACK. Results in `interim` do not end the wait.
     fn send_command(
         &self,
@@ -66,6 +68,10 @@ struct State {
     active_calibration: String,
     autotune_return_mode: String,
     motors_tested: Vec<i64>,
+    /// A run ended by a mode change or a lost link, not by the command's own
+    /// verdict: answers still on the wire about it are stale and must not
+    /// bring it back. The next start clears it.
+    autotune_stale: bool,
 }
 
 /// The setup commands of one bridge.
@@ -264,34 +270,53 @@ impl SetupEngine {
     // --------------------------------------------------------- autotune
 
     /// Start or stop the autotune, however the connected stack runs one.
-    /// PX4 runs it as `DO_AUTOTUNE_ENABLE`; ArduPilot's is a flight mode, so
-    /// starting is a mode change to AUTOTUNE and stopping one back to where
-    /// the vehicle was. Starting is gated on armed and airborne; stopping on nothing.
+    /// PX4 runs it as `DO_AUTOTUNE_ENABLE`, which only ever starts a tune
+    /// and answers every re-send with the progress: leaving it is a flight
+    /// mode change, never the command with param1 zero. ArduPilot's is a
+    /// flight mode, so starting is a mode change to AUTOTUNE and stopping
+    /// one back to where the vehicle was. Starting is gated on armed and
+    /// airborne; the PX4 stop on a tune that is running.
     pub fn autotune(&self, host: &dyn SetupHost, axis: &str, enable: bool) -> bool {
-        if host.dialect().autotune_style() == "mode" {
-            return self.autotune_by_mode(host, enable);
+        let dialect = host.dialect();
+        match dialect.autotune_style() {
+            "mode" => self.autotune_by_mode(host, enable),
+            "command" if enable => self.autotune_by_command(host, axis),
+            "command" => self.autotune_stop(host),
+            _ => {
+                let _gate = host.lock().lock();
+                host.set_error("");
+                let plan = dialect.autotune_plan(host.mav_type(), enable);
+                host.set_error(&plan.unsupported);
+                false
+            }
         }
+    }
+
+    /// Start the PX4 autotune. The command is the tune's whole beginning:
+    /// PX4 answers at once (ACCEPTED, or IN_PROGRESS once it is running) and
+    /// reports the progress only when the command is sent again, which the
+    /// bridge does while the state store says the tune runs.
+    fn autotune_by_command(&self, host: &dyn SetupHost, axis: &str) -> bool {
         let _gate = host.lock().lock();
         host.set_error("");
-        // PX4's multicopter autotune always tunes all three axes: "all" is the
-        // only value on the wire.
-        let axis_val = if axis == "all" {
-            0.0
-        } else {
-            host.set_error(&format!("unknown autotune axis: {axis}"));
-            return false;
+        // PX4's multicopter autotune always tunes all three axes: "all" is
+        // the only value on the wire.
+        let axis_val = match axis {
+            "all" => 0.0,
+            other => {
+                host.set_error(&format!("unknown autotune axis: {other}"));
+                return false;
+            }
         };
-        let plan = host.dialect().autotune_plan(host.mav_type(), enable);
+        let plan = host.dialect().autotune_plan(host.mav_type(), true);
         if !plan.ok() {
             host.set_error(&plan.unsupported);
             return false;
         }
-        if enable {
-            let problem = self.autotune_precondition(host);
-            if !problem.is_empty() {
-                host.set_error(problem);
-                return false;
-            }
+        let problem = self.autotune_precondition(host);
+        if !problem.is_empty() {
+            host.set_error(problem);
+            return false;
         }
         if !host.connection_ready() {
             return host.command_failure(&format!("Autotune {axis}"), -2);
@@ -299,26 +324,83 @@ impl SetupEngine {
         let nan = f64::NAN;
         let result = host.send_command(
             plan.command,
-            &[if enable { 1.0 } else { 0.0 }, axis_val, nan, nan, nan, nan, nan],
+            &[1.0, axis_val, nan, nan, nan, nan, nan],
             5.0,
             0,
             true,
             &[],
         );
         if result != accepted() && result != constant_or("MAV_RESULT_IN_PROGRESS", 5) {
-            if enable {
-                host.update_autotune("failed", Some(0));
-            }
+            host.update_autotune("failed", Some(0));
             return host.command_failure(&format!("Autotune {axis}"), result);
         }
-        if enable {
-            host.update_autotune("running", Some(0));
-            host.console("AUTOTUNE", "Autotune started", "success");
-        } else {
-            host.update_autotune("", Some(0));
-            host.console("AUTOTUNE", "Autotune stopped", "warning");
-        }
+        self.state().autotune_stale = false;
+        host.update_autotune("running", Some(0));
+        host.console("AUTOTUNE", "Autotune started", "success");
         true
+    }
+
+    /// Leave the PX4 autotune. There is no stop command: PX4 ignores the
+    /// command's param1 and answers a re-send with the tune's progress, so
+    /// a running tune ends on a flight mode change, which is the pilot's
+    /// documented abort on the fixed wing and on the multicopter from
+    /// v1.18. The switch goes to the safest mode the vehicle is not
+    /// already in; the heartbeat's mode report confirms it. Refused when no
+    /// tune runs, when this module does not watch the flight mode (an
+    /// earlier multicopter keeps injecting, and Corvus will not say the
+    /// tune was left while it runs), and when there is nothing to switch
+    /// to: the transmitter is the operator's way out.
+    fn autotune_stop(&self, host: &dyn SetupHost) -> bool {
+        host.set_error("");
+        if host.autotune_state() != "running" {
+            host.set_error("the autotune is not running");
+            return false;
+        }
+        if !host
+            .dialect()
+            .autotune_mode_change_ends_run(host.mav_type(), host.firmware_version())
+        {
+            host.set_error(
+                "this PX4 ends a multicopter autotune only on stick input or on landing: move the sticks or land and disarm, and the tuned gains are applied on disarm (MC_AT_APPLY)",
+            );
+            return false;
+        }
+        let current = host.snapshot().mode;
+        let target = host
+            .dialect()
+            .autotune_stop_mode(host.mav_type(), &current, &|m| host.has_mode(m));
+        if target.is_empty() {
+            host.set_error("no mode to switch to. Change the flight mode on the transmitter to leave the autotune");
+            return false;
+        }
+        if !host.set_mode(&target) {
+            return false;
+        }
+        self.state().autotune_stale = true;
+        host.update_autotune("", Some(0));
+        host.console("AUTOTUNE", &format!("Autotune left, now in {target}"), "warning");
+        true
+    }
+
+    /// The heartbeat reported a mode change that left a running autotune:
+    /// the pilot's abort, or the stop's own switch confirmed by the vehicle.
+    /// The run clears, and an answer still on the wire about it must not
+    /// bring it back.
+    pub fn note_autotune_left(&self, host: &dyn SetupHost, mode: &str) {
+        self.state().autotune_stale = true;
+        host.update_autotune("", Some(0));
+        host.console(
+            "AUTOTUNE",
+            &format!("Autotune left by the mode change to {mode}"),
+            "warning",
+        );
+    }
+
+    /// The link was closed and opened again: the run the old link had is
+    /// over, and a late answer from before the reconnect must not
+    /// resurrect it.
+    pub fn forget_link(&self) {
+        self.state().autotune_stale = true;
     }
 
     fn autotune_by_mode(&self, host: &dyn SetupHost, enable: bool) -> bool {
@@ -342,6 +424,7 @@ impl SetupEngine {
             // Only after the switch is accepted, so a refused tune does not
             // leave a return mode nobody is going to use.
             self.state().autotune_return_mode = if previous != mode { previous } else { String::new() };
+            self.state().autotune_stale = false;
             host.update_autotune("running", Some(0));
             host.console(
                 "AUTOTUNE",
@@ -368,6 +451,7 @@ impl SetupEngine {
             return false;
         }
         self.state().autotune_return_mode.clear();
+        self.state().autotune_stale = true;
         host.update_autotune("", Some(0));
         host.console("AUTOTUNE", &format!("Autotune left, now in {target}"), "warning");
         true
@@ -376,13 +460,19 @@ impl SetupEngine {
     /// Why the autotune cannot start right now, or "" when it can. An unknown
     /// landed state is not treated as being on the ground: PX4 remains the
     /// authority and rejects the tune itself if the vehicle really is grounded.
+    /// A genuine fixed wing cannot hover, so it is told to cruise instead; a
+    /// VTOL tunes its hover through the multicopter family, so it hovers.
     pub fn autotune_precondition(&self, host: &dyn SetupHost) -> &'static str {
         let snap = host.snapshot();
         if !snap.armed {
             return "the autotune runs in flight: arm the vehicle and take off before starting it";
         }
         if snap.landed_state.unwrap_or(0) == constant_or("MAV_LANDED_STATE_ON_GROUND", 1) {
-            return "the vehicle is still on the ground: hold a stable hover before starting the autotune";
+            return if vehicle_class(host.mav_type()) == VehicleClass::Plane && !is_vtol(host.mav_type()) {
+                "the vehicle is still on the ground: take off and reach steady cruise in an altitude stabilized mode before starting the autotune"
+            } else {
+                "the vehicle is still on the ground: hold a stable hover before starting the autotune"
+            };
         }
         ""
     }
@@ -390,7 +480,13 @@ impl SetupEngine {
     /// Latch the autotune's progress and outcome out of its COMMAND_ACK. PX4
     /// re-acknowledges the command for the whole run: one IN_PROGRESS ack per
     /// step carrying `progress` 0 to 100, then a final one with the outcome.
+    /// A run that ended on a mode change or a lost link takes no answer any
+    /// more: one still on the wire would bring it back, and the resumed
+    /// polling would start a fresh tune on an idle PX4.
     pub fn handle_autotune_ack(&self, host: &dyn SetupHost, result: i64, progress: i64) {
+        if self.state().autotune_stale {
+            return;
+        }
         if result == constant_or("MAV_RESULT_IN_PROGRESS", 5) {
             host.update_autotune("running", Some(progress.clamp(0, 100)));
             return;

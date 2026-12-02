@@ -143,6 +143,20 @@ struct Inner {
     request_sent: bool,
 }
 
+fn firmware_of(spec: &Json) -> Option<(i64, i64, i64)> {
+    let parts: Vec<i64> = spec["firmware"]
+        .as_str()
+        .unwrap_or("none")
+        .split('.')
+        .filter(|n| !n.is_empty())
+        .map(|n| n.parse().unwrap_or_default())
+        .collect();
+    match parts.as_slice() {
+        [major, minor, patch] => Some((*major, *minor, *patch)),
+        _ => None,
+    }
+}
+
 struct Fake {
     sc: Json,
     lock: PriorityLock,
@@ -213,7 +227,7 @@ impl Fake {
                 rangefinder_seen: sc["rangefinder_seen"].as_f64(),
                 last_boot_ms: sc["last_boot_ms"].as_i64(),
                 kill_evidence: None,
-                firmware: None,
+                firmware: firmware_of(sc),
                 board: (0, 0),
                 encoding: "unset".into(),
                 request_sent: true,
@@ -399,6 +413,8 @@ impl ReceiveHost for Fake {
             armed: flag("armed"),
             kill_switch: flag("kill_switch"),
             flight_termination: flag("flight_termination"),
+            mode: s.snap.get("mode").and_then(Json::as_str).unwrap_or("").to_string(),
+            autotune_running: s.snap.get("autotune_state").and_then(Json::as_str) == Some("running"),
         }
     }
     fn resolve_warnings(&self, kinds: &[&str]) {
@@ -475,6 +491,9 @@ impl ReceiveHost for Fake {
     }
     fn handle_autotune_ack(&self, result: i64, progress: i64) {
         self.call("autotune_ack", vec![json!(result), json!(progress)]);
+    }
+    fn handle_autotune_left(&self, mode: &str) {
+        self.call("handle_autotune_left", vec![json!(mode)]);
     }
     fn handle_mission_request(&self, msg: &Message, as_int: bool) {
         self.call("handle_mission_request", vec![json!(msg.name()), json!(as_int)]);

@@ -347,6 +347,12 @@ impl VehicleClass {
     }
 }
 
+/// Is this MAV_TYPE a VTOL, flying both ways? Its hover is the multicopter
+/// family's, and so is the module its autotune runs through.
+pub fn is_vtol(mav_type: i64) -> bool {
+    (19..=25).contains(&mav_type)
+}
+
 /// MAV_TYPE to which firmware family's parameters the vehicle carries.
 pub fn vehicle_class(mav_type: i64) -> VehicleClass {
     if COPTER_TYPES.contains(&mav_type) {
@@ -1298,13 +1304,23 @@ impl Dialect {
         }
     }
 
+    /// The command that runs the autotune, or the reason there is none.
+    /// PX4's `DO_AUTOTUNE_ENABLE` only ever starts a tune: the receiver sets
+    /// the module's start parameter and never reads param1, so disabling by
+    /// param1 is not a thing the firmware does and leaving the tune is a
+    /// flight mode change (`autotune_stop_mode` picks one).
     pub fn autotune_plan(&self, mav_type: i64, enable: bool) -> CommandPlan {
         match self.stack {
             Stack::Px4 => {
+                if !enable {
+                    return CommandPlan::unsupported(
+                        "PX4 aborts an autotune on a flight mode change, not on a command",
+                    );
+                }
                 let nan = f64::NAN;
                 CommandPlan::new(
                     constant_or("MAV_CMD_DO_AUTOTUNE_ENABLE", 212),
-                    &[if enable { 1.0 } else { 0.0 }, 0.0, nan, nan, nan, nan, nan],
+                    &[1.0, 0.0, nan, nan, nan, nan, nan],
                 )
             }
             Stack::ArduPilot => {
@@ -1316,6 +1332,58 @@ impl Dialect {
             }
             Stack::Generic => CommandPlan::unsupported("Corvus does not know how this autopilot runs an autotune"),
             Stack::Betaflight => CommandPlan::unsupported("Betaflight takes no commands over MAVLink"),
+        }
+    }
+
+    /// The flight mode that leaves a running autotune on the command-style
+    /// stack, or "". PX4 has no stop command (the receiver ignores the
+    /// command's param1, and its documented abort is a mode change), so the
+    /// stop is a switch: HOLD first, then POSCTL, then ALTCTL, then the
+    /// first of the stack's own table, each only when the vehicle offers it
+    /// and is not already in it.
+    pub fn autotune_stop_mode(&self, mav_type: i64, current: &str, offered: &dyn Fn(&str) -> bool) -> String {
+        if self.stack != Stack::Px4 {
+            return String::new();
+        }
+        let mut wanted: Vec<&str> = vec![self.hold_mode(mav_type), "POSCTL", "ALTCTL"];
+        let table = self.available_modes(mav_type, None);
+        wanted.extend(table.iter().map(String::as_str));
+        wanted
+            .into_iter()
+            .find(|m| !m.is_empty() && *m != current && offered(m))
+            .map(str::to_string)
+            .unwrap_or_default()
+    }
+
+    /// The STATUSTEXT that says a mode-style autotune finished successfully,
+    /// or None on a stack that does not report one. ArduPilot's autotune
+    /// modes (the copter's is the verified one) end with exactly this line
+    /// while the vehicle stays in the autotune mode, so the mode report
+    /// cannot carry the completion.
+    pub fn autotune_success_text(&self) -> Option<&'static str> {
+        match self.stack {
+            Stack::ArduPilot => Some("AutoTune: Success"),
+            _ => None,
+        }
+    }
+
+    /// Does a flight mode change end a running autotune on this stack? PX4's
+    /// fixed wing module aborts on the switch on every supported version; the
+    /// multicopter module (which a VTOL tunes its hover through) only watches
+    /// the flight mode from v1.18, and before that a tune ends on stick
+    /// motion or on landing and disarming. An unknown version gets the safe
+    /// answer, so only advice that is true on every version is given.
+    pub fn autotune_mode_change_ends_run(&self, mav_type: i64, firmware: Option<(i64, i64, i64)>) -> bool {
+        match self.stack {
+            Stack::Px4 => {
+                if !is_vtol(mav_type) && vehicle_class(mav_type) == VehicleClass::Plane {
+                    return true;
+                }
+                matches!(firmware, Some((major, minor, _)) if (major, minor) >= (1, 18))
+            }
+            // Leaving the mode is the stop on the mode-style stack; an
+            // unknown stack cannot run a tune to stop.
+            Stack::ArduPilot | Stack::Generic | Stack::Betaflight => true,
         }
     }
 

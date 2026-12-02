@@ -61,6 +61,7 @@ pub struct Group {
     pub title: String,
     pub hint: String,
     pub autotune: bool,
+    pub fixed_wing: bool,
     pub tune: Tune,
     pub charts: Vec<ChartSpec>,
     pub sections: Vec<Section>,
@@ -110,6 +111,7 @@ pub fn parse_doc(v: &Value) -> Doc {
                         title: s(g, "title"),
                         hint: s(g, "hint"),
                         autotune: g.get("kind").and_then(Value::as_str) == Some("autotune"),
+                        fixed_wing: g.get("family").and_then(Value::as_str) == Some("FW"),
                         tune: Tune {
                             mode: if s(&tune, "mode").is_empty() {
                                 "manual".into()
@@ -254,8 +256,9 @@ pub fn reboot_reason(restart_pending: bool, g: &Group) -> &'static str {
 
 /// Why the tune cannot start right now, or empty when it can. The gate names
 /// the missing precondition: "cannot autotune" would tell an operator standing
-/// in a field nothing they can act on.
-pub fn gate_text(connected: bool, armed: bool, landed: i64, no_axis: bool) -> &'static str {
+/// in a field nothing they can act on. A fixed wing is told to cruise, not to
+/// hover.
+pub fn gate_text(connected: bool, armed: bool, landed: i64, no_axis: bool, fixed_wing: bool) -> &'static str {
     if !connected {
         "No link to the vehicle. Connect before autotuning."
     } else if no_axis {
@@ -267,7 +270,11 @@ pub fn gate_text(connected: bool, armed: bool, landed: i64, no_axis: bool) -> &'
     } else if !armed {
         "The autotune runs in flight. Arm the vehicle and take off first."
     } else if landed == 1 {
-        "The vehicle is still on the ground. Hold a stable hover, then start the tune."
+        if fixed_wing {
+            "The vehicle is still on the ground. Take off and fly at cruise speed in an altitude stabilized mode, then start the tune."
+        } else {
+            "The vehicle is still on the ground. Hold a stable hover, then start the tune."
+        }
     } else {
         ""
     }
@@ -384,26 +391,52 @@ mod tests {
     #[test]
     fn the_gate_names_the_missing_precondition_in_the_web_pages_order() {
         assert_eq!(
-            gate_text(false, true, 2, true),
+            gate_text(false, true, 2, true, false),
             "No link to the vehicle. Connect before autotuning."
         );
         assert_eq!(
-            gate_text(true, false, 0, true),
+            gate_text(true, false, 0, true, false),
             "No axis is selected. Tick at least one above before taking off."
         );
         assert_eq!(
-            gate_text(true, true, 2, true),
+            gate_text(true, true, 2, true, false),
             "No axis is selected. Land and disarm to tick at least one."
         );
         assert_eq!(
-            gate_text(true, false, 0, false),
+            gate_text(true, false, 0, false, false),
             "The autotune runs in flight. Arm the vehicle and take off first."
         );
         assert_eq!(
-            gate_text(true, true, 1, false),
+            gate_text(true, true, 1, false, false),
             "The vehicle is still on the ground. Hold a stable hover, then start the tune."
         );
-        assert_eq!(gate_text(true, true, 2, false), "");
+        assert_eq!(gate_text(true, true, 2, false, false), "");
+    }
+
+    #[test]
+    fn a_fixed_wing_is_told_to_cruise_not_to_hover() {
+        assert_eq!(
+            gate_text(true, true, 1, false, true),
+            "The vehicle is still on the ground. Take off and fly at cruise speed in an altitude stabilized mode, then start the tune."
+        );
+        assert_eq!(gate_text(true, true, 2, false, true), "");
+    }
+
+    #[test]
+    fn the_autotune_family_names_the_fixed_wing_and_a_missing_one_does_not() {
+        let group = |family: Value| {
+            parse_doc(&json!({"groups": [{"id": "autotune", "kind": "autotune", "family": family}]}))
+                .groups
+                .into_iter()
+                .next()
+        };
+        assert!(group(json!("FW")).expect("one group").fixed_wing);
+        assert!(!group(json!("MC")).expect("one group").fixed_wing);
+        assert!(!group(json!("ARDUPILOT")).expect("one group").fixed_wing);
+        assert!(
+            !group(Value::Null).expect("one group").fixed_wing,
+            "a page without a family keeps the hover wording"
+        );
     }
 
     fn axis_field(value: f64) -> Field {

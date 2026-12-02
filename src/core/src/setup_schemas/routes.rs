@@ -159,7 +159,7 @@ fn api_tuning(core: &Core, req: &Request) -> Response {
         return finish(ardupilot_tuning::build(&values, vehicle(&h)), &h, &values);
     }
     let values = fetch(&h, &tuning::param_names(), fresh(req));
-    finish(tuning::build(&values), &h, &values)
+    finish(tuning::build(&values, vehicle(&h)), &h, &values)
 }
 
 fn api_battery(core: &Core, req: &Request) -> Response {

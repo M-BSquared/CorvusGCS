@@ -123,12 +123,17 @@ impl Frame<'_> {
     }
 }
 
-/// The store flags the heartbeat branch reads back.
-#[derive(Debug, Clone, Copy, Default)]
+/// The store flags the heartbeat branch reads back: what the vehicle last
+/// reported, before this heartbeat overwrites it.
+#[derive(Debug, Clone, Default)]
 pub struct StoreFlags {
     pub armed: bool,
     pub kill_switch: bool,
     pub flight_termination: bool,
+    /// The mode the vehicle last reported, "" before it reported one.
+    pub mode: String,
+    /// Is the autotune state "running"?
+    pub autotune_running: bool,
 }
 
 /// What the receive path asks of the bridge it runs on.
@@ -180,6 +185,8 @@ pub trait ReceiveHost: Send + Sync {
     fn write_tlog(&self, frame: &Frame);
     fn record_scope(&self, frame: &Frame);
     fn handle_autotune_ack(&self, result: i64, progress: i64);
+    /// The heartbeat reported a mode change that left a running autotune.
+    fn handle_autotune_left(&self, mode: &str);
     fn handle_mission_request(&self, msg: &Message, as_int: bool);
     fn handle_mission_ack(&self, msg: &Message);
     fn handle_mission_count(&self, msg: &Message);
@@ -1046,6 +1053,20 @@ impl ReceivePath {
                 host.clear_prearm_reasons();
             }
             host.resolve_warnings(&["prearm"]);
+        }
+        // Both stacks end a running autotune on a mode change where the
+        // module watches the flight mode: the fixed wing's abort on every
+        // PX4, the multicopter's from v1.18, and the mode-style stack's
+        // always. The switch into the autotune mode itself is the start,
+        // not a leave; where the module ignores the switch, the run stays.
+        if before.autotune_running
+            && !before.mode.is_empty()
+            && !mode.is_empty()
+            && before.mode != mode
+            && mode != dialect.autotune_mode(mav_type)
+            && dialect.autotune_mode_change_ends_run(mav_type, host.firmware_version())
+        {
+            host.handle_autotune_left(&mode);
         }
         host.roll_tlog_on_disarm(armed);
         // A heartbeat recovers a degraded link; recompute quality. When no

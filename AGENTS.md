@@ -307,7 +307,7 @@ differences is a silent wrong answer rather than an error:
 | Compass calibration | `PREFLIGHT_CALIBRATION` param2 | `DO_START_MAG_CAL` |
 | Accelerometer positions | detected by the firmware | confirmed by the GCS with `ACCELCAL_VEHICLE_POS` |
 | ESC calibration | `PREFLIGHT_CALIBRATION` param7 | `ESC_CALIBRATION` parameter + reboot (not offered) |
-| Autotune | `DO_AUTOTUNE_ENABLE` | the AUTOTUNE flight mode |
+| Autotune | `DO_AUTOTUNE_ENABLE` only starts a tune: leaving it is a flight mode change (PX4 ignores param1; the multicopter module only tunes through a mode change from v1.18, the fixed wing on every version, so below that the ground station says so and refuses) and the progress is polled by re-sending the command | the AUTOTUNE flight mode |
 | Mission item 0 | the first item | home |
 | Mission mode | `MISSION` | `AUTO` |
 | Mission start | `MISSION_START` (first, last), which also arms | arm in GUIDED (AUTO on a plane), then `MISSION_START` with 0, 0 |

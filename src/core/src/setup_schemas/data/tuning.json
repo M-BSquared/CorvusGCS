@@ -44,6 +44,7 @@
    "Yaw"
   ],
   "AXES_HINT": "Choose on the ground: parameters cannot be written while armed. One axis per flight takes longer, but a tune that misbehaves is easier to abort.",
+  "FW_AXES_HINT": "Pick the axes before the flight: PX4 reads them when the tune starts. One axis per flight takes longer, but a tune that misbehaves is easier to abort.",
   "MC_RATE_SECTIONS": [
    [
     "roll",
@@ -610,10 +611,18 @@
   ],
   "AUTOTUNE_STEPS": [
    "Fly somewhere open, with room to drift, and keep a hand on the sticks.",
-   "Take off and hold a stable hover in Position or Altitude mode, 3-10 m up.",
+   "Take off and hold a stable hover in Position or Altitude mode, between 4 and 20 m up.",
    "Start the tune and let go of the sticks. The autopilot injects its own steps and needs a clean response to measure.",
    "Expect roughly a minute of visible twitching, one axis at a time.",
    "Land and disarm to apply the gains, then test them gently before flying the aircraft normally."
+  ],
+  "FW_AUTOTUNE_STEPS": [
+   "Fly somewhere open, in calm air, with altitude to spare and room to turn.",
+   "Fly at cruise speed in an altitude stabilized mode and let the aircraft settle.",
+   "Start the tune and keep the sticks still. PX4 flies its own sweeps on each selected axis and needs a clean response to measure.",
+   "Expect the aircraft to rock and swing while each axis is measured.",
+   "With the apply setting at its default the new gains are applied in flight; if the response turns unstable in the first seconds PX4 reverts to the old gains.",
+   "Land and check the result before flying the aircraft normally."
   ],
   "MC_AUTOTUNE_FIELDS": [
    [
@@ -641,9 +650,48 @@
     "Start from an aux switch",
     "",
     "Lets the tune be triggered from the transmitter instead of the ground station."
+   ],
+   [
+    "FW_AT_SYSID_F0",
+    "Sweep start frequency",
+    "Hz",
+    "The frequency the injected sweep starts from."
+   ],
+   [
+    "FW_AT_SYSID_F1",
+    "Sweep end frequency",
+    "Hz",
+    "The frequency the injected sweep runs to."
+   ],
+   [
+    "FW_AT_SYSID_TIME",
+    "Maneuver time per axis",
+    "s",
+    "How long the excitation runs on each axis."
+   ],
+   [
+    "FW_AT_SYSID_TYPE",
+    "Excitation signal",
+    "",
+    "The shape of the injected excitation.",
+    [
+     {
+      "value": 0,
+      "label": "Step"
+     },
+     {
+      "value": 1,
+      "label": "Linear sine sweep"
+     },
+     {
+      "value": 2,
+      "label": "Logarithmic sine sweep"
+     }
+    ]
    ]
   ],
   "AUTOTUNE_RUNNING_TEXT": "The autopilot is exciting each axis in turn and measuring the response. Keep your hands off the sticks and hold the hover. Stop the tune at any time if the vehicle misbehaves.",
+  "FW_AUTOTUNE_RUNNING_TEXT": "The autopilot is flying its own sweeps on each selected axis and measuring the response. Keep the sticks still and let it fly. Stop the tune at any time if the aircraft misbehaves.",
   "TUNE_NONE_TEXT": "This firmware has no autotune. Set the gains by hand below, on the ground.",
   "APPLY_DONE_TEXT": {
    "0": "The tune finished. The gains were not applied because the apply setting is Never, so nothing on the vehicle has changed.",
@@ -1536,6 +1584,16 @@
     "label": "Yaw"
    }
   ],
+  "AUTOTUNE_OPTIONS_BITS": [
+   {
+    "bit": 0,
+    "label": "Disable FLTD update by Autotune"
+   },
+   {
+    "bit": 1,
+    "label": "Disable FLTT update by Autotune"
+   }
+  ],
   "COPTER_AUTOTUNE_FIELDS": [
    [
     "AUTOTUNE_AGGR",
@@ -1555,16 +1613,16 @@
     "AUTOTUNE_LEVEL",
     "Tuning level",
     "",
-    "1 is very soft, 10 is very sharp. 6 is the default and is a reasonable first flight for most airframes."
+    "1 is very soft, 10 is very sharp. 6 is the default and is a reasonable first flight for most airframes. 0 keeps the current RMAX and TCONST values and tunes only the PID values."
    ]
   ],
   "COPTER_AUTOTUNE_STEPS": [
    "Fly somewhere open and calm. The tune needs room to drift and is thrown off by wind.",
-   "Take off and hold a stable hover in Loiter or AltHold, 5-10 m up.",
+   "Take off and hold a stable hover in Loiter or AltHold, 5 to 10 m up.",
    "Start the tune. Corvus switches the vehicle into AUTOTUNE mode; ArduPilot takes the sticks from there.",
    "Let go of the sticks. Expect visible twitching, one axis at a time, for several minutes. Nudging a stick pauses the tune, it does not break it.",
-   "When ArduPilot reports the tune is complete, land with the throttle down and leave the mode switch in AUTOTUNE to keep the new gains, then disarm.",
-   "Switching out of AUTOTUNE before landing discards the result; test the new gains gently before flying the aircraft normally."
+   "When ArduPilot reports the tune is complete, it flies the original gains again. Switch out of AUTOTUNE and back in to fly the tuned gains and test them.",
+   "Land and disarm while still in AUTOTUNE to keep the new gains; disarming in any other mode discards the result. Test the tuned gains gently before flying the aircraft normally."
   ],
   "PLANE_AUTOTUNE_STEPS": [
    "Fly somewhere open, in calm air, with plenty of altitude.",
