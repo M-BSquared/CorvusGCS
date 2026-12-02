@@ -11,7 +11,7 @@ build, to test or to run.
 | `plain::codec` | `pack_payload` (MAVLink 2 trims trailing zeros) and `unpack_payload` (a short payload reads zero filled) |
 | `plain::frame` | `encode` (v1 and v2, CRC_EXTRA), the stream `Parser` (resyncs on a bad checksum), `Signing` (SHA-256) |
 | `plain::crc` | the x25 checksum |
-| `plain::connection` | `open("udpin:...")` from a connection string (udp, udpin, udpout, udpbcast, tcp, tcpin, mcast, uds, serial, `device,baud`), `recv(timeout)` frames and messages with a signature check, `send`, the systems heard, counters; no thread of its own, and a lost stream is an error for the caller's reconnect loop |
+| `plain::connection` | `open("udpin:...")` from a connection string (udp, udpin, udpout, udpbcast, tcp, tcpin, mcast, uds, serial, `device,baud`), `recv(timeout)` frames and messages with a signature check, `send`, the systems heard, counters, an optional transmit observer that sees the bytes `send` wrote (`write_raw` stays invisible); no thread of its own, and a lost stream is an error for the caller's reconnect loop |
 | `plain::transport`, `plain::websocket` | the links, bytes in and out |
 | `plain::param_value`, `msp`, `shell_text`, `time` | parameter value encoding, MSP for Betaflight, NSH console text, MAVLink time stamps |
 

@@ -393,7 +393,7 @@ fn coerce_forwarding(raw: &Value) -> Option<Map> {
             out.insert(k.into(), b.into());
         }
     }
-    for k in ["host", "listen_host"] {
+    for k in ["host", "listen_host", "tcp_listen_host"] {
         if let Some(s) = raw
             .get(k)
             .and_then(Value::as_str)
@@ -418,6 +418,14 @@ fn coerce_forwarding(raw: &Value) -> Option<Map> {
         .filter(|p| (0..=65535).contains(p))
     {
         out.insert("listen_port".into(), p.into());
+    }
+    if let Some(p) = raw
+        .get("tcp_listen_port")
+        .filter(|v| json::is_int(v))
+        .and_then(Value::as_i64)
+        .filter(|p| (0..=65535).contains(p))
+    {
+        out.insert("tcp_listen_port".into(), p.into());
     }
     if let Some(list) = raw.get("endpoints").and_then(Value::as_array) {
         let kept: Vec<Value> = list
@@ -1049,6 +1057,39 @@ mod tests {
         let mut c = Coercers::default();
         c.insert("battery", Arc::new(|_| None));
         assert!(build(raw.as_object().unwrap(), &c).block("battery").is_none());
+    }
+
+    #[test]
+    fn forwarding_carries_the_tcp_router_keys() {
+        let raw = json!({"forwarding": {
+            "tcp_listen_host": " 10.0.0.3 ",
+            "tcp_listen_port": 14552
+        }});
+        let cfg = build(raw.as_object().unwrap(), &Coercers::default());
+        let block = cfg.block("forwarding").expect("the block survives");
+        assert_eq!(block["tcp_listen_host"], json!("10.0.0.3"));
+        assert_eq!(block["tcp_listen_port"], json!(14552));
+        // 0 is a value, the listener off, not an absent key.
+        let raw = json!({"forwarding": {"enabled": true, "tcp_listen_port": 0}});
+        let cfg = build(raw.as_object().unwrap(), &Coercers::default());
+        assert_eq!(cfg.block("forwarding").unwrap()["tcp_listen_port"], json!(0));
+        // Wrong types and out of range ports are dropped; the block's mates stay.
+        let raw = json!({"forwarding": {
+            "enabled": true,
+            "tcp_listen_host": 7,
+            "tcp_listen_port": 70000
+        }});
+        let cfg = build(raw.as_object().unwrap(), &Coercers::default());
+        let block = cfg.block("forwarding").expect("the valid keys survive");
+        assert!(block.get("tcp_listen_host").is_none());
+        assert!(block.get("tcp_listen_port").is_none());
+        let raw = json!({"forwarding": {"enabled": true, "tcp_listen_port": 14552.0}});
+        let cfg = build(raw.as_object().unwrap(), &Coercers::default());
+        assert!(cfg.block("forwarding").unwrap().get("tcp_listen_port").is_none());
+        // Nothing usable: the whole block goes, as an empty one does.
+        let raw = json!({"forwarding": {"tcp_listen_host": "  ", "tcp_listen_port": -1}});
+        let cfg = build(raw.as_object().unwrap(), &Coercers::default());
+        assert!(cfg.block("forwarding").is_none());
     }
 
     #[test]

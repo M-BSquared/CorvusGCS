@@ -358,10 +358,44 @@ neither PX4 SITL nor QGroundControl. From a source checkout, `./run.sh`.
 - [ ] Commands on, a disarmed mode change from QGC: injected from a configured
       address, refused (and named in the LINK tab) from an unlisted one. If QGC
       still transmits as sysid 254, the conflict warning latches.
+- [ ] Routing, TCP listener on (LINK tab, "Accept TCP connections", port
+      5760), a second station with a TCP link (Mission Planner or MAVProxy):
+      it is fed the vehicle's frames and Corvus' own heartbeats (system 254)
+      at 1 Hz, `tcp_peers` names it, and with "Let it command the aircraft"
+      on a disarmed mode change from it goes through while it is refused
+      when off.
+- [ ] Two stations at once (QGC over UDP, one over TCP): both see the
+      vehicle's frames, the TCP station also sees the UDP station's
+      injected commands, and nothing loops. A `tcp:` entry in
+      `forwarding.endpoints` feeds a mavlink-router the same way.
 - [ ] Kill SITL for 10 s: degraded at about 3 s, reconnect at about 8 s, a
       fresh tlog per cycle. Restart SITL: home cleared, then re-requested.
 - [ ] This machine: `~/.corvus/config.json` still has `udp:0.0.0.0:14540`,
       PX4's onboard port. Switch it to `udp:0.0.0.0:14550` on the LINK tab.
+
+### 1.1a MAVLink routing findings (2026-12-02)
+
+The second station forwarder is a router now (`src/core/src/forwarder.rs`):
+a TCP listener for stations, `tcp:` endpoints dialled out with backoff,
+station to station routing among TCP stations, and Corvus' own frames
+mirrored byte for byte. Held by `forwarder_routing_scenarios.rs`,
+`forwarding_routes.rs` and `bridge_udp.rs`; seen live by `verify` against an
+`nc` station. Open:
+
+* P3 The LINK tab's share card cannot show a live station count or counters:
+      it re-reads `GET /api/forwarding` only when the tab is built and after
+      a save, and every save restarts the forwarder, which drops attached TCP
+      stations, so the count and the counters are always zero on screen. The
+      routing state needs a pushed update while the card is open (or a slow
+      refresh of it), and `POST /api/forwarding` could apply config changes
+      without rebuilding the forwarder.
+* P3 The share card's strings (UDP and TCP) are plain English, the page's
+      pre existing convention; a pass through the translation layer with
+      `de`, `fr` and `dl` entries is open.
+* P3 `src/README.md`'s "Second station forwarder" row still describes the
+      UDP mirror and names deleted Python tooling; update it for the router
+      (TCP listener, `tcp:` endpoints, `feed_own`, `routing()`, the new test
+      files).
 
 ### 1.2 PX4 SITL: the audit findings
 

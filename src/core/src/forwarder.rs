@@ -1,19 +1,35 @@
-//! Second station forwarding (`mavlink_forwarder.py`): every frame the
-//! vehicle link receives is mirrored to UDP endpoints (QGroundControl on
-//! 127.0.0.1:14550 by default), and, when the operator allows it, whole frames
-//! from the configured endpoints are put on the vehicle's uplink.
+//! Second station forwarding (`mavlink_forwarder.py`), grown into a MAVLink
+//! router: every frame the vehicle link receives is mirrored to UDP endpoints
+//! (QGroundControl on 127.0.0.1:14550 by default) and to every TCP station,
+//! and, when the operator allows it, whole frames from the stations are put
+//! on the vehicle's uplink.
 //!
-//! The receive loop only appends to a bounded drop-oldest queue that a sender
-//! thread drains, so a wedged endpoint never stalls the link to the aircraft.
-//! Inbound datagrams are split into whole MAVLink frames before anything is
-//! injected. An endpoint is learned only on a whole frame, may command only
-//! when the operator named it, and the vehicle link's own socket is never
-//! mirrored to. Two threads, one socket, all released by [`Forwarder::stop`].
+//! The router side is TCP: a port the operator opens accepts any number of
+//! stations, and `endpoints` entries written as `tcp:host:port` are dialed
+//! and redialed. Frames flow between all stations and the vehicle, minus the
+//! connection they came from, and Corvus' own transmissions (its heartbeats,
+//! parameter requests, mission uploads) are mirrored out byte for byte
+//! through [`Forwarder::feed_own`], so a second station sees the same
+//! conversation and does not repeat it.
+//!
+//! The receive loops only append to bounded drop-oldest queues that sender
+//! threads drain, so a wedged endpoint never stalls the link to the aircraft.
+//! Inbound bytes are split into whole MAVLink frames before anything is
+//! injected. A UDP endpoint is learned only on a whole frame and may command
+//! only when the operator named it; a TCP connection commands when the
+//! operator allowed commanding at all, because it was opened deliberately: a
+//! client dialed the port the operator chose, or Corvus dialed a configured
+//! endpoint. Frames under Corvus' own system id are never injected, the
+//! vehicle link's own socket is never mirrored to, and nothing is ever sent
+//! back to the connection it came from. Every thread, socket and queue is
+//! released by [`Forwarder::stop`].
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -27,6 +43,7 @@ pub const DEFAULT_PORT: u16 = 14550;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_LISTEN_HOST: &str = "127.0.0.1";
 pub const DEFAULT_LISTEN_PORT: u16 = 14551;
+pub const DEFAULT_TCP_LISTEN_HOST: &str = "127.0.0.1";
 
 const STX_V1: u8 = 0xFE;
 const STX_V2: u8 = 0xFD;
@@ -37,6 +54,17 @@ const IFLAG_SIGNED: u8 = 0x01;
 const MAX_FRAME: usize = 280;
 const MAX_QUEUE: usize = 2000;
 const MAX_RX_BUFFERS: usize = 64;
+/// Frames a single TCP station may owe its writer before the oldest is
+/// dropped: the newest telemetry survives a slow reader.
+const MAX_TCP_QUEUE: usize = 512;
+const TCP_CHUNK: usize = 4096;
+const TCP_BACKLOG: i32 = 16;
+/// How long one write to a station may take: a client that stops draining is
+/// dropped after this, never allowed to stall the others.
+const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long one dial attempt may hold its thread, so `stop` stays fast.
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const ACCEPT_POLL: Duration = Duration::from_millis(50);
 /// The system id Corvus itself transmits under (`mavlink_bridge.GCS_SYSTEM_ID`).
 const CORVUS_SYSTEM_ID: u8 = 254;
 
@@ -85,6 +113,28 @@ pub fn parse_endpoint(raw: &str, default_port: u16) -> Option<(String, u16)> {
         return None;
     }
     Some((host.to_string(), port as u16))
+}
+
+/// Where a forwarding endpoint sends its frames: an optional `udp:` or `tcp:`
+/// prefix, then what [`parse_endpoint`] reads. A bare string parses exactly
+/// as it always did and means UDP; `tcp:host` without a port means the
+/// caller's default (14550 in the config).
+pub fn parse_target(raw: &str, default_port: u16) -> Option<(TargetTransport, String, u16)> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("tcp:") {
+        return parse_endpoint(rest, default_port).map(|(host, port)| (TargetTransport::Tcp, host, port));
+    }
+    if let Some(rest) = trimmed.strip_prefix("udp:") {
+        return parse_endpoint(rest, default_port).map(|(host, port)| (TargetTransport::Udp, host, port));
+    }
+    parse_endpoint(raw, default_port).map(|(host, port)| (TargetTransport::Udp, host, port))
+}
+
+/// The transport one `endpoints` entry names ([`parse_target`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetTransport {
+    Udp,
+    Tcp,
 }
 
 /// Whole MAVLink frames in `buf` by length and framing, and what is left. The
@@ -204,6 +254,10 @@ pub struct ForwarderConfig {
     pub peer_ttl_s: f64,
     /// How long a name that would not resolve is left alone.
     pub resolve_retry_s: f64,
+    /// Where the router's TCP server listens, "" for the default.
+    pub tcp_listen_host: String,
+    /// 0 keeps the TCP router off; a busy port falls back to a free one.
+    pub tcp_listen_port: u16,
 }
 
 impl Default for ForwarderConfig {
@@ -217,6 +271,8 @@ impl Default for ForwarderConfig {
             allow_commands: false,
             peer_ttl_s: 30.0,
             resolve_retry_s: 30.0,
+            tcp_listen_host: DEFAULT_TCP_LISTEN_HOST.into(),
+            tcp_listen_port: 0,
         }
     }
 }
@@ -239,11 +295,63 @@ struct State {
     refused: u64,
     refused_peers: BTreeSet<Addr>,
     loop_blocked: Option<Addr>,
+    tcp_listener: Option<Arc<TcpListener>>,
+    tcp_bound: Option<Addr>,
+    tcp_peers: Vec<Arc<TcpPeer>>,
+    tcp_error: String,
+    tcp_notice: String,
+    tcp_sent: u64,
+    tcp_received: u64,
+    tcp_refused: u64,
+    own_mirrored: u64,
+    tcp_loop_blocked: Option<Addr>,
+}
+
+/// One live TCP connection: a station that dialed the router's port, or a
+/// configured endpoint Corvus dialed. Its frames are the reader's side, the
+/// bounded queue is the writer's, and `teardown` unblocks both.
+struct TcpPeer {
+    id: u64,
+    addr: Addr,
+    out: Mutex<VecDeque<Vec<u8>>>,
+    wake: Condvar,
+    gone: AtomicBool,
+    warned: AtomicBool,
+    /// A clone of the socket, so `teardown` can shut the connection down
+    /// from outside the reader and writer threads that own theirs.
+    shutdown: Mutex<Option<TcpStream>>,
+}
+
+impl TcpPeer {
+    /// Marks the connection dead and unblocks whatever its threads are
+    /// blocked on: the socket is shut down, so a read and a write fail now
+    /// instead of at their next timeout.
+    fn teardown(&self) {
+        self.gone.store(true, Ordering::SeqCst);
+        self.wake.notify_all();
+        let stream = lock(&self.shutdown).take();
+        if let Some(stream) = stream {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// One frame onto the bounded queue; the oldest is dropped when it is
+    /// full, so a station that stops draining costs the other stations
+    /// nothing.
+    fn enqueue(&self, frame: &[u8]) {
+        let mut out = lock(&self.out);
+        if out.len() >= MAX_TCP_QUEUE {
+            out.pop_front();
+        }
+        out.push_back(frame.to_vec());
+    }
 }
 
 struct Inner {
     cfg: ForwarderConfig,
     static_eps: Vec<Addr>,
+    /// The `tcp:` entries of `endpoints`, dialed and redialed.
+    tcp_eps: Vec<Addr>,
     inject: Option<Inject>,
     link_address: Option<LinkAddress>,
     logger: Logger,
@@ -253,6 +361,8 @@ struct Inner {
     wake: Condvar,
     stopping: AtomicBool,
     rx_buf: Mutex<HashMap<Addr, Vec<u8>>>,
+    next_peer: AtomicU64,
+    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 const DRAIN: Duration = Duration::from_millis(200);
@@ -261,10 +371,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Mirrors the vehicle link onto UDP endpoints; optionally accepts theirs.
+/// Mirrors the vehicle link onto UDP endpoints and routes frames between it,
+/// the stations and Corvus itself over TCP; optionally accepts theirs.
 pub struct Forwarder {
     inner: Arc<Inner>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Forwarder {
@@ -293,25 +403,40 @@ impl Forwarder {
         if cfg.listen_host.is_empty() {
             cfg.listen_host = DEFAULT_LISTEN_HOST.into();
         }
+        if cfg.tcp_listen_host.is_empty() {
+            cfg.tcp_listen_host = DEFAULT_TCP_LISTEN_HOST.into();
+        }
         let own = (cfg.listen_host.clone(), cfg.listen_port);
         let mut static_eps: Vec<Addr> = Vec::new();
+        let mut tcp_eps: Vec<Addr> = Vec::new();
         let items = std::iter::once(format!("{}:{}", cfg.host, cfg.port)).chain(cfg.endpoints.iter().cloned());
         for item in items {
-            let Some(parsed) = parse_endpoint(&item, DEFAULT_PORT) else {
-                logger("warning", &format!("ignoring unusable forward endpoint '{item}'"));
-                continue;
-            };
-            if static_eps.contains(&parsed) {
-                continue;
+            match parse_target(&item, DEFAULT_PORT) {
+                None => {
+                    logger("warning", &format!("ignoring unusable forward endpoint '{item}'"));
+                    continue;
+                }
+                Some((TargetTransport::Udp, host, port)) => {
+                    let parsed = (host, port);
+                    if static_eps.contains(&parsed) {
+                        continue;
+                    }
+                    if parsed == own {
+                        logger(
+                            "warning",
+                            &format!("ignoring forward endpoint '{item}': it is this forwarder's own address"),
+                        );
+                        continue;
+                    }
+                    static_eps.push(parsed);
+                }
+                Some((TargetTransport::Tcp, host, port)) => {
+                    let parsed = (host, port);
+                    if !tcp_eps.contains(&parsed) {
+                        tcp_eps.push(parsed);
+                    }
+                }
             }
-            if parsed == own {
-                logger(
-                    "warning",
-                    &format!("ignoring forward endpoint '{item}': it is this forwarder's own address"),
-                );
-                continue;
-            }
-            static_eps.push(parsed);
         }
         let st = State {
             sock: None,
@@ -331,11 +456,22 @@ impl Forwarder {
             refused: 0,
             refused_peers: BTreeSet::new(),
             loop_blocked: None,
+            tcp_listener: None,
+            tcp_bound: None,
+            tcp_peers: Vec::new(),
+            tcp_error: String::new(),
+            tcp_notice: String::new(),
+            tcp_sent: 0,
+            tcp_received: 0,
+            tcp_refused: 0,
+            own_mirrored: 0,
+            tcp_loop_blocked: None,
         };
         Forwarder {
             inner: Arc::new(Inner {
                 cfg,
                 static_eps,
+                tcp_eps,
                 inject,
                 link_address,
                 logger,
@@ -345,70 +481,145 @@ impl Forwarder {
                 wake: Condvar::new(),
                 stopping: AtomicBool::new(false),
                 rx_buf: Mutex::new(HashMap::new()),
+                next_peer: AtomicU64::new(1),
+                threads: Mutex::new(Vec::new()),
             }),
-            threads: Mutex::new(Vec::new()),
         }
     }
 
-    /// Binds and runs. False (with the error set) only if nothing binds.
+    /// Binds and runs. False (with the error set) only if nothing binds: the
+    /// UDP mirror and the TCP router start independently, so one failing
+    /// leaves the other working.
     pub fn start(&self) -> bool {
         let inner = &self.inner;
-        if lock(&inner.st).sock.is_some() {
-            return true;
+        {
+            let st = lock(&inner.st);
+            if st.sock.is_some() || st.tcp_listener.is_some() {
+                return true;
+            }
         }
         let (sock, bound, note) = inner.bind();
-        let Some(sock) = sock else {
-            let error = lock(&inner.st).error.clone();
+        let (tcp_listener, tcp_bound, tcp_note, tcp_err) = inner.bind_tcp();
+        if sock.is_none() && tcp_listener.is_none() {
+            if !tcp_err.is_empty() {
+                (inner.logger)("warning", &format!("MAVLink routing disabled: {tcp_err}"));
+            }
+            let error = if lock(&inner.st).error.is_empty() {
+                tcp_err
+            } else {
+                lock(&inner.st).error.clone()
+            };
             (inner.logger)("warning", &format!("MAVLink forwarding disabled: {error}"));
             return false;
-        };
+        }
+        let udp_up = sock.is_some();
+        let tcp_up = tcp_listener.is_some();
         {
             let mut st = lock(&inner.st);
-            st.sock = Some(Arc::new(sock));
-            st.bound = Some(bound.clone());
-            st.error.clear();
-            st.notice = note;
+            if udp_up {
+                st.sock = sock.map(Arc::new);
+                st.bound = Some(bound.clone());
+                st.error.clear();
+                st.notice = note;
+            }
             st.sysid_conflict = false;
             st.refused = 0;
             st.refused_peers.clear();
             st.loop_blocked = None;
             st.local_hosts = local_host_addresses();
+            if tcp_up {
+                st.tcp_listener = tcp_listener;
+                st.tcp_bound = tcp_bound.clone();
+            }
+            st.tcp_error = tcp_err;
+            st.tcp_notice = tcp_note;
+            st.tcp_refused = 0;
+            st.tcp_loop_blocked = None;
         }
         inner.resolve_static(true);
         inner.stopping.store(false, Ordering::SeqCst);
-        let mut threads = lock(&self.threads);
-        for (name, rx) in [("mav-forward-rx", true), ("mav-forward-tx", false)] {
+        let mut threads = lock(&inner.threads);
+        if udp_up {
             let inner = Arc::clone(&self.inner);
-            if let Ok(handle) = std::thread::Builder::new().name(name.into()).spawn(move || {
-                if rx {
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("mav-forward-rx".into())
+                .spawn(move || {
                     inner.rx_loop();
-                } else {
-                    inner.tx_loop();
-                }
-            }) {
+                })
+            {
                 threads.push(handle);
             }
         }
-        let targets = if inner.static_eps.is_empty() {
-            "nothing".to_string()
+        if udp_up || tcp_up {
+            let inner = Arc::clone(&self.inner);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("mav-forward-tx".into())
+                .spawn(move || {
+                    inner.tx_loop();
+                })
+            {
+                threads.push(handle);
+            }
+        }
+        if tcp_up {
+            let inner = Arc::clone(&self.inner);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("mav-router-accept".into())
+                .spawn(move || {
+                    inner.accept_loop();
+                })
+            {
+                threads.push(handle);
+            }
+        }
+        for (i, target) in inner.tcp_eps.iter().enumerate() {
+            let inner = Arc::clone(&self.inner);
+            let target = target.clone();
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("mav-router-dial-{i}"))
+                .spawn(move || {
+                    inner.dial_loop(target);
+                })
+            {
+                threads.push(handle);
+            }
+        }
+        drop(threads);
+        let allowed = if inner.cfg.allow_commands { "allowed" } else { "blocked" };
+        if udp_up {
+            let targets = if inner.static_eps.is_empty() {
+                "nothing".to_string()
+            } else {
+                inner.static_eps.iter().map(text).collect::<Vec<_>>().join(", ")
+            };
+            (inner.logger)(
+                "info",
+                &format!(
+                    "MAVLink forwarding: mirroring to {targets}, listening on {}:{} (commands from other stations: {allowed})",
+                    bound.0, bound.1,
+                ),
+            );
         } else {
-            inner.static_eps.iter().map(text).collect::<Vec<_>>().join(", ")
-        };
-        (inner.logger)(
-            "info",
-            &format!(
-                "MAVLink forwarding: mirroring to {targets}, listening on {}:{} (commands from other stations: {})",
-                bound.0,
-                bound.1,
-                if inner.cfg.allow_commands { "allowed" } else { "blocked" }
-            ),
-        );
+            let error = lock(&inner.st).error.clone();
+            (inner.logger)("warning", &format!("MAVLink forwarding disabled: {error}"));
+        }
+        if tcp_up {
+            (inner.logger)(
+                "info",
+                &format!(
+                    "MAVLink routing: stations can connect over TCP on {}:{} (commands from other stations: {allowed})",
+                    tcp_bound.as_ref().map(|a| a.0.clone()).unwrap_or_default(),
+                    tcp_bound.as_ref().map(|a| a.1).unwrap_or(0),
+                ),
+            );
+        }
         true
     }
 
     /// A forwarder on `bridge`: its frames mirrored out, a configured
-    /// endpoint's commands injected, and the bridge's own listening socket
-    /// never mirrored into. Call [`Forwarder::attach`] to start the mirror.
+    /// endpoint's commands injected, the bridge's own listening socket never
+    /// mirrored into, and everything Corvus itself transmits copied to every
+    /// station. Call [`Forwarder::attach`] to start the mirror.
     pub fn for_bridge(cfg: ForwarderConfig, bridge: &crate::bridge::Bridge, logger: Logger) -> Arc<Forwarder> {
         let inject: Inject = {
             let bridge = bridge.clone();
@@ -421,40 +632,82 @@ impl Forwarder {
         Arc::new(Forwarder::new(cfg, Some(inject), Some(link_address), logger))
     }
 
-    /// Sends every raw frame the bridge receives to this forwarder.
+    /// Sends every raw frame the bridge receives to this forwarder, and every
+    /// frame Corvus itself transmits through the same link to
+    /// [`Forwarder::feed_own`].
     pub fn attach(self: &Arc<Self>, bridge: &crate::bridge::Bridge) {
         let fwd = Arc::clone(self);
         bridge.set_frame_sink(Some(Arc::new(move |raw: &[u8]| fwd.feed(raw))));
+        let fwd = Arc::clone(self);
+        bridge.set_tx_sink(Some(Arc::new(move |raw: &[u8]| fwd.feed_own(raw))));
     }
 
     /// Stops sending frames here. Detach before the forwarder is dropped: the
-    /// bridge's sink holds it.
+    /// bridge's sinks hold it.
     pub fn detach(bridge: &crate::bridge::Bridge) {
         bridge.set_frame_sink(None);
+        bridge.set_tx_sink(None);
     }
 
-    /// Idempotent teardown: threads joined, socket closed, queue dropped.
+    /// Idempotent teardown: threads joined, sockets closed, queues dropped.
     pub fn stop(&self) {
         let inner = &self.inner;
         inner.stopping.store(true, Ordering::SeqCst);
         lock(&inner.out).clear();
         inner.wake.notify_all();
-        lock(&inner.st).sock = None;
-        for handle in lock(&self.threads).drain(..) {
-            let _ = handle.join();
+        let peers = {
+            let mut st = lock(&inner.st);
+            st.sock = None;
+            st.tcp_listener = None;
+            st.tcp_peers.clone()
+        };
+        for peer in &peers {
+            peer.teardown();
+        }
+        // The accept and dial threads spawn per station threads; joining
+        // them ends the spawning, so a second pass joins the stragglers.
+        loop {
+            let handles: Vec<JoinHandle<()>> = lock(&inner.threads).drain(..).collect();
+            if handles.is_empty() {
+                break;
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
         }
         let mut st = lock(&inner.st);
         st.peers.clear();
         st.bound = None;
+        st.tcp_bound = None;
+        st.tcp_peers.clear();
         drop(st);
         lock(&inner.rx_buf).clear();
     }
 
     /// Queues one raw frame from the aircraft. Never blocks.
     pub fn feed(&self, raw: &[u8]) {
+        self.enqueue(raw, false);
+    }
+
+    /// Queues one raw frame Corvus itself put on the vehicle link, so every
+    /// station sees the same conversation and does not repeat it. Never
+    /// blocks; counted apart in [`Forwarder::routing`].
+    pub fn feed_own(&self, raw: &[u8]) {
+        self.enqueue(raw, true);
+    }
+
+    /// The one outbound path of the mirrors: the bounded queue the sender
+    /// thread drains into the UDP targets and every TCP station.
+    fn enqueue(&self, raw: &[u8], own: bool) {
         let inner = &self.inner;
-        if inner.stopping.load(Ordering::SeqCst) || raw.is_empty() || lock(&inner.st).sock.is_none() {
-            return;
+        {
+            let st = lock(&inner.st);
+            if inner.stopping.load(Ordering::SeqCst)
+                || raw.is_empty()
+                || (st.sock.is_none() && st.tcp_listener.is_none())
+            {
+                return;
+            }
         }
         let mut out = lock(&inner.out);
         let full = out.len() >= MAX_QUEUE;
@@ -463,9 +716,14 @@ impl Forwarder {
         }
         out.push_back(raw.to_vec());
         drop(out);
+        let mut st = lock(&inner.st);
         if full {
-            lock(&inner.st).dropped += 1;
+            st.dropped += 1;
         }
+        if own {
+            st.own_mirrored += 1;
+        }
+        drop(st);
         inner.wake.notify_one();
     }
 
@@ -519,6 +777,45 @@ impl Forwarder {
             None => String::new(),
             Some((host, port)) => format!(
                 "Not mirroring to {host}:{port}: Corvus receives the vehicle on that port, so every frame would come straight back. Choose another forwarding port, for example 14560, and set the other station's UDP link to it."
+            ),
+        }
+    }
+
+    /// The TCP side of the router: whether the station port is open, who is
+    /// connected, and what flowed through it. The names and shapes are the
+    /// contract of the LINK and ROUTING surfaces.
+    pub fn routing(&self) -> Value {
+        let inner = &self.inner;
+        let st = lock(&inner.st);
+        let (host, port) = st
+            .tcp_bound
+            .clone()
+            .unwrap_or((inner.cfg.tcp_listen_host.clone(), inner.cfg.tcp_listen_port));
+        json!({
+            "tcp_running": st.tcp_listener.is_some() && !inner.stopping.load(Ordering::SeqCst),
+            "tcp_listen_host": host,
+            "tcp_listen_port": port,
+            "tcp_listen_port_requested": inner.cfg.tcp_listen_port,
+            "tcp_peers": st.tcp_peers.iter().map(|p| text(&p.addr)).collect::<Vec<_>>(),
+            "tcp_frames_sent": st.tcp_sent,
+            "tcp_frames_received": st.tcp_received,
+            "tcp_commands_refused": st.tcp_refused,
+            "own_frames_mirrored": st.own_mirrored,
+            "tcp_notice": if st.tcp_notice.is_empty() {
+                Self::tcp_loop_text(&st)
+            } else {
+                st.tcp_notice.clone()
+            },
+            "tcp_error": st.tcp_error,
+        })
+    }
+
+    fn tcp_loop_text(st: &State) -> String {
+        match &st.tcp_loop_blocked {
+            None => String::new(),
+            Some(addr) => format!(
+                "Not routing through tcp {}: that is this router's own TCP port, so every frame would come straight back.",
+                text(addr)
             ),
         }
     }
@@ -711,32 +1008,434 @@ impl Inner {
                 }
                 out.drain(..).collect()
             };
-            let Some(sock) = lock(&self.st).sock.clone() else {
-                continue;
-            };
-            let retry = !lock(&self.st).unresolved.is_empty();
-            if retry {
-                self.resolve_static(false);
-            }
-            let targets = self.targets();
-            if targets.is_empty() {
-                continue;
-            }
-            for frame in &batch {
-                for (host, port) in &targets {
-                    let sent = host.parse::<Ipv4Addr>().map_err(|_| ()).and_then(|ip| {
-                        sock.send_to(frame, SocketAddr::new(IpAddr::V4(ip), *port))
-                            .map_err(|_| ())
-                    });
-                    let mut st = lock(&self.st);
-                    if sent.is_ok() {
-                        st.sent += 1;
-                    } else {
-                        st.dropped += 1;
+            // The socket is cloned out of the lock first: an `if let` keeps
+            // its scrutinee's guard until the end of the statement, and the
+            // body takes the state lock again.
+            let sock = lock(&self.st).sock.clone();
+            if let Some(sock) = sock {
+                let retry = !lock(&self.st).unresolved.is_empty();
+                if retry {
+                    self.resolve_static(false);
+                }
+                let targets = self.targets();
+                for frame in &batch {
+                    for (host, port) in &targets {
+                        let sent = host.parse::<Ipv4Addr>().map_err(|_| ()).and_then(|ip| {
+                            sock.send_to(frame, SocketAddr::new(IpAddr::V4(ip), *port))
+                                .map_err(|_| ())
+                        });
+                        let mut st = lock(&self.st);
+                        if sent.is_ok() {
+                            st.sent += 1;
+                        } else {
+                            st.dropped += 1;
+                        }
                     }
                 }
             }
+            let frames: Vec<&[u8]> = batch.iter().map(|f| f.as_slice()).collect();
+            self.push_frames(&frames, None);
         }
+    }
+
+    /// The router's TCP listen port: the requested one, then any free port.
+    /// A busy port is a notice, not an error.
+    fn bind_tcp(&self) -> (Option<Arc<TcpListener>>, Option<Addr>, String, String) {
+        let requested = self.cfg.tcp_listen_port;
+        if requested == 0 {
+            return (None, None, String::new(), String::new());
+        }
+        let mut error = String::new();
+        for (port, fallback) in [(requested, false), (0, true)] {
+            match Self::open_tcp(&self.cfg.tcp_listen_host, port) {
+                Ok(listener) => {
+                    let bound = listener
+                        .local_addr()
+                        .map(|a| (a.ip().to_string(), a.port()))
+                        .unwrap_or((self.cfg.tcp_listen_host.clone(), port));
+                    let mut note = String::new();
+                    if fallback {
+                        note = format!("TCP port {requested} was busy, routing on {}:{}", bound.0, bound.1);
+                        (self.logger)("warning", &format!("MAVLink routing: {note}"));
+                    }
+                    return (Some(Arc::new(listener)), Some(bound), note, String::new());
+                }
+                Err(err) => {
+                    error = format!(
+                        "cannot listen on {}:{} ({})",
+                        self.cfg.tcp_listen_host,
+                        port,
+                        strerror(&err)
+                    );
+                }
+            }
+        }
+        (None, None, String::new(), error)
+    }
+
+    fn open_tcp(host: &str, port: u16) -> std::io::Result<TcpListener> {
+        let ip: Ipv4Addr = host.parse().or_else(|_| {
+            (host, port)
+                .to_socket_addrs()?
+                .find_map(|a| if let IpAddr::V4(v4) = a.ip() { Some(v4) } else { None })
+                .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "no IPv4 address"))
+        })?;
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_reuse_address(true)?;
+        socket.bind(&SocketAddr::new(IpAddr::V4(ip), port).into())?;
+        socket.listen(TCP_BACKLOG)?;
+        socket.set_nonblocking(true)?;
+        Ok(socket.into())
+    }
+
+    /// Hands one frame to every TCP station except the one it came from.
+    fn push_frame(&self, frame: &[u8], skip: Option<&Arc<TcpPeer>>) {
+        self.push_frames(&[frame], skip);
+    }
+
+    /// The bounded queues are append only and never block, so the 50 Hz
+    /// vehicle stream and the UDP receive path cannot be stalled by a
+    /// station that stopped draining.
+    fn push_frames(&self, frames: &[&[u8]], skip: Option<&Arc<TcpPeer>>) {
+        let peers = lock(&self.st).tcp_peers.clone();
+        for peer in peers {
+            if skip.is_some_and(|s| Arc::ptr_eq(s, &peer)) {
+                continue;
+            }
+            for frame in frames {
+                peer.enqueue(frame);
+            }
+            peer.wake.notify_one();
+        }
+    }
+
+    /// Accepts stations on the port the operator opened, one thread pair per
+    /// connection. The listener is nonblocking and this polls, so `stop`
+    /// never waits on `accept`.
+    fn accept_loop(self: &Arc<Self>) {
+        let mut complained = false;
+        while !self.stopping.load(Ordering::SeqCst) {
+            let listener = lock(&self.st).tcp_listener.clone();
+            let Some(listener) = listener else { break };
+            match listener.accept() {
+                Ok((stream, from)) => {
+                    complained = false;
+                    self.take_client(stream, from);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() != ErrorKind::WouldBlock => {
+                    // A refused or aborted connection does not close the
+                    // listener: one line about the first failure is all the
+                    // operator needs, not one per poll.
+                    if !complained {
+                        complained = true;
+                        (self.logger)(
+                            "warning",
+                            &format!("MAVLink routing: accept failed ({})", strerror(&err)),
+                        );
+                    }
+                    std::thread::sleep(DRAIN);
+                }
+                Err(_) => {}
+            }
+            self.prune_threads();
+            std::thread::sleep(ACCEPT_POLL);
+        }
+    }
+
+    fn take_client(self: &Arc<Self>, stream: TcpStream, from: SocketAddr) {
+        // A Windows accept inherits the listener's nonblocking mode; the
+        // client threads want timeouts, not polls.
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(DRAIN));
+        let _ = stream.set_write_timeout(Some(TCP_WRITE_TIMEOUT));
+        let addr = (from.ip().to_string(), from.port());
+        let Some((peer, reader, writer)) = self.split_stream(stream, addr) else {
+            return;
+        };
+        lock(&self.st).tcp_peers.push(Arc::clone(&peer));
+        let reader = {
+            let me = Arc::clone(self);
+            let for_reader = Arc::clone(&peer);
+            std::thread::Builder::new()
+                .name(format!("mav-router-rx-{}", peer.id))
+                .spawn(move || me.peer_reader(&for_reader, reader))
+        };
+        let writer = {
+            let me = Arc::clone(self);
+            let for_writer = Arc::clone(&peer);
+            std::thread::Builder::new()
+                .name(format!("mav-router-tx-{}", peer.id))
+                .spawn(move || me.peer_writer(for_writer, writer))
+        };
+        let handles = lock(&self.threads);
+        match (reader, writer) {
+            (Ok(rx), Ok(tx)) => {
+                let mut handles = handles;
+                handles.push(rx);
+                handles.push(tx);
+            }
+            (Ok(handle), Err(_)) | (Err(_), Ok(handle)) => {
+                // Half the connection's threads exist: tear it down and wait
+                // for the survivor, so it cannot outlive `stop`.
+                drop(handles);
+                peer.teardown();
+                let _ = handle.join();
+                lock(&self.st).tcp_peers.retain(|p| !Arc::ptr_eq(p, &peer));
+            }
+            (Err(_), Err(_)) => {
+                drop(handles);
+                peer.teardown();
+                lock(&self.st).tcp_peers.retain(|p| !Arc::ptr_eq(p, &peer));
+            }
+        }
+    }
+
+    /// Splits one accepted or dialed socket into the reader's half, the
+    /// writer's half and the shutdown handle the peer keeps. None when the
+    /// process is out of file descriptors: the connection is dropped, the
+    /// rest of the router is not.
+    fn split_stream(&self, stream: TcpStream, addr: Addr) -> Option<(Arc<TcpPeer>, TcpStream, TcpStream)> {
+        let reader = stream.try_clone().ok()?;
+        let writer = stream.try_clone().ok()?;
+        let peer = Arc::new(TcpPeer {
+            id: self.next_peer.fetch_add(1, Ordering::SeqCst),
+            addr,
+            out: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+            gone: AtomicBool::new(false),
+            warned: AtomicBool::new(false),
+            shutdown: Mutex::new(Some(stream)),
+        });
+        Some((peer, reader, writer))
+    }
+
+    /// Reads one station's byte stream until it ends. The framing buffer is
+    /// capped like the UDP ones, so garbage without end cannot grow it.
+    fn peer_reader(&self, peer: &Arc<TcpPeer>, mut stream: TcpStream) {
+        let mut chunk = vec![0u8; TCP_CHUNK];
+        let mut pending: Vec<u8> = Vec::new();
+        while !peer.gone.load(Ordering::SeqCst) && !self.stopping.load(Ordering::SeqCst) {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    pending.extend_from_slice(&chunk[..n]);
+                    for frame in take_frames(&mut pending) {
+                        self.station_frame(peer, &frame);
+                    }
+                }
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        peer.teardown();
+        lock(&self.st).tcp_peers.retain(|p| !Arc::ptr_eq(p, peer));
+    }
+
+    /// Drains one station's queue to its socket; the queue is bounded and
+    /// the write is timed, so a station that stops draining is dropped
+    /// instead of holding the frame or the others.
+    fn peer_writer(&self, peer: Arc<TcpPeer>, mut stream: TcpStream) {
+        while !peer.gone.load(Ordering::SeqCst) && !self.stopping.load(Ordering::SeqCst) {
+            let frames: Vec<Vec<u8>> = {
+                let mut out = lock(&peer.out);
+                if out.is_empty() {
+                    let (guard, _) = peer.wake.wait_timeout(out, DRAIN).unwrap_or_else(|e| e.into_inner());
+                    drop(guard);
+                    continue;
+                }
+                out.drain(..).collect()
+            };
+            let mut sent = 0u64;
+            let mut failed = false;
+            for frame in &frames {
+                match stream.write_all(frame) {
+                    Ok(()) => sent += 1,
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            lock(&self.st).tcp_sent += sent;
+            if failed {
+                peer.teardown();
+                break;
+            }
+        }
+        peer.teardown();
+    }
+
+    /// One whole frame from a TCP station: routed to the other stations, and
+    /// put on the vehicle's uplink only when the operator allowed commanding.
+    /// A TCP connection was opened deliberately, so the UDP rule that only
+    /// a configured endpoint may command does not apply to it.
+    fn station_frame(&self, peer: &Arc<TcpPeer>, frame: &[u8]) {
+        lock(&self.st).tcp_received += 1;
+        if frame_source_system(frame) == CORVUS_SYSTEM_ID {
+            self.note_sysid_conflict();
+            return;
+        }
+        self.push_frame(frame, Some(peer));
+        if !self.cfg.allow_commands {
+            lock(&self.st).tcp_refused += 1;
+            if !peer.warned.swap(true, Ordering::SeqCst) {
+                (self.logger)(
+                    "warning",
+                    &format!(
+                        "refusing to forward commands from {}. Commanding from other stations is off. Turn it on if this station should command the aircraft.",
+                        text(&peer.addr)
+                    ),
+                );
+            }
+            return;
+        }
+        if let Some(inject) = self.inject.as_ref() {
+            if inject(frame) {
+                lock(&self.st).injected += 1;
+            }
+        }
+    }
+
+    /// Dials one configured `tcp:` endpoint and serves it until it dies, then
+    /// again: a station that closed is re-dialed, a name that came back is
+    /// re-resolved, and one that is down is retried with the bridge's backoff.
+    fn dial_loop(self: &Arc<Self>, target: Addr) {
+        let mut attempt: i64 = 0;
+        while !self.stopping.load(Ordering::SeqCst) {
+            attempt += 1;
+            match self.dial(&target) {
+                Ok(stream) => {
+                    (self.logger)(
+                        "info",
+                        &format!(
+                            "MAVLink routing: connected to tcp {}{}",
+                            text(&target),
+                            if attempt > 1 { " again" } else { "" }
+                        ),
+                    );
+                    attempt = 0;
+                    self.serve_outbound(stream, target.clone());
+                    if self.stopping.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    (self.logger)(
+                        "warning",
+                        &format!("connection to tcp {} lost, reconnecting", text(&target)),
+                    );
+                }
+                Err(err) => {
+                    if attempt == 1 {
+                        (self.logger)(
+                            "warning",
+                            &format!("cannot connect to tcp {} ({}), retrying", text(&target), strerror(&err)),
+                        );
+                    }
+                }
+            }
+            self.prune_threads();
+            let delay = crate::bridge::reconnect_delay(attempt.max(1), crate::bridge::jitter_unit());
+            self.sleep_stopping(delay);
+        }
+    }
+
+    /// One dial attempt: resolved afresh every time, and bounded so a dead
+    /// host cannot hold `stop` for minutes.
+    fn dial(&self, target: &Addr) -> std::io::Result<TcpStream> {
+        let addr = (target.0.as_str(), target.1)
+            .to_socket_addrs()?
+            .find(|a| a.is_ipv4())
+            .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "no IPv4 address"))?;
+        if self.is_own_tcp_route(&addr) {
+            self.note_tcp_route(target);
+            return Err(std::io::Error::new(
+                ErrorKind::ConnectionRefused,
+                "that is this router's own TCP port",
+            ));
+        }
+        let stream = TcpStream::connect_timeout(&addr, TCP_CONNECT_TIMEOUT)?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(DRAIN));
+        let _ = stream.set_write_timeout(Some(TCP_WRITE_TIMEOUT));
+        Ok(stream)
+    }
+
+    /// Would `addr` be this router's own listening port? A forwarder that
+    /// dialed itself would read its own mirror back and hand it around.
+    fn is_own_tcp_route(&self, addr: &SocketAddr) -> bool {
+        let Some((host, port)) = lock(&self.st).tcp_bound.clone() else {
+            return false;
+        };
+        if port != addr.port() {
+            return false;
+        }
+        let peer = addr.ip().to_string();
+        if peer == host {
+            return true;
+        }
+        host == "0.0.0.0" && addr.ip().is_loopback()
+    }
+
+    fn note_tcp_route(&self, target: &Addr) {
+        {
+            let mut st = lock(&self.st);
+            if st.tcp_loop_blocked.as_ref() == Some(target) {
+                return;
+            }
+            st.tcp_loop_blocked = Some(target.clone());
+        }
+        (self.logger)(
+            "warning",
+            &format!(
+                "not routing through tcp {}: that is this router's own TCP port, so every frame would come straight back",
+                text(target)
+            ),
+        );
+    }
+
+    /// Serves one dialed endpoint: the writer on its own thread, the reading
+    /// inline, because this thread has nothing else to do until it ends.
+    fn serve_outbound(self: &Arc<Self>, stream: TcpStream, target: Addr) {
+        let Some((peer, reader, writer)) = self.split_stream(stream, target) else {
+            return;
+        };
+        lock(&self.st).tcp_peers.push(Arc::clone(&peer));
+        let for_writer = Arc::clone(&peer);
+        let spawn = {
+            let me = Arc::clone(self);
+            std::thread::Builder::new()
+                .name(format!("mav-router-tx-{}", peer.id))
+                .spawn(move || me.peer_writer(for_writer, writer))
+        };
+        match spawn {
+            Ok(handle) => {
+                lock(&self.threads).push(handle);
+            }
+            Err(_) => {
+                peer.teardown();
+                lock(&self.st).tcp_peers.retain(|p| !Arc::ptr_eq(p, &peer));
+                return;
+            }
+        }
+        self.peer_reader(&peer, reader);
+    }
+
+    /// Sleep that returns early when the router is stopping.
+    fn sleep_stopping(&self, seconds: f64) {
+        let mut slept = 0.0;
+        while slept < seconds && !self.stopping.load(Ordering::SeqCst) {
+            let chunk = (seconds - slept).min(0.1);
+            std::thread::sleep(Duration::from_secs_f64(chunk));
+            slept += chunk;
+        }
+    }
+
+    /// Forgets the station threads that already ended, so a station that
+    /// reconnects all day does not grow the join list.
+    fn prune_threads(&self) {
+        lock(&self.threads).retain(|handle| !handle.is_finished());
     }
 
     fn rx_loop(&self) {
@@ -807,6 +1506,7 @@ impl Inner {
                 self.note_sysid_conflict();
                 continue;
             }
+            self.push_frame(frame, None);
             let Some(inject) = (if may_command { self.inject.as_ref() } else { None }) else {
                 continue;
             };
@@ -864,5 +1564,118 @@ impl Inner {
                 "the other station is transmitting as MAVLink system {CORVUS_SYSTEM_ID}, the same id Corvus uses. Give it its own (QGroundControl: Application Settings \u{2192} MAVLink \u{2192} Ground Station system ID)"
             ),
         );
+    }
+}
+
+/// Whole frames off one station's byte stream, keeping what is left: the same
+/// resync as the UDP path, with the buffer dropped once it holds more than a
+/// frame's worth of nothing, so a peer that sends garbage without end cannot
+/// grow it.
+fn take_frames(pending: &mut Vec<u8>) -> Vec<Vec<u8>> {
+    let (frames, rest) = split_frames(pending);
+    let keep = rest.len() < MAX_FRAME;
+    let consumed = pending.len() - rest.len();
+    let frames: Vec<Vec<u8>> = frames.into_iter().map(<[u8]>::to_vec).collect();
+    if keep {
+        pending.drain(..consumed);
+    } else {
+        pending.clear();
+    }
+    frames
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len() / 2)
+            .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_bare_endpoint_is_udp_and_the_prefixes_pick_the_transport() {
+        let udp = |h: &str, p: u16| Some((TargetTransport::Udp, h.to_string(), p));
+        let tcp = |h: &str, p: u16| Some((TargetTransport::Tcp, h.to_string(), p));
+        // A bare string is exactly what parse_endpoint always answered.
+        assert_eq!(parse_target("host", 14550), udp("host", 14550));
+        assert_eq!(parse_target("host:1", 14550), udp("host", 1));
+        assert_eq!(parse_target("  h : 12 ", 14550), udp("h ", 12));
+        assert_eq!(parse_target("a:b:5", 14550), udp("a:b", 5));
+        assert_eq!(parse_target(":123", 14550), udp(":123", 14550));
+        assert_eq!(parse_target("::1", 14550), udp(":", 1));
+        assert_eq!(parse_target("", 14550), None);
+        assert_eq!(parse_target("host:65536", 14550), None);
+        // The prefixes name the transport; the default port applies to both.
+        assert_eq!(parse_target("udp:host", 14550), udp("host", 14550));
+        assert_eq!(parse_target("udp:1.2.3.4:14560", 14550), udp("1.2.3.4", 14560));
+        assert_eq!(parse_target("tcp:host", 14550), tcp("host", 14550));
+        assert_eq!(parse_target("tcp:1.2.3.4:14560", 14550), tcp("1.2.3.4", 14560));
+        assert_eq!(parse_target(" tcp:1.2.3.4 ", 14550), tcp("1.2.3.4", 14550));
+        // The prefix rescues neither an empty rest nor a bad port.
+        assert_eq!(parse_target("tcp:", 14550), None);
+        assert_eq!(parse_target("tcp:host:x", 14550), None);
+        assert_eq!(parse_target("tcp:host:0", 14550), None);
+        assert_eq!(parse_target("udp:", 14550), None);
+        assert_eq!(parse_target("udp:host:99999", 14550), None);
+    }
+
+    #[test]
+    fn a_stations_stream_is_framed_across_chunks_and_cannot_grow() {
+        let whole = hex("fd0300000101010000000102030000");
+        let mut pending = Vec::new();
+        pending.extend_from_slice(&whole[..5]);
+        assert!(take_frames(&mut pending).is_empty(), "half a frame is no frame");
+        pending.extend_from_slice(&whole[5..]);
+        assert_eq!(take_frames(&mut pending), vec![whole], "the two halves are one");
+        assert!(pending.is_empty());
+
+        // Garbage between frames is skipped, a partial tail is kept.
+        let one = hex("fe050301010001020304050000");
+        pending.extend_from_slice(&hex("00aa"));
+        pending.extend_from_slice(&one);
+        pending.extend_from_slice(&hex("fd03"));
+        assert_eq!(take_frames(&mut pending), vec![one]);
+        assert_eq!(pending, hex("fd03"));
+
+        // More than a frame's worth of nothing is dropped: a peer that sends
+        // garbage without end cannot grow the buffer.
+        pending.clear();
+        pending.extend_from_slice(&[0u8; MAX_FRAME + 1][..]);
+        assert!(take_frames(&mut pending).is_empty());
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn a_station_queue_drops_the_oldest_at_its_bound() {
+        let peer = TcpPeer {
+            id: 1,
+            addr: ("127.0.0.1".into(), 14550),
+            out: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+            gone: AtomicBool::new(false),
+            warned: AtomicBool::new(false),
+            shutdown: Mutex::new(None),
+        };
+        let pushed = MAX_TCP_QUEUE + 10;
+        for i in 0..pushed {
+            peer.enqueue(&[i as u8; 4]);
+        }
+        let out = lock(&peer.out);
+        assert_eq!(out.len(), MAX_TCP_QUEUE, "the queue holds its bound");
+        assert_eq!(
+            out.front().map(|f| f.as_slice()),
+            Some([(pushed - MAX_TCP_QUEUE) as u8; 4].as_slice()),
+            "the oldest of the overflow is dropped"
+        );
+        assert_eq!(
+            out.back().map(|f| f.as_slice()),
+            Some([(pushed - 1) as u8; 4].as_slice()),
+            "the newest frames survive"
+        );
+        drop(out);
+        peer.teardown();
+        assert!(peer.gone.load(Ordering::SeqCst));
     }
 }

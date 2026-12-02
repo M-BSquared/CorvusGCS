@@ -437,3 +437,71 @@ fn the_forwarder_mirrors_a_real_link_and_injects_a_configured_stations_command()
     drop(vehicle);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_forwarder_routes_the_vehicle_and_corvus_own_frames_to_a_tcp_station() {
+    use corvus_core::forwarder::{Forwarder, ForwarderConfig};
+
+    let port = free_port();
+    let dir = std::env::temp_dir().join(format!("corvus-forward-tcp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Arc::new(VehicleStateStore::new());
+    let bridge = Bridge::new(
+        Arc::clone(&store),
+        BridgeConfig::new(&format!("udp:127.0.0.1:{port}"), dir.join("logs")),
+    );
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let cfg = ForwarderConfig {
+        listen_port: 0,
+        tcp_listen_port: tcp_port,
+        ..ForwarderConfig::default()
+    };
+    let forwarder = Forwarder::for_bridge(cfg, &bridge, Arc::new(|_, _| {}));
+    assert!(forwarder.start());
+    // Attached before the bridge opens its connection: the connect cycle
+    // has to arm the transmit mirror on its own.
+    forwarder.attach(&bridge);
+    bridge.start();
+    let vehicle = Vehicle::start(port);
+    wait_for("the vehicle", Duration::from_secs(15), || {
+        store.get("connected").is_some_and(|v| v == true)
+    });
+    let bound = forwarder.routing()["tcp_listen_port"].as_u64().unwrap() as u16;
+
+    // The second station: a real MAVLink client over TCP.
+    let station = open(
+        &format!("tcp:127.0.0.1:{bound}"),
+        &Options {
+            source_system: 240,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let mut saw_vehicle = false;
+    let mut saw_corvus = false;
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end && !(saw_vehicle && saw_corvus) {
+        for received in station.recv(Duration::from_millis(200)).unwrap() {
+            if received.frame.sysid == 1 {
+                saw_vehicle = true;
+            }
+            if received.frame.sysid == 254 {
+                saw_corvus = true;
+            }
+        }
+    }
+    assert!(saw_vehicle, "the station sees the vehicle's frames");
+    assert!(saw_corvus, "the station sees what Corvus itself sends");
+    assert!(
+        forwarder.routing()["own_frames_mirrored"].as_u64().unwrap() >= 1,
+        "Corvus' own frames are mirrored and counted apart"
+    );
+
+    Forwarder::detach(&bridge);
+    forwarder.stop();
+    bridge.stop();
+    drop(vehicle);
+    let _ = std::fs::remove_dir_all(&dir);
+}

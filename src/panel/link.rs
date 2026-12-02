@@ -6,7 +6,9 @@
 //! name the state, the Connect button reads Connecting… and Connected, a
 //! port that went missing is offered as "(not connected)" and refused with
 //! the same sentence, and the forwarding hint is forwardingHint word for
-//! word. Recent links and the plug-in suggestion row come later.
+//! word. The TCP listener in the share card is new: the router it opens to
+//! stations never had a web page. Recent links and the plug-in suggestion
+//! row come later.
 
 use crate::ui::tip::HoverTr;
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Vec2};
@@ -56,6 +58,10 @@ const LINES: &[(&str, &str)] = &[("", "Default"), ("off", "Off"), ("on", "On")];
 const FIRMWARES: &[(&str, &str)] = &[("", "Detect"), ("betaflight", "Betaflight")];
 
 const BETAFLIGHT_HINT: &str = "Betaflight speaks MSP, not MAVLink. Corvus shows its telemetry only. Read the controller on the Betaflight page of Setup.";
+
+/// The port the TCP switch starts the listener on when the field never held
+/// one: the usual MAVLink TCP port, the one ArduPilot's simulator serves.
+const DEFAULT_TCP_LISTEN_PORT: u32 = 5760;
 
 /// The options after the serial string:
 /// `?link=elrs&dtr=off&rts=off&fc=betaflight&tlm=low`.
@@ -171,8 +177,30 @@ pub fn auto_info(state: &Value, link_status: &str) -> Option<(String, &'static s
     Some((format!("AUTO \u{00b7} {short}"), title))
 }
 
-/// The sentence under the forwarding switch.
+/// The sentence under the forwarding switch: the UDP mirror's state and,
+/// when the TCP listener runs, the stations that reached it over TCP.
 pub fn forwarding_hint(s: &Value) -> String {
+    let mut text = mirror_hint(s);
+    let tcp = s.get("tcp_peers").and_then(Value::as_array).map_or(0, Vec::len);
+    if tcp > 0 {
+        text.push_str(&format!(" {tcp} station(s) connected over TCP."));
+        text.push_str(" A connected TCP station can command only while \"Let it command the aircraft\" is on.");
+    } else if s.get("tcp_running") == Some(&Value::Bool(true)) {
+        if let Some(port) = s.get("tcp_listen_port").and_then(Value::as_u64).filter(|p| *p > 0) {
+            text.push_str(&format!(
+                " Accepting TCP connections on {}:{port}.",
+                s.get("tcp_listen_host")
+                    .and_then(Value::as_str)
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or("127.0.0.1")
+            ));
+        }
+    }
+    text
+}
+
+/// The UDP mirror's half of the hint, word for word as the web page had it.
+fn mirror_hint(s: &Value) -> String {
     let get = |k: &str| s.get(k);
     let host = get("host")
         .and_then(Value::as_str)
@@ -235,6 +263,85 @@ fn plain(v: &Value) -> String {
     v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())
 }
 
+/// The TCP port field: empty or 0 turns the listener off, and anything that
+/// is not a port from 0 to 65535 never reaches the core.
+fn parse_tcp_port(text: &str) -> Option<u32> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Some(0);
+    }
+    t.parse::<u32>().ok().filter(|p| *p <= 65535)
+}
+
+/// The port the switch starts the TCP listener on: the field's, or the
+/// usual MAVLink TCP port when the field holds nothing usable.
+fn tcp_switch_port(field: &str) -> u32 {
+    match parse_tcp_port(field) {
+        Some(p) if p > 0 => p,
+        _ => DEFAULT_TCP_LISTEN_PORT,
+    }
+}
+
+/// What the TCP port field shows: the bound port while the listener runs
+/// (a busy requested port falls back to another one), the one asked for
+/// otherwise, nothing when it never was on.
+fn tcp_port_field_text(s: &Value) -> String {
+    let running = s.get("tcp_running") == Some(&Value::Bool(true));
+    let key = if running {
+        "tcp_listen_port"
+    } else {
+        "tcp_listen_port_requested"
+    };
+    let port = s.get(key).and_then(Value::as_u64).unwrap_or(0);
+    if port > 0 {
+        port.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// The counters line of the share card, once the mirror carried anything:
+/// frames out, frames out over TCP, frames back from the other station.
+fn counters_line(s: &Value, enabled: bool, allow: bool) -> Option<String> {
+    if !enabled {
+        return None;
+    }
+    let sent = s.get("frames_sent").and_then(Value::as_u64).unwrap_or(0);
+    let injected = s.get("frames_injected").and_then(Value::as_u64).unwrap_or(0);
+    if sent == 0 && injected == 0 {
+        return None;
+    }
+    let mut t = format!("{sent} frame(s) mirrored");
+    if s.get("tcp_running") == Some(&Value::Bool(true)) {
+        let tcp = s.get("tcp_frames_sent").and_then(Value::as_u64).unwrap_or(0);
+        t.push_str(&format!(", {tcp} over TCP"));
+    }
+    if allow {
+        t.push_str(&format!(", {injected} received from the other station"));
+    }
+    Some(t)
+}
+
+/// The POST body of a forwarding save. `enabled` is the mirror switch's new
+/// state; None leaves it as the core has it, because the TCP switch turning
+/// the listener off must not drag the mirror along. `tcp_port` is the
+/// listener's new port, and only when a TCP control moved it.
+fn forwarding_payload(enabled: Option<bool>, allow: bool, udp_port: &str, tcp_port: Option<u32>) -> Value {
+    let mut payload = match enabled {
+        Some(on) => json!({ "enabled": on, "allow_commands": allow }),
+        None => json!({ "allow_commands": allow }),
+    };
+    if let Ok(p) = udp_port.trim().parse::<u32>() {
+        if p > 0 && p < 65536 {
+            payload["port"] = json!(p);
+        }
+    }
+    if let Some(p) = tcp_port {
+        payload["tcp_listen_port"] = json!(p);
+    }
+    payload
+}
+
 fn missing_port_hint(device: &str) -> String {
     format!("{device} is not connected. Plug it in, then press refresh.")
 }
@@ -286,6 +393,8 @@ pub struct LinkTab {
     listing: Option<Pending<Result<Value, String>>>,
     forwarding: Value,
     fwd_port: String,
+    fwd_tcp_port: String,
+    fwd_tcp_applied: String,
     fwd_pending: Option<Pending<Result<Value, String>>>,
     fwd_loading: Option<Pending<Result<Value, String>>>,
     last_sent: String,
@@ -310,6 +419,8 @@ impl LinkTab {
             listing: None,
             forwarding: Value::Null,
             fwd_port: "14550".into(),
+            fwd_tcp_port: String::new(),
+            fwd_tcp_applied: String::new(),
             fwd_pending: None,
             fwd_loading: None,
             last_sent: String::new(),
@@ -419,6 +530,9 @@ impl LinkTab {
                         if let Some(p) = status.get("port").and_then(Value::as_u64) {
                             self.fwd_port = p.to_string();
                         }
+                        let tcp_field = tcp_port_field_text(&status);
+                        self.fwd_tcp_port = tcp_field.clone();
+                        self.fwd_tcp_applied = tcp_field;
                         self.forwarding = status;
                     }
                     Err(e) => {
@@ -431,13 +545,8 @@ impl LinkTab {
         }
     }
 
-    fn save_forwarding(&mut self, ctx: &egui::Context, enabled: bool, allow: bool) {
-        let mut payload = json!({ "enabled": enabled, "allow_commands": allow });
-        if let Ok(p) = self.fwd_port.trim().parse::<u32>() {
-            if p > 0 && p < 65536 {
-                payload["port"] = json!(p);
-            }
-        }
+    fn save_forwarding(&mut self, ctx: &egui::Context, enabled: Option<bool>, allow: bool, tcp_port: Option<u32>) {
+        let payload = forwarding_payload(enabled, allow, &self.fwd_port, tcp_port);
         let server = self.server.clone();
         self.fwd_pending = Some(Pending::spawn(ctx, move || {
             let data = http::post_json(&server, "/api/forwarding", &payload)?;
@@ -928,7 +1037,7 @@ impl LinkTab {
                 false,
                 "fwdon",
             ) {
-                self.save_forwarding(ctx, enabled, allow);
+                self.save_forwarding(ctx, Some(enabled), allow, None);
             }
             cy += 15.0 + 10.0;
             cy = field_label(ui, inner_x, cy, "Port the other station listens on") + 5.0;
@@ -936,7 +1045,33 @@ impl LinkTab {
             let input = Rect::from_min_size(Pos2::new(inner_x, cy), Vec2::new(iw, field_h));
             let resp = kit::text_field(ui, input, &mut self.fwd_port, "", true, "fwdport");
             if resp.lost_focus() {
-                self.save_forwarding(ctx, enabled, allow);
+                self.save_forwarding(ctx, Some(enabled), allow, None);
+            }
+            cy += field_h + 10.0;
+            let mut tcp_on = s.get("tcp_running") == Some(&Value::Bool(true));
+            if kit::checkbox(
+                ui,
+                Pos2::new(inner_x, cy),
+                iw,
+                "Accept TCP connections",
+                &mut tcp_on,
+                false,
+                "tcpon",
+            ) {
+                // the listener cannot run without the forwarder, so switching
+                // it on turns the mirror on in the same request
+                if tcp_on {
+                    self.save_forwarding(ctx, Some(true), allow, Some(tcp_switch_port(&self.fwd_tcp_port)));
+                } else {
+                    self.save_forwarding(ctx, None, allow, Some(0));
+                }
+            }
+            cy += 15.0 + 10.0;
+            cy = field_label(ui, inner_x, cy, "Port stations connect to") + 5.0;
+            let tcp_input = Rect::from_min_size(Pos2::new(inner_x, cy), Vec2::new(iw, field_h));
+            let resp = kit::text_field(ui, tcp_input, &mut self.fwd_tcp_port, "", true, "tcpport");
+            if resp.lost_focus() && self.fwd_tcp_port != self.fwd_tcp_applied {
+                self.save_forwarding(ctx, Some(enabled), allow, parse_tcp_port(&self.fwd_tcp_port));
             }
             cy += field_h + 5.0;
             let hint = kit::wrapped(ui, &forwarding_hint(&s), 11.0, style::text_3(), iw);
@@ -951,11 +1086,11 @@ impl LinkTab {
                 true,
                 "fwdallow",
             ) {
-                self.save_forwarding(ctx, enabled, allow);
+                self.save_forwarding(ctx, Some(enabled), allow, None);
             }
             cy += 15.0;
             if allow {
-                let warn = "Two stations will be able to arm and change the mode of this aircraft. Leave off to share telemetry only. Corvus transmits as MAVLink system 254 and QGroundControl as 255; if the other station is on 254 too, give it its own. PX4 counts sequence numbers per ID and reports loss that is not happening.";
+                let warn = "Two stations will be able to arm and change the mode of this aircraft. Leave off to share telemetry only. The same switch governs TCP stations. Corvus transmits as MAVLink system 254 and QGroundControl as 255; if the other station is on 254 too, give it its own. PX4 counts sequence numbers per ID and reports loss that is not happening.";
                 let g = kit::wrapped(ui, warn, 11.0, style::warning(), iw);
                 painter.galley(Pos2::new(inner_x, cy + 10.0), g.clone(), style::warning());
                 cy += 10.0 + g.size().y;
@@ -972,13 +1107,19 @@ impl LinkTab {
                 painter.galley(Pos2::new(inner_x, cy + 10.0), g.clone(), color);
                 cy += 10.0 + g.size().y;
             }
-            let sent = s.get("frames_sent").and_then(Value::as_u64).unwrap_or(0);
-            let injected = s.get("frames_injected").and_then(Value::as_u64).unwrap_or(0);
-            if enabled && (sent > 0 || injected > 0) {
-                let mut t = format!("{sent} frame(s) mirrored");
-                if allow {
-                    t.push_str(&format!(", {injected} received from the other station"));
-                }
+            let tcp_err = s.get("tcp_error").and_then(Value::as_str).filter(|e| !e.is_empty());
+            let tcp_notice = s.get("tcp_notice").and_then(Value::as_str).filter(|e| !e.is_empty());
+            if let Some(text) = tcp_err.or(tcp_notice) {
+                let color = if tcp_err.is_some() {
+                    style::critical()
+                } else {
+                    style::warning()
+                };
+                let g = kit::wrapped(ui, text, 10.5, color, iw);
+                painter.galley(Pos2::new(inner_x, cy + 10.0), g.clone(), color);
+                cy += 10.0 + g.size().y;
+            }
+            if let Some(t) = counters_line(&s, enabled, allow) {
                 let g = kit::wrapped(ui, &t, 11.0, style::text_3(), iw);
                 painter.galley(Pos2::new(inner_x, cy + 10.0), g.clone(), style::text_3());
                 cy += 10.0 + g.size().y;
@@ -1136,5 +1277,128 @@ mod tests {
             &json!({"running": true, "commands_refused": 3, "commands_refused_from": ["10.0.0.9:1"]})
         )
         .starts_with("3 command(s) refused from 10.0.0.9:1."));
+        assert_eq!(
+            forwarding_hint(&json!({"tcp_running": true, "tcp_peers": ["192.168.1.20:51000"]})),
+            "Mirrors this link to 127.0.0.1:14550, the UDP link QGroundControl opens on its own. \
+             1 station(s) connected over TCP. A connected TCP station can command only while \
+             \"Let it command the aircraft\" is on."
+        );
+        let listening =
+            json!({"running": true, "tcp_running": true, "tcp_listen_host": "192.168.1.5", "tcp_listen_port": 5760});
+        assert_eq!(
+            forwarding_hint(&listening),
+            "Mirroring to 127.0.0.1:14550. Nothing has answered yet. Accepting TCP connections on 192.168.1.5:5760."
+        );
+        let both = json!({
+            "running": true,
+            "peers": ["10.0.0.9:1111"],
+            "tcp_running": true,
+            "tcp_peers": ["10.0.0.9:2222", "10.0.0.9:3333"]
+        });
+        assert_eq!(
+            forwarding_hint(&both),
+            "1 station(s) connected; mirroring to 127.0.0.1:14550. 2 station(s) connected over TCP. \
+             A connected TCP station can command only while \"Let it command the aircraft\" is on."
+        );
+    }
+
+    #[test]
+    fn the_tcp_port_field_shows_bound_then_requested_then_nothing() {
+        let busy = json!({"tcp_running": true, "tcp_listen_port": 14701, "tcp_listen_port_requested": 14700});
+        assert_eq!(tcp_port_field_text(&busy), "14701");
+        let off = json!({"tcp_running": false, "tcp_listen_port": 14700, "tcp_listen_port_requested": 14700});
+        assert_eq!(tcp_port_field_text(&off), "14700");
+        let never = json!({"tcp_running": false, "tcp_listen_port": 0, "tcp_listen_port_requested": 0});
+        assert_eq!(tcp_port_field_text(&never), "");
+        assert_eq!(tcp_port_field_text(&json!({})), "");
+    }
+
+    #[test]
+    fn the_tcp_port_field_parse() {
+        assert_eq!(parse_tcp_port(""), Some(0));
+        assert_eq!(parse_tcp_port(" 0 "), Some(0));
+        assert_eq!(parse_tcp_port("14700"), Some(14700));
+        assert_eq!(parse_tcp_port(" 14700 "), Some(14700));
+        assert_eq!(parse_tcp_port("65535"), Some(65535));
+        assert_eq!(parse_tcp_port("65536"), None);
+        assert_eq!(parse_tcp_port("seventeen"), None);
+        assert_eq!(tcp_switch_port("14700"), 14700);
+        assert_eq!(tcp_switch_port(""), DEFAULT_TCP_LISTEN_PORT);
+        assert_eq!(tcp_switch_port("0"), DEFAULT_TCP_LISTEN_PORT);
+        assert_eq!(tcp_switch_port("seventeen"), DEFAULT_TCP_LISTEN_PORT);
+    }
+
+    #[test]
+    fn the_forwarding_payload_touches_tcp_only_when_tcp_moved_it() {
+        let p = forwarding_payload(Some(false), true, "14550", None);
+        assert_eq!(p["enabled"], json!(false));
+        assert_eq!(p["allow_commands"], json!(true));
+        assert_eq!(p["port"], json!(14550));
+        assert!(p.get("tcp_listen_port").is_none());
+        assert_eq!(
+            forwarding_payload(Some(true), false, "14550", Some(5760))["tcp_listen_port"],
+            json!(5760)
+        );
+        assert_eq!(
+            forwarding_payload(Some(true), false, "14550", Some(0))["tcp_listen_port"],
+            json!(0)
+        );
+        // an unparseable field value never reaches the core
+        let refused = forwarding_payload(Some(false), true, "14550", parse_tcp_port("seventeen"));
+        assert!(refused.get("tcp_listen_port").is_none());
+        assert!(forwarding_payload(Some(true), false, "not a port", None)
+            .get("port")
+            .is_none());
+    }
+
+    #[test]
+    fn ticking_the_tcp_switch_turns_the_whole_card_on_in_one_request() {
+        // the listener cannot run without the forwarder, so its switch sends
+        // the mirror switch on with it: the field's port first, the usual one
+        // when the field holds nothing usable
+        let on = forwarding_payload(Some(true), false, "14550", Some(tcp_switch_port("14700")));
+        assert_eq!(
+            on,
+            json!({"enabled": true, "allow_commands": false, "port": 14550, "tcp_listen_port": 14700})
+        );
+        let on_default = forwarding_payload(Some(true), true, "", Some(tcp_switch_port("")));
+        assert_eq!(
+            on_default,
+            json!({"enabled": true, "allow_commands": true, "tcp_listen_port": 5760})
+        );
+        // unticking says nothing about the mirror: the core keeps it as it has it
+        let off = forwarding_payload(None, true, "", Some(0));
+        assert_eq!(off, json!({"allow_commands": true, "tcp_listen_port": 0}));
+    }
+
+    #[test]
+    fn the_counters_line_composition() {
+        assert_eq!(
+            counters_line(&json!({"frames_sent": 12}), true, false),
+            Some("12 frame(s) mirrored".into())
+        );
+        assert_eq!(
+            counters_line(&json!({"frames_sent": 12, "frames_injected": 5}), true, true),
+            Some("12 frame(s) mirrored, 5 received from the other station".into())
+        );
+        let tcp = json!({"frames_sent": 12, "frames_injected": 5, "tcp_running": true, "tcp_frames_sent": 3});
+        assert_eq!(
+            counters_line(&tcp, true, true),
+            Some("12 frame(s) mirrored, 3 over TCP, 5 received from the other station".into())
+        );
+        assert_eq!(
+            counters_line(&tcp, true, false),
+            Some("12 frame(s) mirrored, 3 over TCP".into())
+        );
+        // the line stays with the mirror: nothing flowed, no line, TCP or not
+        let only_tcp = json!({"frames_sent": 0, "frames_injected": 0, "tcp_running": true, "tcp_frames_sent": 7});
+        assert_eq!(counters_line(&only_tcp, true, true), None);
+        assert_eq!(counters_line(&json!({"frames_sent": 12}), false, true), None);
+        // TCP frames are counted only while the listener runs
+        let stopped = json!({"frames_sent": 12, "frames_injected": 0, "tcp_running": false, "tcp_frames_sent": 9});
+        assert_eq!(
+            counters_line(&stopped, true, false),
+            Some("12 frame(s) mirrored".into())
+        );
     }
 }

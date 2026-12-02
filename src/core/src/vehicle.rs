@@ -20,6 +20,7 @@ use crate::core::Core;
 use crate::fleet::{coerce_config, parse_vehicle_key, Fleet, FleetBridge, FleetStore, MAIN_LINK};
 use crate::forwarder::{
     Forwarder, ForwarderConfig, DEFAULT_HOST, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT, DEFAULT_PORT,
+    DEFAULT_TCP_LISTEN_HOST,
 };
 use crate::geofence;
 use crate::hub::StoreHub;
@@ -1522,6 +1523,8 @@ fn build_forwarder(main: &Bridge, cfg: Option<&Map<String, Value>>) -> Option<Ar
             .map_or(DEFAULT_PORT, |p| p as u16),
         listen_host: text("listen_host", DEFAULT_LISTEN_HOST),
         listen_port: py_int(cfg.get("listen_port")).map_or(DEFAULT_LISTEN_PORT, |p| p as u16),
+        tcp_listen_host: text("tcp_listen_host", DEFAULT_TCP_LISTEN_HOST),
+        tcp_listen_port: py_int(cfg.get("tcp_listen_port")).map_or(0, |p| p as u16),
         endpoints,
         allow_commands: cfg
             .get("allow_commands")
@@ -1539,22 +1542,16 @@ fn build_forwarder(main: &Bridge, cfg: Option<&Map<String, Value>>) -> Option<Ar
     Some(forwarder)
 }
 
-fn api_forwarding_status(core: &Core, _req: &Request) -> Response {
-    let Some(svc) = service(core) else {
-        return unavailable("not connected");
-    };
-    if let Some(fwd) = lock(&svc.forwarder).as_ref() {
-        return Response::json(fwd.status());
-    }
-    let settings = core.settings().get();
-    let empty = Map::new();
-    let cfg = settings.block("forwarding").unwrap_or(&empty);
+/// The status of a forwarder that is not running: the keys `status()` and
+/// `routing()` answer, read from the settings block, zeros where nothing ran.
+fn forwarding_fallback(cfg: &Map<String, Value>) -> Value {
     let listen_port = py_int(cfg.get("listen_port")).unwrap_or(i64::from(DEFAULT_LISTEN_PORT));
+    let tcp_listen_port = py_int(cfg.get("tcp_listen_port")).unwrap_or(0);
     let or_default = |k: &str, default: Value| match cfg.get(k) {
         Some(v) if crate::protocol::common::py_truthy(v) => v.clone(),
         _ => default,
     };
-    Response::json(json!({
+    json!({
         "running": false,
         "host": or_default("host", json!(DEFAULT_HOST)),
         "port": or_default("port", json!(DEFAULT_PORT)),
@@ -1565,7 +1562,42 @@ fn api_forwarding_status(core: &Core, _req: &Request) -> Response {
         "endpoints": or_default("endpoints", json!([])),
         "peers": [], "targets": [], "frames_sent": 0, "datagrams_received": 0,
         "frames_injected": 0, "dropped": 0, "sysid_conflict": false, "error": "",
-    }))
+        "commands_refused": 0, "commands_refused_from": [], "loop_blocked": "", "notice": "",
+        "tcp_running": false,
+        "tcp_listen_host": or_default("tcp_listen_host", json!(DEFAULT_TCP_LISTEN_HOST)),
+        "tcp_listen_port": tcp_listen_port,
+        "tcp_listen_port_requested": tcp_listen_port,
+        "tcp_peers": [],
+        "tcp_frames_sent": 0, "tcp_frames_received": 0, "tcp_commands_refused": 0,
+        "own_frames_mirrored": 0, "tcp_notice": "", "tcp_error": "",
+    })
+}
+
+/// One status answer for both surfaces: the frozen `status()` object with the
+/// router's `routing()` keys merged at the top level. The names do not
+/// collide; a frozen key is never overridden.
+fn merged_status(f: &Forwarder) -> Value {
+    let mut status = f.status();
+    let routing = f.routing();
+    if let (Some(status), Some(routing)) = (status.as_object_mut(), routing.as_object()) {
+        for (key, value) in routing {
+            status.entry(key.clone()).or_insert(value.clone());
+        }
+    }
+    status
+}
+
+fn api_forwarding_status(core: &Core, _req: &Request) -> Response {
+    let Some(svc) = service(core) else {
+        return unavailable("not connected");
+    };
+    if let Some(fwd) = lock(&svc.forwarder).as_ref() {
+        return Response::json(merged_status(fwd));
+    }
+    let settings = core.settings().get();
+    let empty = Map::new();
+    let cfg = settings.block("forwarding").unwrap_or(&empty);
+    Response::json(forwarding_fallback(cfg))
 }
 
 fn api_forwarding_set(core: &Core, req: &Request) -> Response {
@@ -1588,6 +1620,9 @@ fn api_forwarding_set(core: &Core, req: &Request) -> Response {
     };
     let Ok(listen_port) = int_in("listen_port", 0, 65536) else {
         return refuse(400, "listen_port must be 0-65535");
+    };
+    let Ok(tcp_listen_port) = int_in("tcp_listen_port", 0, 65536) else {
+        return refuse(400, "tcp_listen_port must be 0-65535");
     };
     let endpoints: Option<Vec<String>> = match payload.get("endpoints") {
         None | Some(Value::Null) => None,
@@ -1618,7 +1653,10 @@ fn api_forwarding_set(core: &Core, req: &Request) -> Response {
     if let Some(p) = listen_port {
         current.insert("listen_port".into(), json!(p));
     }
-    for key in ["host", "listen_host"] {
+    if let Some(p) = tcp_listen_port {
+        current.insert("tcp_listen_port".into(), json!(p));
+    }
+    for key in ["host", "listen_host", "tcp_listen_host"] {
         if let Some(Value::String(s)) = payload.get(key) {
             if !s.trim().is_empty() {
                 current.insert(key.into(), json!(s.trim()));
@@ -1640,24 +1678,26 @@ fn api_forwarding_set(core: &Core, req: &Request) -> Response {
     if saved.is_err() {
         let status = forwarder
             .as_ref()
-            .map_or_else(|| json!({"running": false}), |f| f.status());
+            .map_or_else(|| forwarding_fallback(&current), |f| merged_status(f));
         return Response::json(json!({"ok": true, "status": status, "warning": "set for this session but not saved"}));
     }
-    if let Some(f) = &forwarder {
-        if !f.status()["running"].as_bool().unwrap_or(false) {
+    let status = forwarder
+        .as_ref()
+        .map_or_else(|| forwarding_fallback(&current), |f| merged_status(f));
+    if let Some(f) = forwarder.as_ref() {
+        // Only both transports down is a refusal: a UDP bind that failed with
+        // the TCP router up still forwards, and the status carries the failing
+        // half's reason in `error` and `tcp_error`.
+        if !status["running"].as_bool().unwrap_or(false) && !status["tcp_running"].as_bool().unwrap_or(false) {
             let error = f.error();
             let error = if error.is_empty() {
                 "could not start".to_string()
             } else {
                 error
             };
-            return Response::json_status(json!({"ok": false, "error": error, "status": f.status()}), 409);
+            return Response::json_status(json!({"ok": false, "error": error, "status": status}), 409);
         }
     }
-    let status = forwarder.map_or_else(
-        || json!({"running": false, "allow_commands": current.get("allow_commands").is_some_and(crate::protocol::common::py_truthy)}),
-        |f| f.status(),
-    );
     Response::json(json!({"ok": true, "status": status}))
 }
 

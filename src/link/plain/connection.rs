@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::codec::CodecError;
@@ -24,6 +24,12 @@ use super::frame::{encode, Event, Frame, Parser, Proto, Signing};
 use super::message::{Message, Value};
 use super::time::now;
 use crate::link::transport::{Mcast, Serial, Tcp, TcpEvent, TcpIn, Udp};
+
+/// Sees the exact bytes of every frame [`Connection::send`] puts on the wire,
+/// after the write succeeded. The transmit mirror of the bridge's forwarder
+/// is one; `write_raw` (a frame another station sent, which the router has
+/// already delivered) stays invisible to it.
+pub type TxObserver = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 /// What a connection is opened with.
 #[derive(Debug, Clone)]
@@ -287,6 +293,7 @@ pub struct Connection {
     systems: Mutex<BTreeMap<u8, SystemInfo>>,
     counters: [AtomicU64; 9],
     closed: AtomicBool,
+    tx_observer: Mutex<Option<TxObserver>>,
 }
 
 const BYTES_RX: usize = 0;
@@ -357,6 +364,7 @@ pub fn open(device: &str, opts: &Options) -> Result<Connection, ConnectError> {
         systems: Mutex::new(BTreeMap::new()),
         counters: Default::default(),
         closed: AtomicBool::new(false),
+        tx_observer: Mutex::new(None),
     })
 }
 
@@ -387,6 +395,15 @@ impl Connection {
     pub fn set_signing(&self, signing: Option<Signing>) {
         lock(&self.signed_streams).clear();
         *lock(&self.signing) = signing;
+    }
+
+    /// Sets the transmit observer: it sees the exact encoded bytes of every
+    /// frame [`Connection::send`] writes, after the write succeeded.
+    /// [`Connection::write_raw`] does not report to it: those bytes came from
+    /// another station and are that station's router's to deliver. None
+    /// removes it, and with none set `send` does not allocate for it.
+    pub fn set_tx_observer(&self, f: Option<TxObserver>) {
+        *lock(&self.tx_observer) = f;
     }
 
     /// The systems heard so far, by system id.
@@ -614,6 +631,10 @@ impl Connection {
         .map_err(|e: CodecError| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         drop(signing);
         self.write_bytes(&bytes)?;
+        let observed = lock(&self.tx_observer).clone();
+        if let Some(observer) = observed.as_ref() {
+            observer(&bytes);
+        }
         self.bump(FRAMES_TX, 1);
         self.bump(BYTES_TX, bytes.len() as u64);
         Ok(())
@@ -969,5 +990,34 @@ mod tests {
             Err(ConnectError::Serial { message, .. }) => assert!(!message.is_empty()),
             other => panic!("{:?}", other.err()),
         }
+    }
+
+    #[test]
+    fn the_tx_observer_sees_exactly_what_send_wrote_and_write_raw_not() {
+        let port = free_udp_port();
+        let opts = Options {
+            source_system: 9,
+            source_component: 3,
+            ..Options::default()
+        };
+        let c = open(&format!("udpout:127.0.0.1:{port}"), &opts).unwrap();
+        let hb = heartbeat(1, 0);
+        c.send(&hb).unwrap();
+        let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let observer: TxObserver = {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |b: &[u8]| seen.lock().unwrap().push(b.to_vec()))
+        };
+        c.set_tx_observer(Some(Arc::clone(&observer)));
+        c.send(&hb).unwrap();
+        let raw = encode(Proto::V2, 7, 5, 5, &hb, None).unwrap();
+        c.write_raw(&raw).unwrap();
+        c.set_tx_observer(None);
+        c.send(&hb).unwrap();
+        // The first send took sequence 0 before the observer was set and the
+        // last one landed after it was cleared: only the middle is mirrored,
+        // byte identical to what went on the wire.
+        let want = encode(Proto::V2, 1, 9, 3, &hb, None).unwrap();
+        assert_eq!(seen.lock().unwrap().clone(), vec![want]);
     }
 }

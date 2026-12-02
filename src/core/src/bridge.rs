@@ -218,7 +218,7 @@ pub fn reconnect_delay(attempt: i64, unit: f64) -> f64 {
     (raw * (1.0 + unit.clamp(-1.0, 1.0) * RECONNECT_JITTER)).max(RECONNECT_MIN_S)
 }
 
-fn jitter_unit() -> f64 {
+pub(crate) fn jitter_unit() -> f64 {
     let mut b = [0u8; 4];
     if getrandom::fill(&mut b).is_err() {
         return 0.0;
@@ -283,6 +283,9 @@ pub struct Shared {
     engines: Engines,
     fleet_tracker: FleetTracker,
     inject_refused_warned: AtomicBool,
+    /// The transmit mirror (the forwarder): every frame the bridge itself
+    /// sends is copied to it, re-armed on every connection the cycle opens.
+    tx_sink: Mutex<Option<crate::tlog::FrameSink>>,
 }
 
 /// One link to one vehicle.
@@ -340,6 +343,7 @@ impl Bridge {
                 engines: Engines::new(),
                 fleet_tracker: FleetTracker::new(),
                 inject_refused_warned: AtomicBool::new(false),
+                tx_sink: Mutex::new(None),
             }),
         }
     }
@@ -563,6 +567,22 @@ impl Bridge {
 
     pub fn set_frame_sink(&self, sink: Option<crate::tlog::FrameSink>) {
         self.shared.tlog.set_frame_sink(sink);
+    }
+
+    /// Mirrors everything Corvus itself transmits on the link to `sink`, byte
+    /// for byte with the wire: a second station sees Corvus' heartbeats,
+    /// parameter requests and mission uploads and does not repeat them. Armed
+    /// on the current connection and re-armed on every one the connect cycle
+    /// opens, so a reconnect does not silently stop the mirror. Frames
+    /// injected on behalf of another station go through `write_raw` and are
+    /// not mirrored: the router has already delivered them.
+    pub fn set_tx_sink(&self, sink: Option<crate::tlog::FrameSink>) {
+        let mut held = self.shared.tx_sink.lock().unwrap_or_else(|e| e.into_inner());
+        *held = sink.clone();
+        drop(held);
+        if let Some(conn) = self.shared.conn() {
+            conn.set_tx_observer(sink);
+        }
     }
 
     pub fn add_console_listener(&self, f: impl Fn(&str, &str, &str) + Send + Sync + 'static) -> u64 {
@@ -842,6 +862,12 @@ impl Shared {
         let opened = Arc::new(opened);
         *self.conn.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&opened));
         self.generation.fetch_add(1, Ordering::SeqCst);
+        // The transmit mirror is armed per connection: a reconnect must not
+        // silently stop it. Before the first heartbeat, so that one is
+        // mirrored too.
+        if let Some(sink) = self.tx_sink.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            opened.set_tx_observer(Some(sink));
+        }
         self.requests.apply_signing(self.as_ref())?;
         // Speak first, then listen: a far end that waits to hear from a station
         // and a station that waits for the vehicle would each wait for the

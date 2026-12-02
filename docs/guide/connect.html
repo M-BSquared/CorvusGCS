@@ -154,8 +154,8 @@
 <p class="doc-lead">
   Usually you do not have to do anything. Corvus looks for a link when it
   starts and takes the first one it finds. This page explains how it chooses,
-  how to connect by hand, how to share the link with a second ground station,
-  and how to read the status bar once you are connected.
+  how to connect by hand, how to share the link with another station or
+  another program, and how to read the status bar once you are connected.
 </p>
 
 <h2 id="automatic">Automatic connection</h2>
@@ -276,15 +276,35 @@
   same endpoint, put a mavlink-router in front and give each its own port.
 </p>
 
-<h2 id="qgroundcontrol">Running QGroundControl at the same time</h2>
+<h2 id="qgroundcontrol">Sharing the link with other stations</h2>
 <p>
   A serial port, a USB autopilot or a SiK radio can be opened by exactly one
   program, so a second ground station has always meant closing the first. It
-  does not have to. Tick <strong>Mirror this link over UDP</strong> on the LINK
-  tab, then start QGroundControl. There is nothing to configure on either end
-  and nothing to install: 14550 is the UDP link QGroundControl opens by itself,
-  Corvus mirrors every frame there from the first one, and the router is part
-  of Corvus and stops when Corvus does.
+  does not have to. Corvus is a MAVLink router: every attached station is fed
+  from the one link to the aircraft, whichever side connected. QGroundControl
+  attaches over UDP with nothing to configure; Mission Planner, MAVProxy, a
+  second Corvus or a mavlink-router attach over TCP. The router is part of
+  Corvus, so there is nothing to install and it stops when Corvus stops. Its
+  switches are in the <strong>Share with another station</strong> card on the
+  LINK tab.
+</p>
+<p>
+  Every frame the aircraft sends reaches every attached station, and so does
+  everything Corvus itself puts on the link, byte for byte: its heartbeat,
+  its parameter requests, its mission uploads. A second station sees the
+  whole conversation and does not have to ask the aircraft for what Corvus
+  just asked. What a station sends reaches the aircraft (when you allow it)
+  and the other stations, never the connection it came from. A station that
+  stops reading is dropped rather than allowed to hold up the link to the
+  aircraft.
+</p>
+
+<h3 id="udp-mirror">QGroundControl over UDP</h3>
+<p>
+  Tick <strong>Mirror this link over UDP</strong>, then start QGroundControl.
+  There is nothing to configure on either end: 14550 is the UDP link
+  QGroundControl opens by itself, and Corvus mirrors every frame there from
+  the first one.
 </p>
 
 <h3 id="why-14551">Why Corvus listens on 14551</h3>
@@ -304,18 +324,77 @@
   <div><p><strong>With PX4 SITL, pick another port.</strong> SITL also sends to UDP 14550, so a Corvus listening there that also mirrors to 127.0.0.1:14550 would be mirroring into its own vehicle link. Corvus skips that target and says so on the LINK tab. Set the forwarding port to 14560 (or any free port) and add a UDP link on that port in QGroundControl.</p></div>
 </div>
 
-<h3 id="commands-from-second-station">Letting the second station command</h3>
+<h3 id="tcp-listener">Mission Planner, MAVProxy and friends over TCP</h3>
 <p>
-  By default the second station is a <em>screen</em>: telemetry flows out to
+  Below the UDP switch, <strong>Accept TCP connections</strong> opens a port
+  that other programs connect to: Mission Planner and MAVProxy take a TCP
+  host and port, a second Corvus takes a <code>tcp:</code> connection string,
+  and a mavlink-router dials it like any TCP client. Type the port into
+  <strong>Port stations connect to</strong>. A first tick with the field
+  empty (or 0, or anything that is not a port) opens 5760, the port Mission
+  Planner and MAVProxy expect for a ground station's TCP link. Clearing the
+  field and leaving it, or switching TCP off, closes the listener.
+</p>
+<p>
+  The tick switches the whole card on: <strong>Mirror this link over
+  UDP</strong> lights up with it, and turning that switch off ends sharing
+  entirely, TCP included. The mirror running alongside does no harm: with
+  nobody listening its frames go to an empty port, and where it would mirror
+  into Corvus' own vehicle port (the PX4 SITL case above) the loop guard
+  skips that target anyway. Give the TCP port a number of its own, one the
+  vehicle link does not use, so a station connecting reaches the router and
+  never the aircraft's own endpoint. A port that is busy is not an error:
+  Corvus takes a free one instead and the LINK tab says which, the same
+  fallback the UDP port has.
+</p>
+<p>
+  The line under the switches reports what the card sees: the stations
+  connected over TCP, the frames mirrored and how many of them over TCP, and
+  the port the listener took when the requested one was busy.
+</p>
+<p>
+  The listener answers on this laptop only by default. To accept stations
+  from the network, the listen host has to change in the config file (see
+  the reference linked below), and it is worth reading
+  <a href="security.html#second-screen">who can reach an open port</a>
+  before opening one.
+</p>
+
+<h3 id="tcp-endpoints">Dialling out with a tcp: endpoint</h3>
+<p>
+  The other direction works too. An entry in the forwarding endpoint list
+  that starts with <code>tcp:</code> is dialled rather than sent to:
+  <code>tcp:192.168.1.20:5760</code> connects Corvus to a mavlink-router or
+  any station listening there, the port is optional (14550 without one),
+  and a connection that drops is redialled with backoff. Entries without
+  the prefix stay UDP. This is how a chain is built when the far end cannot
+  be dialled: the companion computer's mavlink-router hands Corvus the
+  aircraft, and Corvus hands the same stream to the next router over TCP,
+  so everything that router feeds sees the whole conversation without being
+  able to reach the aircraft on its own.
+</p>
+
+<h3 id="commands-from-second-station">Letting the other station command</h3>
+<p>
+  By default the other station is a <em>screen</em>: telemetry flows out to
   it and nothing flows back. <strong>Let it command the aircraft</strong> is a
   separate switch, because two stations that can both arm and both change mode
   is a hazard rather than a convenience, and only you know whether you want it.
-  Turn it on and QGroundControl's frames reach the aircraft unchanged (mission
-  uploads, mode changes, parameter writes), and Corvus still records the whole
-  stream to its tlog.
+  Turn it on and the other station's frames reach the aircraft unchanged
+  (mission uploads, mode changes, parameter writes), and Corvus still records
+  the whole stream to its tlog.
+</p>
+<p>
+  The switch is the same for every transport, with one extra rule on UDP: a
+  UDP station may command only when its address is in the forwarding endpoint
+  list, because on UDP a peer is anyone who happened to send a datagram. The
+  default QGroundControl target counts as configured, so QGroundControl at
+  14550 may command when the switch is on. A station that connected over TCP
+  obeys the switch alone, whichever side dialled: it reached for the port you
+  opened, or Corvus reached for it because you named it.
 </p>
 
-<h3 id="system-id">Give QGroundControl its own system ID</h3>
+<h3 id="system-id">Give the other station its own system ID</h3>
 <p>
   Corvus identifies itself as system 254, component 190. PX4 counts message
   sequence numbers per system ID, so two stations sharing one make the
@@ -324,7 +403,8 @@
   MAVLink, Ground Station system ID</em> to something else; 255 is a fine
   choice. If you forget, the LINK tab says so: Corvus notices a second station
   sending as 254, names the setting to change, and does not pass that
-  station's frames to the aircraft until it has its own ID.
+  station's frames to the aircraft until it has its own ID. The rule is the
+  same over UDP and over TCP.
 </p>
 
 <h3 id="shared-links">What Corvus reads off a shared link</h3>
@@ -341,6 +421,11 @@
   autopilot on the link is ignored: one link is one vehicle, and a second
   vehicle needs a link of its own; see
   <a href="flying.html#vehicles">Several vehicles</a>.
+</p>
+<p>
+  The complete contract (the routing rules, the endpoint syntax, every config
+  key and every status field) is in the
+  <a href="https://github.com/M-BSquared/CorvusGCS/blob/master/docs/mavlink-routing.md">MAVLink routing interface reference</a>.
 </p>
 
 <h2 id="one-at-a-time">One Corvus at a time</h2>
@@ -427,7 +512,7 @@
     <li><a href="#automatic">Automatic connection</a></li>
     <li><a href="#manual">Connecting by hand</a></li>
     <li><a href="#sik-and-sitl">SiK radios, simulators and ROS</a></li>
-    <li><a href="#qgroundcontrol">Running QGroundControl at the same time</a></li>
+    <li><a href="#qgroundcontrol">Sharing the link with other stations</a></li>
     <li><a href="#one-at-a-time">One Corvus at a time</a></li>
     <li><a href="#status">Reading the status bar</a></li>
   </ul>
