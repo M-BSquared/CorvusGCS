@@ -489,6 +489,18 @@ scenarios:
   (land and disarm in it) and discard (disarm elsewhere) semantics, and the
   fixed-wing excitation amplitude (`FW_AT_SYSID_AMP`) is gone with v1.18.
 
+* [ ] **P3** Bound the autotune poll for a version silent autopilot: a PX4 that
+      never answers AUTOPILOT_VERSION is treated as pre-1.18, so after a pilot
+      abort on one that is really v1.18-like the state stays running and the
+      poll keeps asking an idle module, which real PX4 answers by starting a
+      new tune. Stop re-sending once the mode has changed since the start when
+      the version is unknown. Found by the final audit of the change above.
+* [ ] **P3** Translate the tuning page's pre-existing English texts (the
+      ArduPilot group hints and title, "Fixed-wing autotune", "Start from an
+      aux switch" and its hint, "{mode} engaged. ArduPilot narrates the tune
+      over the console", "Connect to a vehicle to read its controller
+      gains...", "{} has no autotune mode on this vehicle"): they were never
+      in de, fr or dl, a gap that predates the change above.
 * [ ] **P2 Verify** on a SITL the operator runs: the polled progress and the
       final ACCEPTED after disarm on a PX4 of 1.16 to 1.18, the stop as a
       flight mode change on a v1.18 multicopter and on a fixed wing of any

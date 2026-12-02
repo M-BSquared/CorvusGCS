@@ -15,7 +15,7 @@
 
 <div align="center">
   <!-- corvus:version-badge -->
-  <img src="https://img.shields.io/badge/Version-2026.12.04-f7ebe1?style=for-the-badge" height="28" alt="Version 2026.12.04" />
+  <img src="https://img.shields.io/badge/Version-2026.12.05-f7ebe1?style=for-the-badge" height="28" alt="Version 2026.12.05" />
   <img width="8" />
   <a href="https://www.rust-lang.org/" target="_blank"><img src="https://img.shields.io/badge/%E2%80%8B-Rust-CE412B?logo=rust&logoColor=white&style=for-the-badge" height="28" alt="Rust" /></a>
   <img width="8" />
@@ -129,7 +129,7 @@ the documentation that explains it.
 | 🌍 **See in 3D** | A spinnable globe, real terrain at true scale (or your own GeoTIFF or XYZ surface model, served by Corvus itself), OpenStreetMap buildings, and the aircraft drawn at its real altitude. [More](https://m-bsquared.github.io/CorvusGCS/guide/3d-offline.html) |
 | 📴 **Work offline** | Nothing loads from the internet. Download named areas with their elevation and buildings in advance. [More](https://m-bsquared.github.io/CorvusGCS/guide/3d-offline.html#offline) |
 | 🧭 **Plan a mission** | Draw it on the map, read it as an altitude profile against the terrain, drag heights on the chart, save, upload, and fly on a second press. [More](https://m-bsquared.github.io/CorvusGCS/guide/mission.html) |
-| 📡 **Connect** | Connects on its own to what is plugged in; serial, UDP and TCP by hand; link quality; automatic reconnect; mirror the link to QGroundControl. [More](https://m-bsquared.github.io/CorvusGCS/guide/connect.html) |
+| 📡 **Connect** | Connects on its own to what is plugged in; serial, UDP and TCP by hand; link quality; automatic reconnect; share the link with other ground stations and programs over UDP and TCP. [More](https://m-bsquared.github.io/CorvusGCS/guide/connect.html) |
 | 🔧 **Set up** | A first setup that walks a new controller through firmware, aircraft type, calibration and safety, airframe drawn to scale, motor test, output protocol, parameters with their defaults, guided calibration, radio, PID tuning and autotune, firmware for both stacks. [More](https://m-bsquared.github.io/CorvusGCS/guide/airframe.html) |
 | 🏁 **Betaflight (Beta)** | Telemetry from a Betaflight aircraft, for example over an ExpressLRS link, and a read only look at the controller over USB: board, sensors, PIDs and rates. A BTFL shortcut in the left rail opens it while a Betaflight aircraft is connected, or always if you switch that on in Settings. [More](https://m-bsquared.github.io/CorvusGCS/guide/hardware.html#expresslrs) |
 | 🛡️ **Set limits** | Maximum distance and height, return profile, a failsafe for every loss, rangefinders and optical flow with one switch, and the battery page. [More](https://m-bsquared.github.io/CorvusGCS/guide/safety.html) |
@@ -216,8 +216,12 @@ telemetry radio**, then the **ground station UDP port** (14550), where PX4 SITL
 publishes. It never takes over a link that is already up. To connect by hand,
 open the **LINK** tab in the side panel.
 
-To run QGroundControl at the same time, tick **Mirror this link over UDP** on
-the LINK tab and give QGroundControl its own MAVLink system ID.
+To share the aircraft's link with QGroundControl, Mission Planner or another
+program, open **Share with another station** on the LINK tab. Corvus mirrors
+the link over UDP as before, and now accepts TCP connections on a port and
+dials out to `tcp:` endpoints in the config. Frames flow between the vehicle
+and every attached station, and commands from the other station reach the
+aircraft only when you allow them.
 
 The details (what is excluded, serial and UDP/TCP strings, mavlink-router,
 MAVROS, the status bar) are in
