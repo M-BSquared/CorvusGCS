@@ -6300,6 +6300,319 @@
      }
     }
    }
+  },
+  {
+   "scenario": {
+    "name": "autotune_px4_left_by_mode_change",
+    "stack": "px4",
+    "firmware": "1.18.0",
+    "snapshot": {
+     "armed": true,
+     "landed_state": 2,
+     "mode": "POSCTL",
+     "autotune_state": "running",
+     "autotune_progress": 40
+    },
+    "results": {
+     "212": [
+      0
+     ]
+    },
+    "steps": [
+     {
+      "op": "mode_change",
+      "mode": "RTL"
+     },
+     {
+      "op": "ack",
+      "result": 5,
+      "progress": 60
+     },
+     {
+      "op": "autotune",
+      "axis": "all",
+      "enable": true
+     },
+     {
+      "op": "ack",
+      "result": 5,
+      "progress": 80
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": null,
+      "events": [
+       [
+        "update",
+        {
+         "autotune_state": "",
+         "autotune_progress": 0
+        }
+       ],
+       [
+        "console",
+        "AUTOTUNE",
+        "Autotune left by the mode change to RTL",
+        "warning"
+       ]
+      ]
+     },
+     {
+      "result": null,
+      "events": []
+     },
+     {
+      "result": true,
+      "events": [
+       [
+        "error",
+        ""
+       ],
+       [
+        "cmd",
+        212,
+        [
+         1.0,
+         0.0,
+         "nan",
+         "nan",
+         "nan",
+         "nan",
+         "nan"
+        ],
+        5.0,
+        0,
+        true,
+        []
+       ],
+       [
+        "update",
+        {
+         "autotune_state": "running",
+         "autotune_progress": 0
+        }
+       ],
+       [
+        "console",
+        "AUTOTUNE",
+        "Autotune started",
+        "success"
+       ]
+      ]
+     },
+     {
+      "result": null,
+      "events": [
+       [
+        "update",
+        {
+         "autotune_state": "running",
+         "autotune_progress": 80
+        }
+       ]
+      ]
+     }
+    ],
+    "final": {
+     "last_error": "",
+     "active": "",
+     "return_mode": "",
+     "tested": [],
+     "snapshot": {
+      "armed": true,
+      "mode": "POSCTL",
+      "landed_state": 2,
+      "autotune_state": "running",
+      "autotune_progress": 80
+     }
+    }
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_px4_mode_change_without_a_version",
+    "stack": "px4",
+    "snapshot": {
+     "armed": true,
+     "landed_state": 2,
+     "mode": "POSCTL",
+     "autotune_state": "running",
+     "autotune_progress": 40
+    },
+    "results": {
+     "212": [
+      0
+     ]
+    },
+    "steps": [
+     {
+      "op": "mode_change",
+      "mode": "RTL"
+     },
+     {
+      "op": "ack",
+      "result": 5,
+      "progress": 60
+     },
+     {
+      "op": "autotune",
+      "axis": "all",
+      "enable": true
+     },
+     {
+      "op": "ack",
+      "result": 5,
+      "progress": 80
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": null,
+      "events": [
+       [
+        "update",
+        {
+         "autotune_state": "",
+         "autotune_progress": 0
+        }
+       ],
+       [
+        "console",
+        "AUTOTUNE",
+        "Autotune ended with the mode change to RTL. This autopilot did not say its version, so whether the switch ended the tune is unknown: watch the vehicle, and landing and disarming ends it either way, with the tuned gains applied on disarm (MC_AT_APPLY)",
+        "warning"
+       ]
+      ]
+     },
+     {
+      "result": null,
+      "events": []
+     },
+     {
+      "result": true,
+      "events": [
+       [
+        "error",
+        ""
+       ],
+       [
+        "cmd",
+        212,
+        [
+         1.0,
+         0.0,
+         "nan",
+         "nan",
+         "nan",
+         "nan",
+         "nan"
+        ],
+        5.0,
+        0,
+        true,
+        []
+       ],
+       [
+        "update",
+        {
+         "autotune_state": "running",
+         "autotune_progress": 0
+        }
+       ],
+       [
+        "console",
+        "AUTOTUNE",
+        "Autotune started",
+        "success"
+       ]
+      ]
+     },
+     {
+      "result": null,
+      "events": [
+       [
+        "update",
+        {
+         "autotune_state": "running",
+         "autotune_progress": 80
+        }
+       ]
+      ]
+     }
+    ],
+    "final": {
+     "last_error": "",
+     "active": "",
+     "return_mode": "",
+     "tested": [],
+     "snapshot": {
+      "armed": true,
+      "mode": "POSCTL",
+      "landed_state": 2,
+      "autotune_state": "running",
+      "autotune_progress": 80
+     }
+    }
+   }
+  },
+  {
+   "scenario": {
+    "name": "autotune_ardupilot_left_by_mode_change",
+    "stack": "ardupilot",
+    "mav_type": 2,
+    "snapshot": {
+     "armed": true,
+     "landed_state": 2,
+     "mode": "AUTOTUNE",
+     "autotune_state": "running"
+    },
+    "steps": [
+     {
+      "op": "mode_change",
+      "mode": "LOITER"
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": null,
+      "events": [
+       [
+        "update",
+        {
+         "autotune_state": "",
+         "autotune_progress": 0
+        }
+       ],
+       [
+        "console",
+        "AUTOTUNE",
+        "Autotune left by the mode change to LOITER",
+        "warning"
+       ]
+      ]
+     }
+    ],
+    "final": {
+     "last_error": "",
+     "active": "",
+     "return_mode": "",
+     "tested": [],
+     "snapshot": {
+      "armed": true,
+      "mode": "AUTOTUNE",
+      "landed_state": 2,
+      "autotune_state": "",
+      "autotune_progress": 0
+     }
+    }
+   }
   }
  ]
 }

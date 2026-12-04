@@ -393,3 +393,44 @@ fn the_mode_change_stop_knows_the_module_and_the_version() {
     assert!(is_vtol(19) && is_vtol(20) && is_vtol(21) && is_vtol(25));
     assert!(!is_vtol(1) && !is_vtol(28) && !is_vtol(2));
 }
+
+/// The outcome of a mode change separates the versions that certainly keep
+/// the tune from the autopilot that never said its version, which is the
+/// difference between an honest silence and a poll that could re-arm an
+/// idle module.
+#[test]
+fn the_mode_change_outcome_separates_the_unknown_version() {
+    let fw = |t: &str| -> Option<(i64, i64, i64)> {
+        let f: Vec<i64> = t.split('.').map(|n| n.parse().unwrap()).collect();
+        Some((f[0], f[1], f[2]))
+    };
+    let px4 = stack_of("px4");
+    assert_eq!(px4.autotune_on_mode_change(2, fw("1.18.0")), AutotuneOnModeChange::Ends);
+    assert_eq!(
+        px4.autotune_on_mode_change(2, fw("1.17.3")),
+        AutotuneOnModeChange::Keeps,
+        "a known pre-1.18 multicopter truly keeps the tune"
+    );
+    assert_eq!(
+        px4.autotune_on_mode_change(2, None),
+        AutotuneOnModeChange::Unknown,
+        "a silent autopilot is neither, and the note says so"
+    );
+    assert_eq!(px4.autotune_on_mode_change(20, None), AutotuneOnModeChange::Unknown);
+    assert_eq!(
+        px4.autotune_on_mode_change(20, fw("1.16.0")),
+        AutotuneOnModeChange::Keeps
+    );
+    assert_eq!(px4.autotune_on_mode_change(1, fw("1.16.0")), AutotuneOnModeChange::Ends);
+    assert_eq!(px4.autotune_on_mode_change(1, None), AutotuneOnModeChange::Ends);
+    assert_eq!(
+        stack_of("ardupilot").autotune_on_mode_change(2, fw("1.16.0")),
+        AutotuneOnModeChange::Ends
+    );
+    // The stop's gate stays the conservative one: everything but a certain end
+    // refuses, so an unknown version never switches the mode.
+    for (mav, fwv) in [(2, fw("1.18.0")), (2, fw("1.16.0")), (2, None), (1, fw("1.16.0"))] {
+        let ends = px4.autotune_on_mode_change(mav, fwv) == AutotuneOnModeChange::Ends;
+        assert_eq!(px4.autotune_mode_change_ends_run(mav, fwv), ends);
+    }
+}

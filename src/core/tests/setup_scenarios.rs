@@ -230,6 +230,10 @@ fn run_step(engine: &SetupEngine, host: &Fake, step: &Json) -> Json {
             );
             Json::Null
         }
+        "mode_change" => {
+            engine.note_autotune_left(host, step["mode"].as_str().unwrap_or(""));
+            Json::Null
+        }
         "reboot" => json!(engine.reboot_autopilot(host)),
         "bootloader" => json!(engine.reboot_to_bootloader(host)),
         "set_snapshot" => {

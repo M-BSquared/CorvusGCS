@@ -625,6 +625,19 @@ pub fn plugin_position_commands() -> Vec<i64> {
         .collect()
 }
 
+/// What a heartbeat's flight mode change means for a running autotune.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutotuneOnModeChange {
+    /// The switch aborts the tune.
+    Ends,
+    /// The switch leaves the tune running: this module does not watch the
+    /// flight mode.
+    Keeps,
+    /// The autopilot never named its version, so there is no knowing which
+    /// it is.
+    Unknown,
+}
+
 /// What one flight stack does. Cheap to copy; `dialect_for` makes one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dialect {
@@ -1367,6 +1380,29 @@ impl Dialect {
         }
     }
 
+    /// What a heartbeat's flight mode change means for a running autotune.
+    /// The fixed wing module aborts on the switch on every supported version
+    /// and the multicopter module (which a VTOL tunes its hover through) from
+    /// v1.18; below that the switch leaves the tune running, and without the
+    /// version there is no knowing which it is.
+    pub fn autotune_on_mode_change(&self, mav_type: i64, firmware: Option<(i64, i64, i64)>) -> AutotuneOnModeChange {
+        match self.stack {
+            Stack::Px4 => {
+                if !is_vtol(mav_type) && vehicle_class(mav_type) == VehicleClass::Plane {
+                    return AutotuneOnModeChange::Ends;
+                }
+                match firmware {
+                    Some((major, minor, _)) if (major, minor) >= (1, 18) => AutotuneOnModeChange::Ends,
+                    Some(_) => AutotuneOnModeChange::Keeps,
+                    None => AutotuneOnModeChange::Unknown,
+                }
+            }
+            // Leaving the mode is the stop on the mode-style stack; an
+            // unknown stack cannot run a tune to stop.
+            Stack::ArduPilot | Stack::Generic | Stack::Betaflight => AutotuneOnModeChange::Ends,
+        }
+    }
+
     /// Does a flight mode change end a running autotune on this stack? PX4's
     /// fixed wing module aborts on the switch on every supported version; the
     /// multicopter module (which a VTOL tunes its hover through) only watches
@@ -1374,17 +1410,7 @@ impl Dialect {
     /// motion or on landing and disarming. An unknown version gets the safe
     /// answer, so only advice that is true on every version is given.
     pub fn autotune_mode_change_ends_run(&self, mav_type: i64, firmware: Option<(i64, i64, i64)>) -> bool {
-        match self.stack {
-            Stack::Px4 => {
-                if !is_vtol(mav_type) && vehicle_class(mav_type) == VehicleClass::Plane {
-                    return true;
-                }
-                matches!(firmware, Some((major, minor, _)) if (major, minor) >= (1, 18))
-            }
-            // Leaving the mode is the stop on the mode-style stack; an
-            // unknown stack cannot run a tune to stop.
-            Stack::ArduPilot | Stack::Generic | Stack::Betaflight => true,
-        }
+        self.autotune_on_mode_change(mav_type, firmware) == AutotuneOnModeChange::Ends
     }
 
     /// The mission items a kind of vehicle cannot do, by command id.

@@ -341,6 +341,11 @@ impl TuningPage {
         let armed = state.get("armed") == Some(&Value::Bool(true));
         let connected = state.get("connected") == Some(&Value::Bool(true));
         let landed = state.get("landed_state").and_then(Value::as_i64).unwrap_or(0);
+        let vehicle_type = state
+            .get("vehicle_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let phase = state
             .get("autotune_state")
             .and_then(Value::as_str)
@@ -534,6 +539,7 @@ impl TuningPage {
             progress,
             run_start: self.run_start,
             now: now_ms,
+            vehicle_type,
         };
         if let Some(g) = autotune {
             y = self.run_strip_sticky(ui, &ctx, g, x, y, w, &ctxv) + 26.0;
@@ -729,7 +735,8 @@ impl TuningPage {
             cy = r.bottom();
         } else {
             let no_axis = model::no_axis_selected(axes_field(g));
-            let gate = model::gate_text(v.connected, v.armed, v.landed, no_axis, g.fixed_wing);
+            let cruise = model::tunes_from_cruise(g, &v.vehicle_type);
+            let gate = model::gate_text(v.connected, v.armed, v.landed, no_axis, cruise);
             if !gate.is_empty() && v.phase != "running" {
                 cy = pagekit::warning_banner(ui, ix, cy + 9.0, iw, gate);
             }
@@ -1057,6 +1064,7 @@ struct Vehicle {
     progress: f64,
     run_start: Option<f64>,
     now: f64,
+    vehicle_type: String,
 }
 
 fn axes_field(g: &Group) -> Option<&crate::setup::schema_form::Field> {

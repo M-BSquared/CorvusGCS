@@ -69,6 +69,12 @@ struct Pattern {
     prefix: String,
     suffix: String,
     weight: usize,
+    /// Pins neither end of the text: no literal before the first hole and
+    /// none after the last (`{n} of {m}`).
+    unanchored: bool,
+    /// The skeleton carries a character that is neither letter, digit nor
+    /// space (a comma, a colon, a separator), which pins the structure.
+    punct: bool,
 }
 
 impl Pattern {
@@ -146,8 +152,10 @@ impl Table {
                 names,
                 value: value.clone(),
                 prefix: key[..hs[0].0].to_string(),
-                suffix,
+                suffix: suffix.clone(),
                 weight: key.len(),
+                unanchored: hs[0].0 == 0 && suffix.is_empty(),
+                punct: bare.chars().any(|c| !c.is_alphanumeric() && !c.is_whitespace()),
             });
         }
         patterns.sort_by_key(|p| std::cmp::Reverse(p.weight));
@@ -205,6 +213,23 @@ impl Table {
             let Some(caps) = p.regex().and_then(|re| re.captures(key)) else {
                 continue;
             };
+            // A pattern that pins neither end of the text (nothing literal
+            // before its first hole or after its last) must not fire
+            // mid-sentence: `{n} of {m}` alone would claim any prose that
+            // contains " of ". It may only claim a text it can vouch for:
+            // either its skeleton carries punctuation, which pins the
+            // structure, or every hole holds one token of data, with no
+            // whitespace and no letters. Progress readouts such as
+            // "3 of 1400" still resolve; prose without a key stays English.
+            if p.unanchored && !p.punct {
+                let prose = (0..p.names.len()).any(|n| {
+                    caps.get(n + 1)
+                        .is_some_and(|m| m.as_str().chars().any(|c| c.is_whitespace() || c.is_alphabetic()))
+                });
+                if prose {
+                    continue;
+                }
+            }
             let inner: Vec<String> = (0..p.names.len())
                 .map(|n| {
                     let m = caps.get(n + 1).map_or("", |m| m.as_str());
@@ -258,6 +283,28 @@ mod tests {
             ("Delete {a} items", "{a} Eintraege loeschen"),
         ]);
         assert_eq!(t.lookup("Delete 3 items"), Some("3 Eintraege loeschen".into()));
+    }
+
+    #[test]
+    fn an_unanchored_pattern_only_claims_data_or_a_punctuated_skeleton() {
+        let t = table(&[
+            ("{n} of {m}", "{n} von {m}"),
+            (
+                "{a}, so the upload is refused. {b}",
+                "{a}, deshalb wird das Hochladen abgelehnt. {b}",
+            ),
+        ]);
+        // a progress readout is the skeleton tightly filled with data
+        assert_eq!(t.lookup("3 of 1400"), Some("3 von 1400".into()));
+        assert_eq!(t.lookup("4 of 4"), Some("4 von 4".into()));
+        // prose that merely contains the skeleton stays English
+        assert_eq!(t.lookup("A murmuration of starlings passed over the field."), None);
+        assert_eq!(t.lookup("Point of interest"), None);
+        // a skeleton with punctuation vouches for the text, its holes may be prose
+        assert_eq!(
+            t.lookup("The approach is too steep, so the upload is refused. Lower it."),
+            Some("The approach is too steep, deshalb wird das Hochladen abgelehnt. Lower it.".into())
+        );
     }
 
     #[test]

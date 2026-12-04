@@ -15,7 +15,7 @@ use corvus_link::plain::defs::constant_or;
 
 use super::common::{known_result_text, py_g};
 use super::flight::FlightSnapshot;
-use crate::dialect::{is_vtol, vehicle_class, Dialect, VehicleClass};
+use crate::dialect::{is_vtol, vehicle_class, AutotuneOnModeChange, Dialect, VehicleClass};
 use crate::priority_lock::PriorityLock;
 
 /// How long a cancel waits for the calibration routine's own ACK.
@@ -385,15 +385,23 @@ impl SetupEngine {
     /// The heartbeat reported a mode change that left a running autotune:
     /// the pilot's abort, or the stop's own switch confirmed by the vehicle.
     /// The run clears, and an answer still on the wire about it must not
-    /// bring it back.
+    /// bring it back. The dialect says what the switch means here: where the
+    /// module watches the flight mode the tune is left, and where the
+    /// autopilot never named its version there is no knowing whether it did,
+    /// so the note says the uncertainty and the run is ended from this side
+    /// all the same, because a poll must never re-arm a module that may
+    /// have gone idle.
     pub fn note_autotune_left(&self, host: &dyn SetupHost, mode: &str) {
+        let note = match host.dialect().autotune_on_mode_change(host.mav_type(), host.firmware_version()) {
+            AutotuneOnModeChange::Keeps => return,
+            AutotuneOnModeChange::Unknown => format!(
+                "Autotune ended with the mode change to {mode}. This autopilot did not say its version, so whether the switch ended the tune is unknown: watch the vehicle, and landing and disarming ends it either way, with the tuned gains applied on disarm (MC_AT_APPLY)"
+            ),
+            AutotuneOnModeChange::Ends => format!("Autotune left by the mode change to {mode}"),
+        };
         self.state().autotune_stale = true;
         host.update_autotune("", Some(0));
-        host.console(
-            "AUTOTUNE",
-            &format!("Autotune left by the mode change to {mode}"),
-            "warning",
-        );
+        host.console("AUTOTUNE", &note, "warning");
     }
 
     /// The link was closed and opened again: the run the old link had is

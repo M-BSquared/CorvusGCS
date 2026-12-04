@@ -194,3 +194,21 @@ fn text_set_in_capitals_is_found_under_its_web_wording() {
         assert_eq!(tr("SETTINGS"), "EINSTELLUNGEN");
     });
 }
+
+#[test]
+fn a_progress_readout_translates_and_orphan_prose_stays_english() {
+    with_language("de", || {
+        assert_eq!(tr("3 of 1400"), "3 von 1400");
+        assert_eq!(tr("4 of 4"), "4 von 4");
+        // a text nobody listed keeps its " of " and does not go half German
+        assert_eq!(
+            tr("A murmuration of starlings passed over the field."),
+            "A murmuration of starlings passed over the field."
+        );
+        // an unanchored key with punctuation in its skeleton still resolves
+        assert_eq!(
+            tr("The approach is too steep, so the upload is refused. Lower it."),
+            "The approach is too steep, deshalb wird das Hochladen abgelehnt. Lower it."
+        );
+    });
+}

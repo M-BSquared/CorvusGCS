@@ -62,6 +62,9 @@ pub struct Group {
     pub hint: String,
     pub autotune: bool,
     pub fixed_wing: bool,
+    /// ArduPilot serves its copter and its plane page under this one family,
+    /// so the vehicle's own class decides what the gate says there.
+    pub ardupilot: bool,
     pub tune: Tune,
     pub charts: Vec<ChartSpec>,
     pub sections: Vec<Section>,
@@ -92,6 +95,7 @@ pub fn parse_doc(v: &Value) -> Doc {
             a.iter()
                 .map(|g| {
                     let tune = g.get("tune").cloned().unwrap_or(Value::Null);
+                    let family = g.get("family").and_then(Value::as_str);
                     let axes = g.get("axes").filter(|a| a.is_object()).map(|a| Axes {
                         selectable: a.get("selectable") == Some(&Value::Bool(true)),
                         label: s(a, "label"),
@@ -111,7 +115,8 @@ pub fn parse_doc(v: &Value) -> Doc {
                         title: s(g, "title"),
                         hint: s(g, "hint"),
                         autotune: g.get("kind").and_then(Value::as_str) == Some("autotune"),
-                        fixed_wing: g.get("family").and_then(Value::as_str) == Some("FW"),
+                        fixed_wing: family == Some("FW"),
+                        ardupilot: family == Some("ARDUPILOT"),
                         tune: Tune {
                             mode: if s(&tune, "mode").is_empty() {
                                 "manual".into()
@@ -254,11 +259,20 @@ pub fn reboot_reason(restart_pending: bool, g: &Group) -> &'static str {
     }
 }
 
+/// True when the autotune this group starts runs from cruise rather than
+/// from a hover: a fixed-wing family, or ArduPilot's family on a plane
+/// (ArduPilot serves its copter and its plane page under one family, so the
+/// vehicle's own class decides there; a PX4 VTOL keeps the multicopter family
+/// and tunes in hover, so the vehicle class alone would mislead).
+pub fn tunes_from_cruise(g: &Group, vehicle_type: &str) -> bool {
+    g.fixed_wing || (g.ardupilot && vehicle_type == "FIXED_WING")
+}
+
 /// Why the tune cannot start right now, or empty when it can. The gate names
 /// the missing precondition: "cannot autotune" would tell an operator standing
-/// in a field nothing they can act on. A fixed wing is told to cruise, not to
-/// hover.
-pub fn gate_text(connected: bool, armed: bool, landed: i64, no_axis: bool, fixed_wing: bool) -> &'static str {
+/// in a field nothing they can act on. A vehicle that tunes from cruise is
+/// told to cruise, not to hover.
+pub fn gate_text(connected: bool, armed: bool, landed: i64, no_axis: bool, cruise: bool) -> &'static str {
     if !connected {
         "No link to the vehicle. Connect before autotuning."
     } else if no_axis {
@@ -270,7 +284,7 @@ pub fn gate_text(connected: bool, armed: bool, landed: i64, no_axis: bool, fixed
     } else if !armed {
         "The autotune runs in flight. Arm the vehicle and take off first."
     } else if landed == 1 {
-        if fixed_wing {
+        if cruise {
             "The vehicle is still on the ground. Take off and fly at cruise speed in an altitude stabilized mode, then start the tune."
         } else {
             "The vehicle is still on the ground. Hold a stable hover, then start the tune."
@@ -413,28 +427,53 @@ mod tests {
         assert_eq!(gate_text(true, true, 2, false, false), "");
     }
 
+    fn family_group(family: Value) -> Group {
+        parse_doc(&json!({"groups": [{"id": "autotune", "kind": "autotune", "family": family}]}))
+            .groups
+            .into_iter()
+            .next()
+            .expect("one group")
+    }
+
     #[test]
-    fn a_fixed_wing_is_told_to_cruise_not_to_hover() {
+    fn a_vehicle_that_tunes_from_cruise_is_told_to_cruise_not_to_hover() {
+        const CRUISE: &str =
+            "The vehicle is still on the ground. Take off and fly at cruise speed in an altitude stabilized mode, then start the tune.";
+        const HOVER: &str = "The vehicle is still on the ground. Hold a stable hover, then start the tune.";
+        let grounded = |family: &str, vehicle: &str| {
+            let g = family_group(json!(family));
+            gate_text(true, true, 1, false, tunes_from_cruise(&g, vehicle))
+        };
+        assert_eq!(grounded("FW", "FIXED_WING"), CRUISE, "a PX4 fixed wing");
         assert_eq!(
-            gate_text(true, true, 1, false, true),
-            "The vehicle is still on the ground. Take off and fly at cruise speed in an altitude stabilized mode, then start the tune."
+            grounded("ARDUPILOT", "FIXED_WING"),
+            CRUISE,
+            "an ArduPilot plane and the QuadPlane, which reports FIXED_WING"
+        );
+        assert_eq!(grounded("ARDUPILOT", "QUADROTOR"), HOVER, "an ArduPilot copter");
+        assert_eq!(
+            grounded("MC", "VTOL_QUADROTOR"),
+            HOVER,
+            "a PX4 VTOL, of the hover family"
+        );
+        assert_eq!(
+            grounded("ARDUPILOT", "VTOL_QUADROTOR"),
+            HOVER,
+            "a QuadPlane whose operator overrode Q_MAV_TYPE"
         );
         assert_eq!(gate_text(true, true, 2, false, true), "");
     }
 
     #[test]
-    fn the_autotune_family_names_the_fixed_wing_and_a_missing_one_does_not() {
-        let group = |family: Value| {
-            parse_doc(&json!({"groups": [{"id": "autotune", "kind": "autotune", "family": family}]}))
-                .groups
-                .into_iter()
-                .next()
-        };
-        assert!(group(json!("FW")).expect("one group").fixed_wing);
-        assert!(!group(json!("MC")).expect("one group").fixed_wing);
-        assert!(!group(json!("ARDUPILOT")).expect("one group").fixed_wing);
+    fn the_autotune_family_names_the_fixed_wing_and_ardupilot_and_a_missing_one_names_neither() {
+        assert!(family_group(json!("FW")).fixed_wing);
+        assert!(family_group(json!("ARDUPILOT")).ardupilot);
+        assert!(!family_group(json!("ARDUPILOT")).fixed_wing);
+        assert!(!family_group(json!("FW")).ardupilot);
+        assert!(!family_group(json!("MC")).fixed_wing);
+        assert!(!family_group(json!("MC")).ardupilot);
         assert!(
-            !group(Value::Null).expect("one group").fixed_wing,
+            !family_group(Value::Null).fixed_wing && !family_group(Value::Null).ardupilot,
             "a page without a family keeps the hover wording"
         );
     }

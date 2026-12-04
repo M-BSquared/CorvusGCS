@@ -19,7 +19,7 @@ use serde_json::{json, Map, Value};
 
 use super::common::{known_result_text, py_round, Event};
 use super::targeted;
-use crate::dialect::Dialect;
+use crate::dialect::{AutotuneOnModeChange, Dialect};
 use crate::priority_lock::PriorityLock;
 
 /// A copy of a frame this soon after the first is dropped before anything reads it.
@@ -1054,17 +1054,17 @@ impl ReceivePath {
             }
             host.resolve_warnings(&["prearm"]);
         }
-        // Both stacks end a running autotune on a mode change where the
-        // module watches the flight mode: the fixed wing's abort on every
-        // PX4, the multicopter's from v1.18, and the mode-style stack's
-        // always. The switch into the autotune mode itself is the start,
-        // not a leave; where the module ignores the switch, the run stays.
+        // A heartbeat's mode change while a run is on means what the
+        // dialect says it means: the run ends where the module watches the
+        // flight mode, it survives where it does not, and where the
+        // autopilot never named its version the run is ended from this side
+        // all the same, with the uncertainty named in the note.
         if before.autotune_running
             && !before.mode.is_empty()
             && !mode.is_empty()
             && before.mode != mode
             && mode != dialect.autotune_mode(mav_type)
-            && dialect.autotune_mode_change_ends_run(mav_type, host.firmware_version())
+            && dialect.autotune_on_mode_change(mav_type, host.firmware_version()) != AutotuneOnModeChange::Keeps
         {
             host.handle_autotune_left(&mode);
         }

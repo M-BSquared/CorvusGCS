@@ -10482,6 +10482,98 @@
      }
     ]
    }
+  },
+  {
+   "scenario": {
+    "name": "autotune_mode_change_on_an_unnamed_version",
+    "snapshot": {
+     "connected": true,
+     "armed": true,
+     "mode": "POSCTL",
+     "autotune_state": "running"
+    },
+    "steps": [
+     {
+      "op": "dispatch",
+      "frame": {
+       "name": "HEARTBEAT",
+       "fields": {
+        "type": 2,
+        "autopilot": 12,
+        "base_mode": 209,
+        "custom_mode": 84148224,
+        "system_status": 4,
+        "mavlink_version": 3
+       }
+      }
+     }
+    ]
+   },
+   "expected": {
+    "steps": [
+     {
+      "result": null,
+      "events": [
+       [
+        "call",
+        "fleet",
+        [
+         "HEARTBEAT",
+         true
+        ]
+       ],
+       [
+        "store_heartbeat"
+       ],
+       [
+        "update",
+        {
+         "heartbeat_jitter_ms": 0.0
+        }
+       ],
+       [
+        "update",
+        {
+         "vehicle_type": "QUADROTOR",
+         "autopilot": "PX4",
+         "armed": true,
+         "mode": "RTL",
+         "mode_label": "RETURN",
+         "autopilot_stack": "px4",
+         "flight_termination": false
+        }
+       ],
+       [
+        "resolve_warnings",
+        [
+         "prearm"
+        ]
+       ],
+       [
+        "call",
+        "handle_autotune_left",
+        [
+         "RTL"
+        ]
+       ],
+       [
+        "call",
+        "roll_tlog_on_disarm",
+        [
+         true
+        ]
+       ],
+       [
+        "update",
+        {
+         "link_quality": "good"
+        }
+       ]
+      ],
+      "t": 0.0
+     }
+    ]
+   }
   }
  ]
 }
