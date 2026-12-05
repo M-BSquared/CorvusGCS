@@ -209,6 +209,10 @@ pub trait Overlay {
     fn takes_double_click(&self) -> bool {
         false
     }
+    /// Whether an active handle hover/drag should hold flat map panning still.
+    fn suppress_map_pan(&self, _ctx: &egui::Context) -> bool {
+        false
+    }
 }
 
 fn real_fix(v: Option<&Value>) -> Option<(f64, f64)> {
@@ -389,6 +393,13 @@ impl Map {
         }
     }
 
+    /// Releases 3D tile and GPU caches when leaving the map page.
+    pub fn release_three_d(&mut self) {
+        if let Some(t) = self.three.as_mut() {
+            t.release();
+        }
+    }
+
     /// The 3D view and the source catalogue, for the panel that sets it up.
     pub fn three_settings(&mut self, ctx: &egui::Context) -> (&mut Map3d, &Value) {
         self.ensure_three(ctx);
@@ -456,6 +467,7 @@ impl Map {
                 track_color,
                 past_colors,
                 in_air: self.look.in_air,
+                allow_pan: !self.plugins.suppress_map_pan(),
             },
         );
         if flat {
@@ -476,9 +488,13 @@ impl Map {
             // Markers, buttons and the place a plugin waits for answer the
             // pointer here as on the flat map; the place is the ground under it.
             let pick = |q: Pos2| t.pick(rect_c, q);
-            let mut marker_hit = self
-                .plugins
-                .marks_with(ui, rect_c, &at, &pick, input.press, input.secondary);
+            let mut marker_hit = if self.measure.active {
+                self.plugins.paint_marks(ui, rect_c, &at);
+                false
+            } else {
+                self.plugins
+                    .marks_with(ui, rect_c, &at, &pick, input.press, input.secondary)
+            };
             if let Some(q) = input.press {
                 if let Some(id) = self.others.hit(&at, q) {
                     self.others.click = Some(id);
@@ -505,11 +521,39 @@ impl Map {
                 paint_measure(&painter, ui, &at, &self.measure);
             }
             if !self.planner {
-                if let Some((g, secondary)) = input.click {
-                    self.tools.click(g, secondary, self.measure.active || marker_hit);
+                let deleted = self.plugins.handle_delete_key(ui);
+                if !deleted
+                    && !ui.ctx().egui_wants_keyboard_input()
+                    && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+                {
+                    if self.tools.plan.active && !self.tools.plan.points.is_empty() {
+                        self.tools.plan.pop();
+                    } else if self.pin.is_some() {
+                        self.pin = None;
+                    }
                 }
-                if self.tools.plan.active && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    self.tools.plan.set_active(false);
+                if let Some((g, secondary)) = input.click {
+                    let deselected = !secondary
+                        && !self.measure.active
+                        && !marker_hit
+                        && !self.plugins.hovering()
+                        && !self.tools.plan.active
+                        && self.tools.point.is_none()
+                        && self.plugins.pick.is_none()
+                        && self.plugins.deselect();
+                    self.tools
+                        .click(g, secondary, self.measure.active || marker_hit || deselected);
+                }
+                if !self.measure.active
+                    && !marker_hit
+                    && !ui.ctx().egui_wants_keyboard_input()
+                    && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    if self.tools.plan.active {
+                        self.tools.plan.set_active(false);
+                    } else if self.tools.point.is_none() && self.plugins.pick.is_none() {
+                        self.plugins.deselect();
+                    }
                 }
                 if let Some(f) = self.flown.as_ref() {
                     crate::map::flown::paint(&painter, &at, f);
@@ -811,6 +855,8 @@ impl Map {
         let outline = fence_outline(&self.env.get());
         // A double click on a plugin's marker opens something of its: the map stays.
         let double_click_zoom = !overlay.as_ref().is_some_and(|o| o.takes_double_click()) && !self.plugins.hovering();
+        let suppress_pan =
+            self.plugins.suppress_map_pan() || overlay.as_ref().is_some_and(|o| o.suppress_map_pan(ui.ctx()));
         let layers = Layers {
             planner: self.planner,
             plugins: &mut self.plugins,
@@ -834,6 +880,7 @@ impl Map {
             my_position,
         )
         .with_plugin(layers)
+        .panning(!suppress_pan)
         .zoom_with_ctrl(false)
         .double_click_to_zoom(double_click_zoom);
         map = map.zoom_speed(2.0);
@@ -1246,7 +1293,23 @@ impl Plugin for Layers<'_, '_> {
             );
             self.others.paint_flown_label(&painter, c);
         }
-        let plugin_hit = self.plugins.marks(ui, response, projector, rect);
+        let plugin_hit = if self.measure.active {
+            let project = |p: [f64; 2]| {
+                Some(screen(
+                    projector,
+                    rect,
+                    &Point {
+                        lng: p[0],
+                        lat: p[1],
+                        alt: None,
+                    },
+                ))
+            };
+            self.plugins.paint_marks(ui, rect, &project);
+            false
+        } else {
+            self.plugins.marks(ui, response, projector, rect)
+        };
         let mut pin_hit = false;
         if let Some(p) = *self.pin {
             let c = screen(
@@ -1281,18 +1344,36 @@ impl Plugin for Layers<'_, '_> {
                 if response.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
                 }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if !self.measure.active && !plugin_hit && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     tools.plan.set_active(false);
                 }
+            } else if !self.measure.active
+                && !plugin_hit
+                && tools.point.is_none()
+                && self.plugins.pick.is_none()
+                && !ui.ctx().egui_wants_keyboard_input()
+                && ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                self.plugins.deselect();
             }
             let secondary = response.secondary_clicked();
             if response.clicked() || secondary {
                 if let Some(q) = response.interact_pointer_pos() {
+                    let deselected = !secondary
+                        && !self.measure.active
+                        && !pin_hit
+                        && !marker_hit
+                        && !plugin_hit
+                        && !self.plugins.hovering()
+                        && !tools.plan.active
+                        && tools.point.is_none()
+                        && self.plugins.pick.is_none()
+                        && self.plugins.deselect();
                     let g = projector.unproject(q.to_vec2());
                     tools.click(
                         [g.x(), g.y()],
                         secondary,
-                        self.measure.active || pin_hit || marker_hit || plugin_hit,
+                        self.measure.active || pin_hit || marker_hit || plugin_hit || deselected,
                     );
                 }
             }
@@ -1318,6 +1399,22 @@ impl Plugin for Layers<'_, '_> {
         }
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.run(ui, response, projector, memory.zoom());
+        } else if !self.planner {
+            let deleted = self.plugins.handle_delete_key(ui);
+            if !deleted
+                && !ui.ctx().egui_wants_keyboard_input()
+                && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+            {
+                if let Some(tools) = self.tools.as_deref_mut() {
+                    if tools.plan.active && !tools.plan.points.is_empty() {
+                        tools.plan.pop();
+                        return;
+                    }
+                }
+                if self.pin.is_some() {
+                    *self.pin = None;
+                }
+            }
         }
     }
 }

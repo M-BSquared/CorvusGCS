@@ -124,6 +124,12 @@ pub fn cells_in(bbox: (f64, f64, f64, f64), centre: (f64, f64)) -> Vec<(u32, u32
     out
 }
 
+/// Approximate memory footprint of a decoded building cell, in bytes.
+pub fn bytes_of(list: &[Building]) -> usize {
+    list.len() * (std::mem::size_of::<Building>() + 8 * std::mem::size_of::<(f64, f64)>())
+        + std::mem::size_of::<Vec<Building>>()
+}
+
 /// `BUILDING_COLOR` as the shader's base colour.
 pub fn color() -> [f32; 3] {
     [
@@ -154,7 +160,12 @@ fn centroid(ring: &[(f64, f64)]) -> (f64, f64) {
 /// set into the hill and does not float over the low side. Each wall darkens toward its foot, which is the only
 /// cue that these are volumes (`fill-extrusion-vertical-gradient`), and
 /// walls facing north-west are lit a little more.
-pub fn cell_mesh(list: &[Building], origin: (f64, f64), ground: &dyn Fn(f64, f64) -> Option<f64>) -> Option<MeshData> {
+pub fn cell_mesh(
+    list: &[Building],
+    origin: (f64, f64),
+    ground: &dyn Fn(f64, f64) -> Option<f64>,
+    _bare: &dyn Fn(f64, f64) -> Option<f64>,
+) -> Option<MeshData> {
     let mut verts: Vec<f32> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let push = |verts: &mut Vec<f32>, x: f64, y: f64, z: f64, shade: f32| {
@@ -282,7 +293,7 @@ mod tests {
             min_height: 0.0,
         };
         let origin = mercator(11.0, 48.0);
-        let m = cell_mesh(&[b], origin, &|_, _| Some(500.0)).unwrap();
+        let m = cell_mesh(&[b], origin, &|_, _| Some(500.0), &|_, _| None).unwrap();
         // 4 walls of 4 vertices and a roof of 4 vertices; 8 wall and 2 roof triangles.
         assert_eq!(m.verts.len() / FLOATS, 20);
         assert_eq!(m.indices.len(), 30);
@@ -308,7 +319,7 @@ mod tests {
         assert_eq!(heights, vec![12.0, 13.8, 8.0], "the road is not a building");
         assert!(b.iter().all(|b| b.min_height == 0.0 && b.ring.len() == 4));
         let origin = mercator(11.64, 48.08);
-        let m = cell_mesh(&b, origin, &|_, _| Some(520.0)).expect("a mesh");
+        let m = cell_mesh(&b, origin, &|_, _| Some(520.0), &|_, _| None).expect("a mesh");
         // Three houses of four walls and a roof: 20 vertices each.
         assert_eq!(m.verts.len() / FLOATS, 60);
         let top = m.verts.chunks(FLOATS).map(|v| v[2]).fold(0.0f32, f32::max);
@@ -330,7 +341,7 @@ mod tests {
         };
         let origin = mercator(11.0, 48.0);
         let slope = |lng: f64, _: f64| Some(500.0 + (lng - 11.0) * 20_000.0);
-        let m = cell_mesh(&[b], origin, &slope).unwrap();
+        let m = cell_mesh(&[b], origin, &slope, &|_, _| None).unwrap();
         let top = m.verts.chunks(FLOATS).map(|v| v[2]).fold(0.0f32, f32::max);
         assert!((top - 510.0).abs() < 1e-3, "the roof is 10 m over the low side: {top}");
     }
@@ -354,6 +365,6 @@ mod tests {
             height: 5.0,
             min_height: 0.0,
         };
-        assert!(cell_mesh(&[b], (0.0, 0.0), &|_, _| None).is_none());
+        assert!(cell_mesh(&[b], (0.0, 0.0), &|_, _| None, &|_, _| None).is_none());
     }
 }

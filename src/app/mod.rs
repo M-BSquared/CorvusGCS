@@ -50,6 +50,9 @@ struct App {
     drawings: crate::mcp::drawings::Drawings,
     update: crate::update::Update,
     updates_on: bool,
+    plugin_updates_on: bool,
+    plugin_updates_checked: bool,
+    started_s: Option<f64>,
     topbar_hidden: Vec<&'static str>,
     rangefinder: bool,
     rangefinder_asked: bool,
@@ -159,6 +162,14 @@ impl App {
         self.hud.visible = e.flight_hud;
         self.hud.square = e.hud_square;
         self.board.marks = e.notification_marks;
+        self.updates_on = e.updates_check;
+        if self.plugin_updates_on != e.plugin_updates {
+            self.plugin_updates_on = e.plugin_updates;
+            self.plugins.store.set_fetch_enabled(e.plugin_updates);
+            if !e.plugin_updates {
+                self.plugin_updates_checked = false;
+            }
+        }
     }
 
     /// What the map's camera button asked of the camera windows.
@@ -311,6 +322,8 @@ impl App {
         let out = self.plugins.take_out();
         if let Some(owner) = out.pick {
             self.map.plugins.pick = Some(owner);
+            self.map.measure.set_active(false);
+            self.map.tools.plan.set_active(false);
         }
         if out.cancel_pick && out.pick.is_none() {
             self.map.plugins.pick = None;
@@ -376,6 +389,9 @@ impl App {
 
     /// Goes to a page of the left rail, as pressing it does.
     fn go_to_page(&mut self, page: Page, ctx: &egui::Context) {
+        if self.page == Page::Home && page != Page::Home {
+            self.map.release_three_d();
+        }
         if self.page == Page::Analysis && page != Page::Analysis {
             self.analysis.reset();
         }
@@ -657,8 +673,13 @@ impl App {
                     for cmd in self.rail.cameras.take_cmds() {
                         self.apply_camera(ui.ctx(), cmd, now);
                     }
+                    let was_plan = self.map.tools.plan.active;
                     self.flight
                         .show(&mut map_ui, main, &state, &self.units, &mut self.map.tools);
+                    if !was_plan && self.map.tools.plan.active {
+                        self.map.measure.set_active(false);
+                        self.map.plugins.cancel_pick();
+                    }
                     let ground = crate::home::flight::is_ground(&state);
                     if let Some(action) = self
                         .map
@@ -713,7 +734,10 @@ impl App {
                     self.mission_page,
                     self.page,
                     !vw.max1279,
-                    self.update.available.as_deref(),
+                    nav::NoticeDot {
+                        app: self.update.available.as_deref(),
+                        plugins: self.plugins.store.updates_available(),
+                    },
                 ) {
                     if page == Page::Setup && self.page == Page::Setup {
                         self.setup.reset();
@@ -796,13 +820,21 @@ impl App {
         }
         self.sync_rangefinder(&state, now);
         let first_run = self.welcome.is_open();
-        self.update.show(
-            ui.ctx(),
-            &self.server,
-            &state,
-            now / 1000.0,
-            self.updates_on && !first_run,
-        );
+        let armed = state.get("armed") == Some(&Value::Bool(true));
+        let now_s = now / 1000.0;
+        let started = *self.started_s.get_or_insert(now_s);
+        self.update
+            .show(ui.ctx(), &self.server, &state, now_s, self.updates_on && !first_run);
+        if self.plugin_updates_on
+            && !self.plugin_updates_checked
+            && !armed
+            && !first_run
+            && !crate::setup::first_setup_open()
+            && now_s - started >= crate::update::AUTO_DELAY
+        {
+            self.plugin_updates_checked = true;
+            self.plugins.store.want(ui.ctx());
+        }
         self.checklist.dialog(ui.ctx());
         if let Some(step) =
             self.first_setup
@@ -1178,6 +1210,9 @@ pub fn run(
                 rangefinder_retry: 0.0,
                 rangefinder_failed: Default::default(),
                 updates_on: config.get("updates").and_then(|u| u.get("check")) != Some(&Value::Bool(false)),
+                plugin_updates_on: config.get("updates").and_then(|u| u.get("plugins")) != Some(&Value::Bool(false)),
+                plugin_updates_checked: false,
+                started_s: None,
                 welcome: {
                     let mut w = crate::welcome::Welcome::start(&server, &ctx);
                     if matches!(page, Some("welcome" | "welcome-plugins")) {

@@ -709,10 +709,11 @@ impl SettingsPage {
                         form::path(
                             ui,
                             &mut f,
-                            "File or folder",
+                            "Files or folder",
                             "",
-                            "A GeoTIFF, XYZ text or ESRI ASCII grid file on this computer, or a folder: every file in it that ends in .tif, .tiff, .txt, .xyz, .asc or .csv loads into one model.",
-                            &PathField::new(Mode::Either(Some(filter)), "Elevation files").placeholder("No file or folder chosen"),
+                            "One or more GeoTIFF, XYZ text or ESRI ASCII grid files on this computer, or a folder: every file ending in .tif, .tiff, .txt, .xyz, .asc or .csv loads into one model.",
+                            &PathField::new(Mode::FilesOrFolder(Some(filter)), "Elevation files")
+                                .placeholder("No files or folder chosen"),
                             buf,
                             "demfilespath",
                         );
@@ -943,37 +944,43 @@ fn dem_row(
     hit
 }
 
-/// A file, or the elevation files directly inside a folder, in name order.
+/// One or more files (separated by line breaks), or the elevation files
+/// directly inside a folder, in name order without duplicates.
 fn expand_paths(raw: &str) -> Vec<std::path::PathBuf> {
-    let raw = raw.trim().trim_matches('"');
-    let raw = raw.strip_prefix("~/").map_or(raw.to_string(), |rest| {
-        format!("{}/{rest}", std::env::var("HOME").unwrap_or_default())
-    });
-    let p = std::path::PathBuf::from(&raw);
-    if raw.is_empty() {
-        return Vec::new();
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in raw.lines() {
+        let part = part.trim().trim_matches('"');
+        if part.is_empty() {
+            continue;
+        }
+        let expanded = crate::ui::filepicker::expand_home(part);
+        let p = std::path::PathBuf::from(&expanded);
+        if p.is_dir() {
+            let mut v: Vec<std::path::PathBuf> = std::fs::read_dir(&p)
+                .map(|rd| {
+                    rd.filter_map(Result::ok)
+                        .map(|e| e.path())
+                        .filter(|f| {
+                            f.is_file()
+                                && f.extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| DEM_ACCEPT.contains(&e.to_ascii_lowercase().as_str()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            v.sort();
+            for f in v {
+                if seen.insert(f.clone()) {
+                    out.push(f);
+                }
+            }
+        } else if p.is_file() && seen.insert(p.clone()) {
+            out.push(p);
+        }
     }
-    if p.is_dir() {
-        let mut v: Vec<std::path::PathBuf> = std::fs::read_dir(&p)
-            .map(|rd| {
-                rd.filter_map(Result::ok)
-                    .map(|e| e.path())
-                    .filter(|f| {
-                        f.is_file()
-                            && f.extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| DEM_ACCEPT.contains(&e.to_ascii_lowercase().as_str()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        v.sort();
-        v
-    } else if p.is_file() {
-        vec![p]
-    } else {
-        Vec::new()
-    }
+    out
 }
 
 #[cfg(test)]
@@ -1000,6 +1007,17 @@ mod tests {
             .collect();
         assert_eq!(names, ["a.XYZ", "b.tif", "d.asc"]);
         assert_eq!(expand_paths(dir.join("b.tif").to_str().unwrap()).len(), 1);
+        let multi = format!(
+            "{}\n{}\n{}",
+            dir.join("b.tif").display(),
+            dir.join("d.asc").display(),
+            dir.join("b.tif").display()
+        );
+        let multi_names: Vec<String> = expand_paths(&multi)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(multi_names, ["b.tif", "d.asc"]);
         assert!(expand_paths(dir.join("none.tif").to_str().unwrap()).is_empty());
         assert!(expand_paths("").is_empty());
         std::fs::remove_dir_all(&dir).unwrap();

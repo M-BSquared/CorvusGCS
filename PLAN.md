@@ -157,12 +157,7 @@ CI has no Python job left (`rust-gui`, `rust-windows`, the three bundle jobs,
 
 ### 0.1 Vehicle and control (`src/core/src/vehicle.rs`)
 
-* P3 The startup dial of the built in default link (`udp:0.0.0.0:14550`) runs
-  even when the autoconnect block is switched off in the settings: with no
-  configured link the core still dials it, so on a shared laptop the window
-  attaches to whatever broadcasts there (seen live by `verify`: an operator's
-  SITL was silently attached and the Home map followed it). `start()` should
-  honour the switch.
+* Fixed on 2026-12-04: `VehicleModule::start()` now honours `autoconnect.enabled` (and `udp_fallback`) when `autostart` is on and no explicit CLI or custom `mavlink_connection` is set, instead of silently dialling `udp:0.0.0.0:14550`. Direct USB flight controller serial links get `LinkBudget::Wide` and full stream/parameter budgets while non-USB serial links and `?link=elrs` keep radio budgets.
 * P3 Two root crate tests in `net::backend` take their port from
   `free_port()` and can collide when run in parallel.
 
@@ -187,7 +182,7 @@ CI has no Python job left (`rust-gui`, `rust-windows`, the three bundle jobs,
 ### 0.4 Peripherals (`src/core/src/peripherals/`)
 
 * P3 The Windows branches of the shell and runner are compile gated but untested. The dormant CRSF reader ELRS stays in `corvus_link` (no route in Python). ExpressLRS over MAVLink and Betaflight are ported: the serial options `?link=elrs&dtr=off&rts=off&fc=betaflight` (`serial_ports.rs`, held lines in `corvus_link` `Serial::open_held`), the generic heartbeat hint and the `betaflight` dialect (`dialect.rs`), the MSP reader (`corvus_link::plain::msp`) and its two routes (`peripherals/betaflight.rs`), all held to the Python by fixtures. Not done: a test with real hardware (an ELRS module resetting on connect, a Betaflight board over USB), none was available. SSH: the agent (`SSH_AUTH_SOCK`) is not asked for keys, only `~/.ssh/id_*` files without a passphrase; a key with a passphrase is refused as Python refused it.
-* P2 ExpressLRS: the Link panel's Telemetry select (`tlm=low|high` after the serial string, `LinkBudget` in `protocol/requests.rs`) sets what is asked of the aircraft by the radio's packet rate. Not seen on real hardware: whether the three budgets hold the link at 50, 250 and 333 Hz with a PX4 behind it, and the TX Backpack's WiFi path, where the budget does not apply.
+* P2 ExpressLRS: the Link panel's Telemetry select (`tlm=low|high` after serial and UDP/TCP connection strings, `LinkBudget` in `protocol/requests.rs`, `921600` baud option and an `ExpressLRS TX Backpack` UDP preset) sets what is asked of the aircraft and strips query options cleanly before opening network sockets. Not seen on real hardware: whether the three budgets hold the link at 50, 250 and 333 Hz with a PX4 behind it, and a live TX Backpack over WiFi.
 
 ### 0.5 AI and plugins (`src/core/src/plugins/`, `mcp/`)
 
@@ -380,22 +375,15 @@ a TCP listener for stations, `tcp:` endpoints dialled out with backoff,
 station to station routing among TCP stations, and Corvus' own frames
 mirrored byte for byte. Held by `forwarder_routing_scenarios.rs`,
 `forwarding_routes.rs` and `bridge_udp.rs`; seen live by `verify` against an
-`nc` station. Open:
+`nc` station.
 
-* P3 The LINK tab's share card cannot show a live station count or counters:
-      it re-reads `GET /api/forwarding` only when the tab is built and after
-      a save, and every save restarts the forwarder, which drops attached TCP
-      stations, so the count and the counters are always zero on screen. The
-      routing state needs a pushed update while the card is open (or a slow
-      refresh of it), and `POST /api/forwarding` could apply config changes
-      without rebuilding the forwarder.
-* P3 The share card's strings (UDP and TCP) are plain English, the page's
-      pre existing convention; a pass through the translation layer with
-      `de`, `fr` and `dl` entries is open.
-* P3 `src/README.md`'s "Second station forwarder" row still describes the
-      UDP mirror and names deleted Python tooling; update it for the router
-      (TCP listener, `tcp:` endpoints, `feed_own`, `routing()`, the new test
-      files).
+Updated on 2026-12-04: the LINK tab share card polls `/api/forwarding`
+every second while open for live `tcp_peers` and counters without overwriting
+an edited port field, `Accept TCP connections` works independently of
+`Mirror this link over UDP`, `POST /api/forwarding` reconfigures unchanged
+transports in place (`Forwarder::reconfigure`) without dropping attached TCP
+stations, the share card's UDP and TCP strings are translated across `de`,
+`fr` and `dl`, and `src/README.md` covers the router.
 
 ### 1.2 PX4 SITL: the audit findings
 

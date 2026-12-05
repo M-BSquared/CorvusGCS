@@ -135,6 +135,12 @@ impl Registry {
             _ => Registry::with_plugins(server, ctx, config, own),
         };
         registry.store = store::Store::new(sandbox.clone());
+        let plugin_updates = config
+            .get("updates")
+            .and_then(|u| u.get("plugins"))
+            .and_then(Value::as_bool)
+            != Some(false);
+        registry.store.set_fetch_enabled(plugin_updates);
         registry.sandbox = sandbox;
         // What the setup asked for and an earlier start could not download.
         registry.store.resume();

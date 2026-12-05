@@ -115,6 +115,7 @@ struct Grab {
     started: bool,
     stopped: bool,
     secondary: bool,
+    active: bool,
     moved: Option<[f64; 2]>,
 }
 
@@ -142,6 +143,7 @@ fn grab(ui: &mut egui::Ui, id: Id, centre: Pos2, size: f32, projector: &Projecto
     g.stopped = h.drag_stopped();
     g.clicked = h.clicked();
     g.secondary = h.secondary_clicked();
+    g.active = h.hovered() || h.dragged() || g.started;
     g
 }
 
@@ -365,6 +367,10 @@ impl Overlay for PlanLayer<'_> {
         matches!(self.tool, Tool::Shape(_))
     }
 
+    fn suppress_map_pan(&self, ctx: &egui::Context) -> bool {
+        ctx.data(|d| d.get_temp::<bool>(Id::NULL.with("mission-map-grab")).unwrap_or(false))
+    }
+
     fn run(&mut self, ui: &mut egui::Ui, response: &egui::Response, projector: &Projector, zoom: f64) {
         let painter = ui.painter_at(response.rect);
         let f = width_factor(zoom);
@@ -398,6 +404,7 @@ impl Overlay for PlanLayer<'_> {
         order.extend(selected_draw);
 
         // The start, under the points.
+        let mut grabbing = false;
         if let Some(h) = plan.home {
             let c = screen(projector, [h.lon, h.lat]);
             let takeoff = tied.map(|id| {
@@ -406,6 +413,7 @@ impl Overlay for PlanLayer<'_> {
             });
             paint_start(ui, c, takeoff, plan.start_at_vehicle, scale);
             let g = grab(ui, base.with("start"), c, 28.0 * scale, projector);
+            grabbing |= g.active;
             if g.clicked || g.started {
                 self.out.select = tied;
             }
@@ -430,6 +438,7 @@ impl Overlay for PlanLayer<'_> {
             };
             paint_point(ui, c, number, item, &look);
             let g = grab(ui, base.with(("item", item.id)), c, 28.0 * scale, projector);
+            grabbing |= g.active;
             if g.clicked || g.started {
                 self.out.select = Some(item.id);
             }
@@ -454,6 +463,7 @@ impl Overlay for PlanLayer<'_> {
             painter.rect_filled(r, 3, PLAN);
             painter.rect_stroke(r, 3, Stroke::new(1.5 * scale, PLAN_INK), egui::StrokeKind::Inside);
             let g = grab(ui, base.with("radius"), c, s + 6.0, projector);
+            grabbing |= g.active;
             if g.moved.is_some() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
@@ -483,6 +493,7 @@ impl Overlay for PlanLayer<'_> {
                     PLAN_INK,
                 );
                 let g = grab(ui, base.with("pattern"), c, r * 2.0, projector);
+                grabbing |= g.active;
                 if g.started {
                     self.out.pattern_grab = Some(centre);
                 }
@@ -512,6 +523,8 @@ impl Overlay for PlanLayer<'_> {
         if response.secondary_clicked() {
             self.out.secondary = pointer.map(|p| lonlat(projector, p));
         }
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::NULL.with("mission-map-grab"), grabbing));
     }
 }
 

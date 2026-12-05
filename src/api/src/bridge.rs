@@ -407,8 +407,10 @@ pub fn map_event_to(e: &MapEvent) -> wire::MapEvent {
         MapEvent::DoubleClick(k) => ("double_click", k.clone(), [0.0; 2]),
         MapEvent::Drag(k, at) => ("drag", k.clone(), *at),
         MapEvent::DragEnd(k, at) => ("drag_end", k.clone(), *at),
+        MapEvent::Delete(k) => ("delete", k.clone(), [0.0; 2]),
         MapEvent::Picked(at) => ("picked", String::new(), *at),
         MapEvent::PickCancelled => ("pick_cancelled", String::new(), [0.0; 2]),
+        MapEvent::Deselect => ("deselect", String::new(), [0.0; 2]),
     };
     wire::MapEvent {
         kind: kind.into(),
@@ -470,8 +472,10 @@ pub fn map_event_from(e: wire::MapEvent) -> Option<MapEvent> {
         "double_click" => MapEvent::DoubleClick(e.key),
         "drag" => MapEvent::Drag(e.key, e.at),
         "drag_end" => MapEvent::DragEnd(e.key, e.at),
+        "delete" => MapEvent::Delete(e.key),
         "picked" => MapEvent::Picked(e.at),
         "pick_cancelled" => MapEvent::PickCancelled,
+        "deselect" => MapEvent::Deselect,
         _ => return None,
     })
 }

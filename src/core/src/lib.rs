@@ -119,6 +119,7 @@ mod foundation;
 pub mod http;
 mod hub;
 mod module;
+mod net;
 mod router;
 pub mod settings;
 mod unported;

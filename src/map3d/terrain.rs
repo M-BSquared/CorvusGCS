@@ -200,7 +200,7 @@ impl Terrain {
     pub fn new(ctx: &egui::Context, server: &Server, spec: Spec) -> Terrain {
         let enc = spec.encoding;
         Terrain {
-            cache: TileCache::weighed(ctx, server, 300, DemTile::bytes, DEM_BYTES, move |b| {
+            cache: TileCache::weighed(ctx, server, 240, DemTile::bytes, DEM_BYTES, move |b| {
                 DemTile::decode(b, enc)
             }),
             spec,
@@ -256,6 +256,7 @@ impl Terrain {
     /// `None` while that tile is not here. A coarser ancestor is not an
     /// answer: a building placed by one would stay at the wrong height when
     /// the real tile arrives.
+    #[cfg(test)]
     pub fn exact_height_at(&self, lng: f64, lat: f64, zoom: u8) -> Option<f64> {
         self.height_of_tile(lng, lat, zoom, true)
     }

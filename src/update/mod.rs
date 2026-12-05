@@ -19,7 +19,7 @@ use crate::ui::style::{self, Weight};
 
 /// Long enough that the map, the telemetry stream and the panels have
 /// settled: the dialog must never be the first thing that paints.
-const AUTO_DELAY: f64 = 4.0;
+pub(crate) const AUTO_DELAY: f64 = 4.0;
 /// Release notes are a summary here, not a changelog viewer.
 const NOTES_MAX_LINES: usize = 12;
 

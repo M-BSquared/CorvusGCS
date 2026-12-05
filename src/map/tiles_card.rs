@@ -290,6 +290,7 @@ impl TilesCard {
             "maxzoom": hi,
             "terrain": self.terrain && self.default_terrain().is_some(),
             "buildings": self.buildings,
+            "trees": self.buildings,
         });
         let _ = &mut body;
         self.chain.clear();
@@ -359,7 +360,7 @@ impl TilesCard {
             let mut t = "Download complete. Tiles cached for offline use.".to_string();
             if self.building_blocks > 0 {
                 t.push_str(&format!(
-                    " Buildings for {} blocks are still being fetched in the background; leave Corvus running and online for a few minutes.",
+                    " Buildings and trees for {} blocks are still being fetched in the background; leave Corvus running and online for a few minutes.",
                     model::fmt_count(self.building_blocks)
                 ));
             }
@@ -410,7 +411,9 @@ impl TilesCard {
                         .iter()
                         .filter_map(|k| d.get(*k).and_then(Value::as_str).map(str::to_string))
                         .collect();
-                    self.building_blocks = d.get("building_blocks").and_then(Value::as_i64).unwrap_or(0);
+                    let b_blocks = d.get("building_blocks").and_then(Value::as_i64).unwrap_or(0);
+                    let t_blocks = d.get("tree_blocks").and_then(Value::as_i64).unwrap_or(0);
+                    self.building_blocks = b_blocks.max(t_blocks);
                     self.followed = 0;
                     self.reload_regions(ctx, &server);
                 }
@@ -595,8 +598,8 @@ impl TilesCard {
                 x,
                 cy,
                 w,
-                "Buildings (3D)",
-                "Fetches the OpenStreetMap buildings of the area in the background, nearest the centre first, so 3D shows them offline.",
+                "Buildings & trees (3D)",
+                "Fetches OpenStreetMap buildings and trees of the area in the background, nearest the centre first, so 3D shows them offline.",
                 &mut self.buildings,
                 "tilesbuildings",
             ) + 14.0;

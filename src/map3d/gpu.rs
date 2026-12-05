@@ -22,7 +22,7 @@ use eframe::glow::{self, HasContext};
 /// Floats per vertex: position (3), texture coordinate (2), shade (1).
 pub const FLOATS: usize = 6;
 /// Frames a mesh or a texture may go unused before the GPU lets it go.
-const KEEP_FRAMES: u64 = 240;
+const KEEP_FRAMES: u64 = 120;
 /// Textures uploaded in one frame at most, so a pan does not stall on them.
 const UPLOADS_PER_FRAME: usize = 16;
 /// ...and none are started once the frame has spent this long on uploads, so
@@ -32,8 +32,8 @@ const UPLOAD_MS: f32 = 5.0;
 const MESH_UPLOADS_PER_FRAME: usize = 64;
 /// What the GPU holds at most. Past it the longest unused go first, so a long
 /// session over the whole world stays bounded whatever the camera did.
-pub const MAX_MESHES: usize = 1600;
-pub const MAX_TEXTURES: usize = 480;
+pub const MAX_MESHES: usize = 900;
+pub const MAX_TEXTURES: usize = 320;
 /// `CORVUS_GUI_3D_FAIL=reason` makes the renderer report that reason as if the
 /// OpenGL had refused it, to look at the fallback without a broken driver.
 const FAIL_ENV: &str = "CORVUS_GUI_3D_FAIL";

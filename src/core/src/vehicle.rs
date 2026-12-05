@@ -19,8 +19,8 @@ use crate::bridge::{Bridge, BridgeConfig};
 use crate::core::Core;
 use crate::fleet::{coerce_config, parse_vehicle_key, Fleet, FleetBridge, FleetStore, MAIN_LINK};
 use crate::forwarder::{
-    Forwarder, ForwarderConfig, DEFAULT_HOST, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT, DEFAULT_PORT,
-    DEFAULT_TCP_LISTEN_HOST,
+    parse_target, Forwarder, ForwarderConfig, TargetTransport, DEFAULT_HOST, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT,
+    DEFAULT_PORT, DEFAULT_TCP_LISTEN_HOST,
 };
 use crate::geofence;
 use crate::hub::StoreHub;
@@ -309,28 +309,61 @@ impl Module for VehicleModule {
         fleet.start();
         if self.options.autostart {
             let main = service.handles(MAIN_LINK).expect("the main link has handles");
-            let ports = crate::autoconnect::classify_ports(&crate::serial_ports::list_serial_ports());
             let validator = |c: &str| crate::bridge::validate_connection(c);
-            let udp_fallback = config
-                .block("autoconnect")
-                .and_then(|b| b.get("udp_fallback"))
-                .is_none_or(|v| v.as_bool().unwrap_or(true));
-            let decision = crate::autoconnect::resolve_startup_connection(
-                self.options.connection.as_deref(),
-                Some(config.mavlink_connection()),
-                &ports,
-                &StartupOptions {
-                    usb_enabled: session.usb(),
-                    sik_enabled: session.sik(),
-                    udp_fallback_enabled: udp_fallback,
-                    validator: Some(&validator),
-                    ..StartupOptions::default()
-                },
-            );
-            let _ = main.bridge.set_connection(&decision.connection_string);
-            session.note_decision(decision.reason, &decision.connection_string);
+            let configured = config.mavlink_connection();
+            let explicit = (configured != crate::config::DEFAULT_MAVLINK_CONNECTION).then_some(configured);
+            let mut should_start = true;
+            if let Some(cli) = self.options.connection.as_deref() {
+                let decision = crate::autoconnect::resolve_startup_connection(
+                    Some(cli),
+                    explicit,
+                    &[],
+                    &StartupOptions {
+                        validator: Some(&validator),
+                        ..StartupOptions::default()
+                    },
+                );
+                let _ = main.bridge.set_connection(&decision.connection_string);
+                session.note_decision(decision.reason, &decision.connection_string);
+            } else if !session.enabled() {
+                if let Some(conn) = explicit.filter(|c| validator(c).is_ok()) {
+                    let _ = main.bridge.set_connection(conn);
+                    session.note_decision(crate::autoconnect::REASON_CONFIGURED, conn);
+                } else {
+                    session.note_decision(crate::autoconnect::REASON_NO_CANDIDATE, "");
+                    should_start = false;
+                }
+            } else {
+                let ports = crate::autoconnect::classify_ports(&crate::serial_ports::list_serial_ports());
+                let udp_fallback = config
+                    .block("autoconnect")
+                    .and_then(|b| b.get("udp_fallback"))
+                    .is_none_or(|v| v.as_bool().unwrap_or(true));
+                let decision = crate::autoconnect::resolve_startup_connection(
+                    None,
+                    explicit,
+                    &ports,
+                    &StartupOptions {
+                        usb_enabled: session.usb(),
+                        sik_enabled: session.sik(),
+                        udp_fallback_enabled: udp_fallback,
+                        validator: Some(&validator),
+                        ..StartupOptions::default()
+                    },
+                );
+                if explicit.is_none() && !udp_fallback && decision.reason == crate::autoconnect::REASON_DEFAULT_FALLBACK
+                {
+                    session.note_decision(crate::autoconnect::REASON_NO_CANDIDATE, "");
+                    should_start = false;
+                } else {
+                    let _ = main.bridge.set_connection(&decision.connection_string);
+                    session.note_decision(decision.reason, &decision.connection_string);
+                }
+            }
             main.store.update([("link_auto", session.as_value())]);
-            main.bridge.start();
+            if should_start {
+                main.bridge.start();
+            }
             let busy_fleet = Arc::clone(&fleet);
             let watcher = Arc::new(AutoConnectWatcher::new(
                 Arc::new(main.bridge.clone()),
@@ -1498,15 +1531,22 @@ fn py_int(v: Option<&Value>) -> Option<i64> {
     }
 }
 
-/// `_build_forwarder`: the forwarder the config asks for, started and attached
-/// to `main`, or None when it is off. One that could not bind is returned
-/// anyway, stopped, so the settings can say why instead of showing a switch
-/// that silently does nothing.
-fn build_forwarder(main: &Bridge, cfg: Option<&Map<String, Value>>) -> Option<Arc<Forwarder>> {
-    let cfg = cfg?;
-    if !cfg.get("enabled").is_some_and(crate::protocol::common::py_truthy) {
-        return None;
-    }
+fn wants_tcp_dial(cfg: &Map<String, Value>) -> bool {
+    cfg.get("endpoints").and_then(Value::as_array).is_some_and(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|raw| matches!(parse_target(raw, DEFAULT_PORT), Some((TargetTransport::Tcp, ..))))
+    })
+}
+
+fn wants_forwarder(cfg: &Map<String, Value>) -> bool {
+    cfg.get("enabled").is_some_and(crate::protocol::common::py_truthy)
+        || py_int(cfg.get("tcp_listen_port")).is_some_and(|p| p > 0 && p < 65536)
+        || wants_tcp_dial(cfg)
+}
+
+fn forwarder_config(cfg: &Map<String, Value>) -> ForwarderConfig {
     let text = |k: &str, default: &str| match cfg.get(k) {
         Some(Value::String(s)) if !s.is_empty() => s.clone(),
         _ => default.to_string(),
@@ -1516,7 +1556,7 @@ fn build_forwarder(main: &Bridge, cfg: Option<&Map<String, Value>>) -> Option<Ar
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|e| e.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    let config = ForwarderConfig {
+    ForwarderConfig {
         host: text("host", DEFAULT_HOST),
         port: py_int(cfg.get("port"))
             .filter(|p| *p != 0)
@@ -1529,10 +1569,22 @@ fn build_forwarder(main: &Bridge, cfg: Option<&Map<String, Value>>) -> Option<Ar
         allow_commands: cfg
             .get("allow_commands")
             .is_some_and(crate::protocol::common::py_truthy),
+        udp_enabled: cfg.get("enabled").is_some_and(crate::protocol::common::py_truthy),
         ..ForwarderConfig::default()
-    };
+    }
+}
+
+/// `_build_forwarder`: the forwarder the config asks for, started and attached
+/// to `main`, or None when neither UDP nor TCP forwarding is enabled. One that
+/// could not bind is returned anyway, stopped, so the settings can say why
+/// instead of showing a switch that silently does nothing.
+fn build_forwarder(main: &Bridge, cfg: Option<&Map<String, Value>>) -> Option<Arc<Forwarder>> {
+    let cfg = cfg?;
+    if !wants_forwarder(cfg) {
+        return None;
+    }
     let forwarder = Forwarder::for_bridge(
-        config,
+        forwarder_config(cfg),
         main,
         Arc::new(|level, text| eprintln!("corvus: {level}: {text}")),
     );
@@ -1669,12 +1721,23 @@ fn api_forwarding_set(core: &Core, req: &Request) -> Response {
     let saved = core
         .settings()
         .update(core, |cfg| cfg.set("forwarding", Some(Value::Object(current.clone()))));
-    if let Some(old) = lock(&svc.forwarder).take() {
-        Forwarder::detach(&main.bridge);
-        old.stop();
-    }
-    let forwarder = build_forwarder(&main.bridge, Some(&current));
-    *lock(&svc.forwarder) = forwarder.clone();
+    let existing = lock(&svc.forwarder).clone();
+    let forwarder = if !wants_forwarder(&current) {
+        if let Some(old) = lock(&svc.forwarder).take() {
+            Forwarder::detach(&main.bridge);
+            old.stop();
+        }
+        None
+    } else if let Some(existing) = existing {
+        if existing.reconfigure(forwarder_config(&current)) {
+            existing.attach(&main.bridge);
+        }
+        Some(existing)
+    } else {
+        let built = build_forwarder(&main.bridge, Some(&current));
+        *lock(&svc.forwarder) = built.clone();
+        built
+    };
     if saved.is_err() {
         let status = forwarder
             .as_ref()
@@ -1685,11 +1748,17 @@ fn api_forwarding_set(core: &Core, req: &Request) -> Response {
         .as_ref()
         .map_or_else(|| forwarding_fallback(&current), |f| merged_status(f));
     if let Some(f) = forwarder.as_ref() {
-        // Only both transports down is a refusal: a UDP bind that failed with
-        // the TCP router up still forwards, and the status carries the failing
-        // half's reason in `error` and `tcp_error`.
-        if !status["running"].as_bool().unwrap_or(false) && !status["tcp_running"].as_bool().unwrap_or(false) {
-            let error = f.error();
+        // Only every configured transport down is a refusal: a UDP bind that
+        // failed with the TCP router up still forwards, and the status carries
+        // the failing half's reason in `error` and `tcp_error`.
+        if !status["running"].as_bool().unwrap_or(false)
+            && !status["tcp_running"].as_bool().unwrap_or(false)
+            && !wants_tcp_dial(&current)
+        {
+            let mut error = f.error();
+            if error.is_empty() {
+                error = status["tcp_error"].as_str().unwrap_or("").to_string();
+            }
             let error = if error.is_empty() {
                 "could not start".to_string()
             } else {

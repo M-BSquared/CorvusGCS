@@ -355,9 +355,10 @@ pub fn post_bytes(server: &Server, path: &str, body: &[u8], wait: Duration) -> R
     stream.set_read_timeout(Some(wait)).map_err(fail)?;
     stream.set_write_timeout(Some(Duration::from_secs(60))).map_err(fail)?;
     let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nConnection: close\r\n{}Content-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
         server.host,
         server.port,
+        server.key_line(),
         body.len()
     );
     stream.write_all(head.as_bytes()).map_err(fail)?;
@@ -383,6 +384,41 @@ mod tests {
 
     fn parse(raw: &'static str) -> Response {
         read_response(BufReader::new(raw.as_bytes())).unwrap()
+    }
+
+    #[test]
+    fn post_bytes_sends_api_key_header_and_raw_body() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw_bytes = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw_bytes.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if raw_bytes.len() >= pos + 4 + 8 {
+                        break;
+                    }
+                }
+            }
+            let raw = String::from_utf8_lossy(&raw_bytes).to_string();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+            stream.write_all(resp.as_bytes()).unwrap();
+            raw
+        });
+        let mut server = Server::local(port);
+        server.key = Key::new("dem-secret-key");
+        let got = post_bytes(&server, "/api/dem/import?crs=auto", b"TIFFDATA", Duration::from_secs(2)).unwrap();
+        assert_eq!(got["ok"], true);
+        let req = handle.join().unwrap();
+        assert!(req.contains("X-Corvus-Key: dem-secret-key\r\n"), "{req}");
+        assert!(req.contains("Content-Type: application/octet-stream\r\n"), "{req}");
+        assert!(req.ends_with("\r\n\r\nTIFFDATA"), "{req}");
     }
 
     #[test]

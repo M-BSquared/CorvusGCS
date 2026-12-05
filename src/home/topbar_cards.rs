@@ -203,7 +203,10 @@ pub fn battery(state: &Value, units: &Units) -> Option<Content> {
         }
     };
     let (voltage, current, pct) = (n("battery_voltage"), n("battery_current"), n("battery_percent"));
-    let tone = if pct > 25.0 {
+    let pct_known = crate::data::telemetry::battery_percent_known(state);
+    let tone = if !pct_known {
+        "muted"
+    } else if pct > 25.0 {
         "healthy"
     } else if pct > 12.0 {
         "warning"
@@ -213,7 +216,11 @@ pub fn battery(state: &Value, units: &Units) -> Option<Content> {
     let estimate = s(state, "battery_source") == "estimate";
     let mut rows = vec![row(
         "Remaining",
-        format!("{}%", crate::data::units::js_round(pct)),
+        if pct_known {
+            format!("{}%", crate::data::units::js_round(pct))
+        } else {
+            "no reading".into()
+        },
         tone,
     )];
     if let Some(t) = endurance(state) {
@@ -509,6 +516,13 @@ mod tests {
         assert_eq!(est.rows[0].tone, "critical");
         assert_eq!(est.rows.last().unwrap().key, "Autopilot says");
         assert_eq!(est.rows.last().unwrap().value, "no reading");
+        let unknown = battery(
+            &json!({"connected": true, "battery_voltage": 25.2, "battery_percent": 0, "battery_percent_fc": -1, "battery_source": "autopilot"}),
+            &Units::default(),
+        )
+        .unwrap();
+        assert_eq!(unknown.rows[0].value, "no reading");
+        assert_eq!(unknown.rows[0].tone, "muted");
     }
 
     #[test]

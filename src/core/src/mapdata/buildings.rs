@@ -31,6 +31,7 @@ use super::util::{quote_plus, truthy};
 pub const CELL_ZOOM: i64 = 15;
 pub const BLOCK_ZOOM: i64 = CELL_ZOOM - 1;
 pub const OVERPASS_URL: &str = "https://overpass-api.de/api/interpreter";
+pub const OVERPASS_FALLBACK_URL: &str = "https://maps.mail.ru/osm/tools/overpass/api/interpreter";
 pub const OVERPASS_TIMEOUT_S: f64 = 60.0;
 pub const OVERPASS_MAX_BYTES: usize = 24 * 1024 * 1024;
 pub const MAX_CONCURRENT_FETCHES: usize = 2;
@@ -41,6 +42,15 @@ pub const BULK_MAX_TRIES: u32 = 3;
 pub const CELL_TTL_S: f64 = 30.0 * 24.0 * 3600.0;
 pub const METRES_PER_LEVEL: f64 = 3.2;
 pub const DEFAULT_HEIGHT_M: f64 = 8.0;
+pub const DEFAULT_TREE_HEIGHT_M: f64 = 9.0;
+pub const MIN_TREE_HEIGHT_M: f64 = 3.0;
+pub const MAX_TREE_HEIGHT_M: f64 = 45.0;
+pub const DEFAULT_TREE_CROWN_M: f64 = 3.5;
+pub const MIN_TREE_CROWN_M: f64 = 1.5;
+pub const MAX_TREE_CROWN_M: f64 = 12.0;
+pub const TREE_ROW_SPACING_M: f64 = 8.0;
+pub const WOOD_TREE_SPACING_M: f64 = 18.0;
+pub const MAX_TREES_PER_WOOD: usize = 400;
 pub const MIN_HEIGHT_M: f64 = 2.0;
 pub const MAX_HEIGHT_M: f64 = 900.0;
 pub const MAX_FEATURES_PER_CELL: usize = 8000;
@@ -198,6 +208,202 @@ pub fn to_geojson(overpass: &Value) -> Value {
     json!({"type": "FeatureCollection", "features": features})
 }
 
+/// `(height, crown_radius)` in metres for an OSM tree's tags.
+pub fn tree_dimensions(tags: &Value) -> (f64, f64) {
+    let get = |k: &str| tags.get(k).filter(|_| tags.is_object()).cloned().unwrap_or(Value::Null);
+    let height = parse_length(&get("height"))
+        .or_else(|| parse_length(&get("est_height")))
+        .unwrap_or(DEFAULT_TREE_HEIGHT_M)
+        .clamp(MIN_TREE_HEIGHT_M, MAX_TREE_HEIGHT_M);
+    let crown = parse_length(&get("diameter_crown"))
+        .map(|d| d / 2.0)
+        .unwrap_or(DEFAULT_TREE_CROWN_M)
+        .clamp(MIN_TREE_CROWN_M, MAX_TREE_CROWN_M);
+    (round_n(height, 1), round_n(crown, 1))
+}
+
+fn approx_metres(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let lat = ((a[1] + b[1]) * 0.5).to_radians();
+    let dx = (b[0] - a[0]) * 111_320.0 * lat.cos().abs();
+    let dy = (b[1] - a[1]) * 110_540.0;
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn push_tree_feature(features: &mut Vec<Value>, lon: f64, lat: f64, height: f64, crown: f64) {
+    if features.len() < MAX_FEATURES_PER_CELL {
+        features.push(json!({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [round_n(lon, COORD_PRECISION), round_n(lat, COORD_PRECISION)]},
+            "properties": {"height": height, "crown": crown},
+        }));
+    }
+}
+
+fn point_in_ring(lon: f64, lat: f64, ring: &[[f64; 2]]) -> bool {
+    if ring.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = ring.len() - 1;
+    for i in 0..ring.len() {
+        let (xi, yi) = (ring[i][0], ring[i][1]);
+        let (xj, yj) = (ring[j][0], ring[j][1]);
+        let intersects = ((yi > lat) != (yj > lat)) && (lon < (xj - xi) * (lat - yi) / (yj - yi) + xi);
+        if intersects {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn scatter_wood_trees(pts: &[[f64; 2]], height: f64, crown: f64, features: &mut Vec<Value>) {
+    if pts.len() < 3 || features.len() >= MAX_FEATURES_PER_CELL {
+        return;
+    }
+    let (mut min_lon, mut max_lon) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_lat, mut max_lat) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &[lon, lat] in pts {
+        min_lon = min_lon.min(lon);
+        max_lon = max_lon.max(lon);
+        min_lat = min_lat.min(lat);
+        max_lat = max_lat.max(lat);
+    }
+    let span_lon = max_lon - min_lon;
+    let span_lat = max_lat - min_lat;
+    if span_lon <= 0.0 || span_lat <= 0.0 {
+        return;
+    }
+    let mid_lat = (min_lat + max_lat) * 0.5;
+    let width_m = span_lon * 111_320.0 * mid_lat.to_radians().cos().abs().max(0.1);
+    let height_m = span_lat * 110_540.0;
+    let area_m2 = width_m * height_m;
+    let min_step_for_grid = (area_m2 / 900.0).sqrt();
+    let step_m = WOOD_TREE_SPACING_M.max(min_step_for_grid);
+    let d_lon = span_lon * (step_m / width_m.max(1.0));
+    let d_lat = span_lat * (step_m / height_m.max(1.0));
+    if d_lon <= 0.0 || d_lat <= 0.0 {
+        return;
+    }
+    let cols = (span_lon / d_lon).ceil().max(1.0) as usize;
+    let rows = (span_lat / d_lat).ceil().max(1.0) as usize;
+    let mut added = 0usize;
+    for r in 0..rows {
+        for c in 0..cols {
+            if added >= MAX_TREES_PER_WOOD || features.len() >= MAX_FEATURES_PER_CELL {
+                return;
+            }
+            let hash = ((r as u64).wrapping_mul(73856093) ^ (c as u64).wrapping_mul(19349663)) & 0xFFFF;
+            let jx = ((hash & 0xFF) as f64 / 255.0 - 0.5) * 0.65;
+            let jy = (((hash >> 8) & 0xFF) as f64 / 255.0 - 0.5) * 0.65;
+            let lon = min_lon + (c as f64 + 0.5 + jx) * d_lon;
+            let lat = min_lat + (r as f64 + 0.5 + jy) * d_lat;
+            if point_in_ring(lon, lat, pts) {
+                let h_scale = 0.85 + ((hash & 0x1F) as f64 / 31.0) * 0.35;
+                push_tree_feature(features, lon, lat, round_n(height * h_scale, 1), crown);
+                added += 1;
+            }
+        }
+    }
+}
+
+/// Convert an Overpass response (`node[natural=tree]`, `way[natural=tree_row]`,
+/// `way[natural=wood]`, `way[landuse=forest]`) into a FeatureCollection of tree Points.
+pub fn trees_to_geojson(overpass: &Value) -> Value {
+    let mut features: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let elements = overpass.get("elements").and_then(Value::as_array);
+    for element in elements.map(|a| a.as_slice()).unwrap_or(&[]) {
+        let Some(element) = element.as_object() else { continue };
+        let ty = element.get("type").and_then(Value::as_str).unwrap_or("");
+        let id = element.get("id").cloned().unwrap_or(Value::Null);
+        if !id.is_null() && !seen.insert(json!([ty, id]).to_string()) {
+            continue;
+        }
+        let Some(tags) = element.get("tags").filter(|t| t.is_object()) else {
+            continue;
+        };
+        let natural = tags.get("natural").and_then(Value::as_str).unwrap_or("");
+        let landuse = tags.get("landuse").and_then(Value::as_str).unwrap_or("");
+        let (height, crown) = tree_dimensions(tags);
+        if ty == "node" && natural == "tree" {
+            let (Some(lon), Some(lat)) = (element.get("lon").and_then(coord), element.get("lat").and_then(coord))
+            else {
+                continue;
+            };
+            push_tree_feature(&mut features, lon, lat, height, crown);
+        } else if ty == "way" && (natural == "tree_row" || natural == "wood" || landuse == "forest") {
+            let Some(list) = element.get("geometry").and_then(Value::as_array) else {
+                continue;
+            };
+            let pts: Vec<[f64; 2]> = list
+                .iter()
+                .filter_map(|n| Some([coord(n.get("lon")?)?, coord(n.get("lat")?)?]))
+                .collect();
+            if natural == "tree_row" {
+                for pair in pts.windows(2) {
+                    let len = approx_metres(pair[0], pair[1]);
+                    let steps = (len / TREE_ROW_SPACING_M).floor().max(1.0) as usize;
+                    for s in 0..steps {
+                        let t = s as f64 / steps as f64;
+                        let lon = pair[0][0] + (pair[1][0] - pair[0][0]) * t;
+                        let lat = pair[0][1] + (pair[1][1] - pair[0][1]) * t;
+                        push_tree_feature(&mut features, lon, lat, height, crown);
+                        if features.len() >= MAX_FEATURES_PER_CELL {
+                            break;
+                        }
+                    }
+                    if features.len() >= MAX_FEATURES_PER_CELL {
+                        break;
+                    }
+                }
+                if let Some(last) = pts.last() {
+                    push_tree_feature(&mut features, last[0], last[1], height, crown);
+                }
+            } else {
+                scatter_wood_trees(&pts, height, crown, &mut features);
+            }
+        }
+        if features.len() >= MAX_FEATURES_PER_CELL {
+            break;
+        }
+    }
+    json!({"type": "FeatureCollection", "features": features})
+}
+
+/// Distribute a tree block's Point features across its cells.
+pub fn split_trees_by_cell(collection: &Value, cells: &[Cell]) -> Vec<(Cell, Value)> {
+    let mut out: Vec<(Cell, Vec<Value>)> = Vec::new();
+    for c in cells {
+        if !out.iter().any(|(k, _)| k == c) {
+            out.push((*c, Vec::new()));
+        }
+    }
+    let zoom = cells.first().map_or(CELL_ZOOM, |c| c.0);
+    for feature in collection
+        .get("features")
+        .and_then(Value::as_array)
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+    {
+        let Some(coords) = feature.pointer("/geometry/coordinates").and_then(Value::as_array) else {
+            continue;
+        };
+        let (Some(lon), Some(lat)) = (coords.first().and_then(coord), coords.get(1).and_then(coord)) else {
+            continue;
+        };
+        let cell = cell_of(lon, lat, zoom);
+        if let Some((_, bucket)) = out.iter_mut().find(|(k, _)| *k == cell) {
+            if bucket.len() < MAX_FEATURES_PER_CELL {
+                bucket.push(feature.clone());
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(c, f)| (c, json!({"type": "FeatureCollection", "features": f})))
+        .collect()
+}
+
 /// Did Overpass give up on the query while still answering 200?
 pub fn overpass_failed(overpass: &Value) -> bool {
     let Some(obj) = overpass.as_object() else { return true };
@@ -317,6 +523,15 @@ pub fn overpass_query(w: f64, s: f64, e: f64, n: f64) -> String {
     )
 }
 
+/// The Overpass QL asking for mapped trees and woods in the `(w, s, e, n)` box.
+pub fn overpass_trees_query(w: f64, s: f64, e: f64, n: f64) -> String {
+    let bbox = format!("{s:.6},{w:.6},{n:.6},{e:.6}");
+    format!(
+        "[out:json][timeout:{}];(node[\"natural\"=\"tree\"]({bbox});way[\"natural\"=\"tree_row\"]({bbox});way[\"natural\"=\"wood\"]({bbox});way[\"landuse\"=\"forest\"]({bbox}););out geom;",
+        OVERPASS_TIMEOUT_S as i64
+    )
+}
+
 /// SQLite store of gzipped GeoJSON, one row per grid cell, in a file of its own.
 /// Every method tolerates failure: a broken cache is a miss.
 pub struct BuildingCache {
@@ -341,7 +556,15 @@ impl BuildingCache {
                  fetched_at REAL NOT NULL,
                  payload BLOB NOT NULL,
                  PRIMARY KEY (z, x, y)
-             )",
+             );
+             CREATE TABLE IF NOT EXISTS tree_cells_v2 (
+                 z INTEGER NOT NULL,
+                 x INTEGER NOT NULL,
+                 y INTEGER NOT NULL,
+                 fetched_at REAL NOT NULL,
+                 payload BLOB NOT NULL,
+                 PRIMARY KEY (z, x, y)
+             );",
         )
         .map_err(|e| e.to_string())?;
         Ok(BuildingCache {
@@ -382,19 +605,62 @@ impl BuildingCache {
         }
     }
 
-    /// `{"cells": n, "bytes": n}`: what the operator has offline.
+    /// `(gzipped GeoJSON, fetched_at)` for a tree cell, or None.
+    pub fn get_trees(&self, z: i64, x: i64, y: i64) -> Option<(Vec<u8>, f64)> {
+        let guard = lock(&self.conn);
+        let c = guard.as_ref()?;
+        if let Ok(hit) = c.query_row(
+            "SELECT payload, fetched_at FROM tree_cells_v2 WHERE z=?1 AND x=?2 AND y=?3",
+            params![z, x, y],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, f64>(1)?)),
+        ) {
+            return Some(hit);
+        }
+        c.query_row(
+            "SELECT payload, fetched_at FROM tree_cells WHERE z=?1 AND x=?2 AND y=?3",
+            params![z, x, y],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, f64>(1)?)),
+        )
+        .ok()
+        .filter(|(payload, _)| payload.len() > 80)
+    }
+
+    /// Store `payload` (already gzipped) for a tree cell. Best effort.
+    pub fn put_trees(&self, z: i64, x: i64, y: i64, payload: &[u8]) {
+        self.put_trees_at(z, x, y, payload, now());
+    }
+
+    /// `put_trees` with the fetch time given.
+    pub fn put_trees_at(&self, z: i64, x: i64, y: i64, payload: &[u8], fetched_at: f64) {
+        let guard = lock(&self.conn);
+        if let Some(c) = guard.as_ref() {
+            let _ = c.execute(
+                "INSERT OR REPLACE INTO tree_cells_v2 (z, x, y, fetched_at, payload) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![z, x, y, fetched_at, payload],
+            );
+        }
+    }
+
+    /// `{"cells": n, "bytes": n, "tree_cells": n, "tree_bytes": n}`: what the operator has offline.
     pub fn stats(&self) -> Value {
         let guard = lock(&self.conn);
-        let row = guard.as_ref().and_then(|c| {
-            c.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(LENGTH(payload)), 0) FROM building_cells",
-                [],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .ok()
-        });
-        let (cells, bytes) = row.unwrap_or((0, 0));
-        json!({"cells": cells, "bytes": bytes})
+        let query = |sql: &str| {
+            guard
+                .as_ref()
+                .and_then(|c| {
+                    c.query_row(sql, [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                        .ok()
+                })
+                .unwrap_or((0, 0))
+        };
+        let (cells, bytes) = query("SELECT COUNT(*), COALESCE(SUM(LENGTH(payload)), 0) FROM building_cells");
+        let (tree_cells, tree_bytes) = query("SELECT COUNT(*), COALESCE(SUM(LENGTH(payload)), 0) FROM tree_cells_v2");
+        json!({
+            "cells": cells,
+            "bytes": bytes,
+            "tree_cells": tree_cells,
+            "tree_bytes": tree_bytes,
+        })
     }
 
     /// Close the connection. Idempotent, never fails.
@@ -408,9 +674,13 @@ impl BuildingCache {
 #[derive(Default)]
 struct Queues {
     view: VecDeque<Cell>,
+    tree_view: VecDeque<Cell>,
     bulk: VecDeque<Cell>,
+    tree_bulk: VecDeque<Cell>,
     queued: HashSet<Cell>,
+    tree_queued: HashSet<Cell>,
     bulk_tries: HashMap<Cell, u32>,
+    tree_bulk_tries: HashMap<Cell, u32>,
 }
 
 struct Shared {
@@ -422,6 +692,7 @@ struct Shared {
     queues: Mutex<Queues>,
     wake: Condvar,
     stop: AtomicBool,
+    prefer_trees: AtomicBool,
     offline_until: Mutex<f64>,
 }
 
@@ -470,6 +741,7 @@ impl BuildingService {
             queues: Mutex::new(Queues::default()),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
+            prefer_trees: AtomicBool::new(false),
             offline_until: Mutex::new(0.0),
         });
         let mut handles = Vec::new();
@@ -506,6 +778,19 @@ impl BuildingService {
         (None, self.shared.enqueue(b))
     }
 
+    /// `(payload, coming)` for a tree cell: cached gzipped GeoJSON, and whether a fetch is queued or running.
+    pub fn lookup_trees(&self, z: i64, x: i64, y: i64) -> (Option<Vec<u8>>, bool) {
+        if let Some((payload, fetched_at)) = self.shared.cache.get_trees(z, x, y) {
+            if now() - fetched_at >= CELL_TTL_S {
+                let b = block_of(z, x, y);
+                self.shared.enqueue_trees(b);
+            }
+            return (Some(payload), false);
+        }
+        let b = block_of(z, x, y);
+        (None, self.shared.enqueue_trees(b))
+    }
+
     /// Gzipped GeoJSON for a cell, or None when it is not cached yet (which also
     /// queues the fetch).
     pub fn cell(&self, z: i64, x: i64, y: i64) -> Option<Vec<u8>> {
@@ -516,6 +801,15 @@ impl BuildingService {
     /// Nearest the centre first, capped at `limit`, skipping blocks whose cells
     /// are all cached and fresh.
     pub fn prefetch(&self, bounds: [f64; 4], limit: i64) -> usize {
+        self.prefetch_kind(false, bounds, limit)
+    }
+
+    /// Queue the trees and woods of an area for offline use; returns the blocks queued.
+    pub fn prefetch_trees(&self, bounds: [f64; 4], limit: i64) -> usize {
+        self.prefetch_kind(true, bounds, limit)
+    }
+
+    fn prefetch_kind(&self, trees: bool, bounds: [f64; 4], limit: i64) -> usize {
         let mut queued = 0usize;
         let t = now();
         let cap = limit.max(0) as usize;
@@ -524,21 +818,34 @@ impl BuildingService {
                 break;
             }
             let fresh = cells_of_block(block.0, block.1, block.2).iter().all(|c| {
-                self.shared
-                    .cache
-                    .get(c.0, c.1, c.2)
-                    .is_some_and(|hit| t - hit.1 < CELL_TTL_S)
+                let hit = if trees {
+                    self.shared.cache.get_trees(c.0, c.1, c.2)
+                } else {
+                    self.shared.cache.get(c.0, c.1, c.2)
+                };
+                hit.is_some_and(|h| t - h.1 < CELL_TTL_S)
             });
             if fresh {
                 continue;
             }
             let mut q = lock(&self.shared.queues);
-            if q.queued.contains(&block) {
+            let already = if trees {
+                q.tree_queued.contains(&block)
+            } else {
+                q.queued.contains(&block)
+            };
+            if already {
                 continue;
             }
-            q.queued.insert(block);
-            q.bulk.push_back(block);
-            q.bulk_tries.entry(block).or_insert(0);
+            if trees {
+                q.tree_queued.insert(block);
+                q.tree_bulk.push_back(block);
+                q.tree_bulk_tries.entry(block).or_insert(0);
+            } else {
+                q.queued.insert(block);
+                q.bulk.push_back(block);
+                q.bulk_tries.entry(block).or_insert(0);
+            }
             drop(q);
             self.shared.wake.notify_one();
             queued += 1;
@@ -549,7 +856,9 @@ impl BuildingService {
     /// What is on disk, and how many blocks are still waiting to be fetched.
     pub fn stats(&self) -> Value {
         let mut stats = self.shared.cache.stats();
-        stats["queued"] = json!(lock(&self.shared.queues).queued.len());
+        let q = lock(&self.shared.queues);
+        stats["queued"] = json!(q.queued.len());
+        stats["tree_queued"] = json!(q.tree_queued.len());
         stats
     }
 
@@ -561,6 +870,8 @@ impl BuildingService {
             let mut q = lock(&self.shared.queues);
             q.bulk.clear();
             q.bulk_tries.clear();
+            q.tree_bulk.clear();
+            q.tree_bulk_tries.clear();
         }
         self.shared.wake.notify_all();
         let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *lock(&self.workers));
@@ -607,20 +918,63 @@ impl Shared {
         true
     }
 
-    /// The next block to fetch: a view's first, then a download's. None when the
-    /// service is stopping.
-    fn next(&self) -> Option<Cell> {
+    /// Queue a tree block for fetching. True when a fetch for it is on its way.
+    fn enqueue_trees(&self, key: Cell) -> bool {
+        if self.stop.load(Ordering::SeqCst) || self.offline() {
+            return false;
+        }
+        let mut q = lock(&self.queues);
+        if q.tree_queued.contains(&key) {
+            return true;
+        }
+        if q.tree_view.len() >= FETCH_QUEUE_DEPTH {
+            return false;
+        }
+        q.tree_queued.insert(key);
+        q.tree_view.push_back(key);
+        drop(q);
+        self.wake.notify_one();
+        true
+    }
+
+    /// The next block to fetch: view buildings first, then view trees, then bulk. None when stopping.
+    fn next(&self) -> Option<(bool, Cell)> {
         let mut q = lock(&self.queues);
         loop {
             if self.stop.load(Ordering::SeqCst) {
                 return None;
             }
-            if let Some(k) = q.view.pop_front() {
-                return Some(k);
+            let trees_first = self.prefer_trees.fetch_xor(true, Ordering::Relaxed);
+            if trees_first {
+                if let Some(k) = q.tree_view.pop_front() {
+                    return Some((true, k));
+                }
+                if let Some(k) = q.view.pop_front() {
+                    return Some((false, k));
+                }
+            } else {
+                if let Some(k) = q.view.pop_front() {
+                    return Some((false, k));
+                }
+                if let Some(k) = q.tree_view.pop_front() {
+                    return Some((true, k));
+                }
             }
             if !self.offline() {
-                if let Some(k) = q.bulk.pop_front() {
-                    return Some(k);
+                if trees_first {
+                    if let Some(k) = q.tree_bulk.pop_front() {
+                        return Some((true, k));
+                    }
+                    if let Some(k) = q.bulk.pop_front() {
+                        return Some((false, k));
+                    }
+                } else {
+                    if let Some(k) = q.bulk.pop_front() {
+                        return Some((false, k));
+                    }
+                    if let Some(k) = q.tree_bulk.pop_front() {
+                        return Some((true, k));
+                    }
                 }
             }
             let (guard, _) = self
@@ -632,19 +986,24 @@ impl Shared {
     }
 
     /// Release a block's claim; put a download's failed block back in line.
-    fn settle(&self, key: Cell, fetched: bool) {
-        let mut q = lock(&self.queues);
-        q.queued.remove(&key);
-        let Some(tries) = q.bulk_tries.get(&key).copied() else {
+    fn settle(&self, trees: bool, key: Cell, fetched: bool) {
+        let q = &mut *lock(&self.queues);
+        let (queued, bulk, tries_map) = if trees {
+            (&mut q.tree_queued, &mut q.tree_bulk, &mut q.tree_bulk_tries)
+        } else {
+            (&mut q.queued, &mut q.bulk, &mut q.bulk_tries)
+        };
+        queued.remove(&key);
+        let Some(tries) = tries_map.get(&key).copied() else {
             return;
         };
         if fetched || self.stop.load(Ordering::SeqCst) || tries + 1 >= BULK_MAX_TRIES {
-            q.bulk_tries.remove(&key);
+            tries_map.remove(&key);
             return;
         }
-        q.bulk_tries.insert(key, tries + 1);
-        q.queued.insert(key);
-        q.bulk.push_back(key);
+        tries_map.insert(key, tries + 1);
+        queued.insert(key);
+        bulk.push_back(key);
     }
 
     fn back_off(&self, seconds: f64) {
@@ -655,60 +1014,92 @@ impl Shared {
 
     /// One Overpass round trip for a block: `{cell: gzipped GeoJSON}`. None on
     /// any failure and on an answer Overpass itself marked as cut short.
-    fn request(&self, z: i64, x: i64, y: i64) -> Option<Vec<(Cell, Vec<u8>)>> {
+    fn request(&self, trees: bool, z: i64, x: i64, y: i64) -> Option<Vec<(Cell, Vec<u8>)>> {
         let (w, s, e, n) = cell_bounds(z, x, y);
-        let body = format!("data={}", quote_plus(&overpass_query(w, s, e, n)));
+        let ql = if trees {
+            overpass_trees_query(w, s, e, n)
+        } else {
+            overpass_query(w, s, e, n)
+        };
+        let body = format!("data={}", quote_plus(&ql));
         let headers = [
             ("User-Agent", self.user_agent.as_str()),
             ("Content-Type", "application/x-www-form-urlencoded"),
         ];
-        let req = Req {
-            url: &self.url,
-            headers: &headers,
-            body: Some(body.as_bytes()),
-            timeout: Duration::from_secs_f64(self.timeout + 5.0),
-            max_body: OVERPASS_MAX_BYTES,
+        let endpoints: [&str; 2] = if self.url == OVERPASS_URL {
+            [OVERPASS_URL, OVERPASS_FALLBACK_URL]
+        } else {
+            [self.url.as_str(), ""]
         };
-        let answer = match self.net.send(&req) {
-            Ok(a) => a,
-            Err(e) if e.is_too_large() => return None,
-            Err(_) => {
-                self.back_off(30.0);
-                return None;
+        let mut backoff_s: f64 = 10.0;
+        let mut parsed_ok: Option<Value> = None;
+        for url in endpoints.into_iter().filter(|u| !u.is_empty()) {
+            let req = Req {
+                url,
+                headers: &headers,
+                body: Some(body.as_bytes()),
+                timeout: Duration::from_secs_f64(self.timeout + 5.0),
+                max_body: OVERPASS_MAX_BYTES,
+            };
+            let answer = match self.net.send(&req) {
+                Ok(a) => a,
+                Err(e) if e.is_too_large() => return None,
+                Err(_) => {
+                    backoff_s = backoff_s.max(10.0);
+                    continue;
+                }
+            };
+            if answer.status >= 400 {
+                backoff_s = backoff_s.max(if answer.status == 429 || answer.status == 504 {
+                    20.0
+                } else {
+                    10.0
+                });
+                continue;
             }
+            if answer.body.is_empty() {
+                continue;
+            }
+            let Ok(parsed) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&answer.body)) else {
+                backoff_s = backoff_s.max(10.0);
+                continue;
+            };
+            if overpass_failed(&parsed) {
+                backoff_s = backoff_s.max(15.0);
+                continue;
+            }
+            parsed_ok = Some(parsed);
+            break;
+        }
+        let Some(parsed) = parsed_ok else {
+            self.back_off(backoff_s);
+            return None;
         };
-        if answer.status >= 400 {
-            self.back_off(if answer.status == 429 || answer.status == 504 {
-                60.0
-            } else {
-                30.0
-            });
-            return None;
-        }
-        if answer.body.is_empty() {
-            return None;
-        }
-        let parsed: Value = serde_json::from_str(&String::from_utf8_lossy(&answer.body)).ok()?;
-        if overpass_failed(&parsed) {
-            self.back_off(15.0);
-            return None;
-        }
         *lock(&self.offline_until) = 0.0;
-        let split = split_by_cell(&to_geojson(&parsed), &cells_of_block(z, x, y));
+        let cells = cells_of_block(z, x, y);
+        let split = if trees {
+            split_trees_by_cell(&trees_to_geojson(&parsed), &cells)
+        } else {
+            split_by_cell(&to_geojson(&parsed), &cells)
+        };
         Some(split.into_iter().map(|(cell, c)| (cell, gzip_json(&c))).collect())
     }
 }
 
 fn worker(shared: &Shared) {
-    while let Some(key) = shared.next() {
+    while let Some((trees, key)) = shared.next() {
         let mut fetched = false;
-        if let Some(cells) = shared.request(key.0, key.1, key.2) {
+        if let Some(cells) = shared.request(trees, key.0, key.1, key.2) {
             fetched = true;
             for (cell, payload) in cells {
-                shared.cache.put(cell.0, cell.1, cell.2, &payload);
+                if trees {
+                    shared.cache.put_trees(cell.0, cell.1, cell.2, &payload);
+                } else {
+                    shared.cache.put(cell.0, cell.1, cell.2, &payload);
+                }
             }
         }
-        shared.settle(key, fetched);
+        shared.settle(trees, key, fetched);
     }
 }
 

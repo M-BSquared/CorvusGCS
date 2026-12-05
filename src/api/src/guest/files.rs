@@ -22,6 +22,10 @@ pub fn pick_file(title: &str, filter: Option<Filter<'_>>, start: Option<&Path>) 
     pick("file", title, "", filter, start)
 }
 
+pub fn pick_files(title: &str, filter: Option<Filter<'_>>, start: Option<&Path>) -> Vec<PathBuf> {
+    pick_file(title, filter, start).into_iter().collect()
+}
+
 pub fn pick_folder(title: &str, start: Option<&Path>) -> Option<PathBuf> {
     pick("folder", title, "", None, start)
 }

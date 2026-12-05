@@ -136,16 +136,34 @@ const VALID_PREFIXES: [&str; 7] = ["udp:", "udpin:", "udpout:", "udpbcast:", "tc
 /// radio; an ExpressLRS one is narrower unless its `tlm` option says its
 /// packet rate is a fast one (`high`) or a long range one (`low`).
 pub fn link_budget_of(connection: &str) -> LinkBudget {
+    let options = crate::serial_ports::parse_serial_options(connection);
+    if options.link == "elrs" {
+        return match options.telemetry.as_str() {
+            "low" => LinkBudget::Thin,
+            "high" => LinkBudget::Radio,
+            _ => LinkBudget::Narrow,
+        };
+    }
     if !connection.starts_with("serial:") {
         return LinkBudget::Wide;
     }
-    let options = crate::serial_ports::parse_serial_options(connection);
-    match (options.link.as_str(), options.telemetry.as_str()) {
-        ("elrs", "low") => LinkBudget::Thin,
-        ("elrs", "high") => LinkBudget::Radio,
-        ("elrs", _) => LinkBudget::Narrow,
-        _ => LinkBudget::Radio,
+    LinkBudget::Radio
+}
+
+fn detect_serial_is_usb(connection: &str) -> bool {
+    if !connection.starts_with("serial:") {
+        return false;
     }
+    if crate::serial_ports::parse_serial_options(connection).link == "elrs" {
+        return false;
+    }
+    let (device, _) = split_serial_connection(connection);
+    let (hwid, description) = crate::serial_ports::list_serial_ports()
+        .into_iter()
+        .find(|row| crate::serial_ports::same_port(&row.device, &device))
+        .map(|row| (row.hwid, row.description))
+        .unwrap_or_default();
+    crate::serial_ports::classify_serial_device(&device, &hwid, &description) == "usb"
 }
 
 pub fn validate_connection(connection: &str) -> Result<(), String> {
@@ -166,8 +184,8 @@ pub fn validate_connection(connection: &str) -> Result<(), String> {
         if baud == 0 {
             return Err("serial connection requires a numeric baud rate".into());
         }
-        crate::serial_ports::validate_serial_options(connection)?;
     }
+    crate::serial_ports::validate_serial_options(connection)?;
     Ok(())
 }
 
@@ -259,6 +277,7 @@ pub struct Shared {
     me: std::sync::Weak<Shared>,
     config: BridgeConfig,
     connection: RwLock<String>,
+    serial_is_usb: AtomicBool,
     switch_lock: Mutex<()>,
     store: Arc<VehicleStateStore>,
     conn: RwLock<Option<Arc<Connection>>>,
@@ -296,10 +315,12 @@ pub struct Bridge {
 
 impl Bridge {
     pub fn new(store: Arc<VehicleStateStore>, config: BridgeConfig) -> Bridge {
+        let initial_usb = detect_serial_is_usb(&config.connection);
         Bridge {
             shared: Arc::new_cyclic(|me| Shared {
                 me: me.clone(),
                 connection: RwLock::new(config.connection.clone()),
+                serial_is_usb: AtomicBool::new(initial_usb),
                 switch_lock: Mutex::new(()),
                 config,
                 store,
@@ -430,6 +451,8 @@ impl Bridge {
         if self.shared.connection() != connection {
             self.shared.fleet_tracker.forget();
         }
+        let is_usb = detect_serial_is_usb(connection);
+        self.shared.serial_is_usb.store(is_usb, Ordering::Relaxed);
         *self.shared.connection.write().unwrap_or_else(|e| e.into_inner()) = connection.to_string();
         Ok(())
     }
@@ -631,8 +654,12 @@ impl Shared {
         self.connection().starts_with("serial:")
     }
 
+    fn is_radio_link(&self) -> bool {
+        self.is_serial() || crate::serial_ports::parse_serial_options(&self.connection()).link == "elrs"
+    }
+
     fn warn_timeout(&self) -> f64 {
-        if self.is_serial() {
+        if self.is_radio_link() {
             HEARTBEAT_WARN_TIMEOUT_SERIAL
         } else {
             HEARTBEAT_WARN_TIMEOUT_UDP
@@ -640,7 +667,7 @@ impl Shared {
     }
 
     fn drop_timeout(&self) -> f64 {
-        if self.is_serial() {
+        if self.is_radio_link() {
             HEARTBEAT_DROP_TIMEOUT_SERIAL
         } else {
             HEARTBEAT_DROP_TIMEOUT_UDP
@@ -650,7 +677,7 @@ impl Shared {
     /// Stale threshold for the command gate: a briefly degraded link still
     /// refuses new operator commands.
     fn heartbeat_timeout(&self) -> f64 {
-        if self.is_serial() {
+        if self.is_radio_link() {
             10.0
         } else {
             HEARTBEAT_TIMEOUT_UDP
@@ -782,6 +809,8 @@ impl Shared {
     /// reason the operator sees.
     fn connect(self: &Arc<Self>, generation: u64) -> Result<(), String> {
         let conn_str = self.connection();
+        let is_usb = detect_serial_is_usb(&conn_str);
+        self.serial_is_usb.store(is_usb, Ordering::Relaxed);
         self.log_line("info", &format!("Connecting to {conn_str} …"));
         {
             let mut st = self.st();
@@ -834,7 +863,7 @@ impl Shared {
             opts.exclusive = true;
             device
         } else {
-            conn_str.clone()
+            crate::serial_ports::connection_base(&conn_str).to_string()
         };
         let opened = match open(&device, &opts) {
             Ok(c) => c,
@@ -949,7 +978,7 @@ impl Shared {
         // round trip. On UDP it waits until the interval requests prove it is
         // needed. Per message intervals are deferred until the receive loop
         // drains the socket, or every COMMAND_ACK would time out.
-        if self.is_serial() {
+        if RequestsHost::is_slow_link(self.as_ref()) {
             self.requests.request_streams(self.as_ref());
         }
         self.requests.request_version(self.as_ref());
@@ -1398,12 +1427,21 @@ impl StatusHost for Shared {
 
 impl RequestsHost for Shared {
     fn is_slow_link(&self) -> bool {
-        // A serial link is a radio until proven otherwise: guessing fast on a
-        // 57 kbps SiK link saturates it.
-        self.is_serial()
+        // Direct USB flight controllers get full stream and parameter budgets;
+        // radios (including ExpressLRS over TX Backpack UDP) and unidentified
+        // serial ports are throttled.
+        self.link_budget() != LinkBudget::Wide
     }
     fn link_budget(&self) -> LinkBudget {
-        link_budget_of(&self.connection())
+        let conn = self.connection();
+        let budget = link_budget_of(&conn);
+        if budget == LinkBudget::Radio
+            && self.serial_is_usb.load(Ordering::Relaxed)
+            && crate::serial_ports::parse_serial_options(&conn).link != "elrs"
+        {
+            return LinkBudget::Wide;
+        }
+        budget
     }
     fn has_connection(&self) -> bool {
         self.conn().is_some()
@@ -1910,7 +1948,7 @@ impl ReceiveHost for Shared {
         self.st().request_sent = sent;
     }
     fn is_serial(&self) -> bool {
-        Shared::is_serial(self)
+        Shared::is_radio_link(self)
     }
     fn request_streams(&self) {
         self.requests.request_streams(self);
@@ -2064,7 +2102,7 @@ impl ParamHost for Shared {
         }
     }
     fn slow_link(&self) -> bool {
-        self.is_serial()
+        RequestsHost::is_slow_link(self)
     }
     fn notify(&self, status: &Status) {
         for f in self
@@ -2114,7 +2152,7 @@ impl FtpHost for Shared {
         clock::monotonic()
     }
     fn slow_link(&self) -> bool {
-        self.is_serial()
+        RequestsHost::is_slow_link(self)
     }
     fn stopping(&self) -> bool {
         Shared::stopping(self)
@@ -2265,7 +2303,7 @@ impl MissionHost for Shared {
         Shared::stopping(self)
     }
     fn is_slow_link(&self) -> bool {
-        self.is_serial()
+        RequestsHost::is_slow_link(self)
     }
     fn dialect(&self) -> Dialect {
         self.st().dialect
@@ -2908,6 +2946,42 @@ mod tests {
             LinkBudget::Radio,
             "the budget is an ExpressLRS setting"
         );
+        // ExpressLRS over TX Backpack UDP/TCP uses the same telemetry budget.
+        assert_eq!(link_budget_of("udp:0.0.0.0:14550?link=elrs"), LinkBudget::Narrow);
+        assert_eq!(link_budget_of("udp:0.0.0.0:14550?link=elrs&tlm=low"), LinkBudget::Thin);
+        assert_eq!(
+            link_budget_of("tcp:192.168.4.1:5760?link=elrs&tlm=high"),
+            LinkBudget::Radio
+        );
+        assert!(validate_connection("udp:0.0.0.0:14550?link=elrs&tlm=low").is_ok());
+        assert_eq!(
+            validate_connection("udp:0.0.0.0:14550?link=elrs&tlm=fast").unwrap_err(),
+            "tlm must be one of: low, high"
+        );
+        // Direct USB flight controllers run at Wide budget and bypass slow-link throttling.
+        let store = Arc::new(VehicleStateStore::new());
+        let usb_bridge = Bridge::new(
+            Arc::clone(&store),
+            BridgeConfig::new(
+                "serial:/dev/serial/by-id/usb-PX4_Pixhawk6X-if00:115200",
+                std::path::PathBuf::new(),
+            ),
+        );
+        assert_eq!(RequestsHost::link_budget(usb_bridge.shared.as_ref()), LinkBudget::Wide);
+        assert!(!RequestsHost::is_slow_link(usb_bridge.shared.as_ref()));
+        assert!(!ParamHost::slow_link(usb_bridge.shared.as_ref()));
+        usb_bridge
+            .set_connection("serial:/dev/ttyUSB0:460800?link=elrs&tlm=low")
+            .unwrap();
+        assert_eq!(RequestsHost::link_budget(usb_bridge.shared.as_ref()), LinkBudget::Thin);
+        assert!(RequestsHost::is_slow_link(usb_bridge.shared.as_ref()));
+        assert!(usb_bridge.shared.is_radio_link());
+        usb_bridge
+            .set_connection("udp:0.0.0.0:14550?link=elrs&tlm=low")
+            .unwrap();
+        assert_eq!(RequestsHost::link_budget(usb_bridge.shared.as_ref()), LinkBudget::Thin);
+        assert!(RequestsHost::is_slow_link(usb_bridge.shared.as_ref()));
+        assert!(usb_bridge.shared.is_radio_link());
         assert!(validate_connection("serial:/dev/ttyUSB0:460800?link=elrs&tlm=low").is_ok());
         assert_eq!(
             validate_connection("serial:/dev/ttyUSB0:460800?link=elrs&tlm=fast").unwrap_err(),

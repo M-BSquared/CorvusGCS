@@ -344,12 +344,12 @@ fn an_outbound_tcp_endpoint_is_dialled_and_redialled() {
 /// others), and only once that is full does a write block long enough to
 /// hit the write timeout that drops the station. The maximum is read, not
 /// assumed; where it cannot be read the usual 4 MiB shapes the default.
-fn drop_burst_frames() -> usize {
+fn drop_burst_frames(rcv_buf: usize) -> usize {
     const FRAME: usize = 263;
-    let mut frames = 20_000;
+    let mut frames = (4 * 1024 * 1024 + rcv_buf) / FRAME + 4_000;
     if let Ok(text) = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_wmem") {
         if let Some(max) = text.split_whitespace().nth(2).and_then(|v| v.parse::<usize>().ok()) {
-            frames = frames.max(max / FRAME + 4_000);
+            frames = frames.max((max + rcv_buf) / FRAME + 4_000);
         }
     }
     frames
@@ -372,7 +372,7 @@ fn a_station_that_never_drains_costs_the_others_nothing() {
     let (host, bound) = tcp_address(&fwd);
     let addr = SocketAddr::new(host.parse().unwrap(), bound);
     // The wedged station: a receive buffer too small to matter, never read.
-    // An explicit size also turns the kernel's autotuning off, so it fills.
+    // An explicit size also turns the kernel's autotuning off on Linux, so it fills.
     let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
     socket.set_recv_buffer_size(4096).unwrap();
     socket.connect(&addr.into()).unwrap();
@@ -380,16 +380,16 @@ fn a_station_that_never_drains_costs_the_others_nothing() {
     let mut healthy = TcpStream::connect(addr).unwrap();
     wait_routing_while(&fwd, |r| r["tcp_peers"].as_array().is_some_and(|p| p.len() == 2));
     let rcv = SockRef::from(&wedged);
-    assert!(
-        rcv.recv_buffer_size().unwrap() < 64 * 1024,
-        "the wedged buffer stays small"
-    );
+    let _ = rcv.set_recv_buffer_size(4096);
+    let rcv_buf = rcv.recv_buffer_size().unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(rcv_buf < 64 * 1024, "the wedged buffer stays small ({rcv_buf})");
 
     // A burst far bigger than one station's queue, paced so the draining
     // station's writer always keeps up. The wedged station reads nothing:
     // the kernel's send buffer autotunes up to 4 MiB, so the burst is larger
-    // than that; the wedged writer's write times out and the router drops it,
-    // and the draining station still loses nothing.
+    // than that plus the station's receive buffer; the wedged writer's write
+    // times out and the router drops it, and the draining station still loses nothing.
     let big = |seq: u8| {
         let mut f = vec![0xFD, 251, 0, 0, seq, 42, 1, 0, 0, 0];
         f.extend(std::iter::repeat_n(7, 251));
@@ -397,7 +397,7 @@ fn a_station_that_never_drains_costs_the_others_nothing() {
         f
     };
     let drained: Arc<Mutex<Vec<u8>>> = Arc::default();
-    let frames_total = drop_burst_frames();
+    let frames_total = drop_burst_frames(rcv_buf);
     let pump = {
         let mut healthy = healthy.try_clone().unwrap();
         let drained = Arc::clone(&drained);
@@ -422,7 +422,6 @@ fn a_station_that_never_drains_costs_the_others_nothing() {
             }
         })
     };
-    let frames_total = drop_burst_frames();
     for seq in 0..frames_total {
         fwd.feed(&big((seq % 256) as u8));
         if seq % 25 == 24 {

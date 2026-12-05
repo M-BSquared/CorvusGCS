@@ -80,10 +80,7 @@ Unchanged in shape from the second-station mirror it grew from:
   empty (or 0, or anything that is not a port) opens 5760, the port Mission
   Planner and MAVProxy expect for a ground station's TCP link. Clearing the
   field and leaving it, or switching TCP off, closes the listener.
-- Ticking the switch also sends `enabled: true`: the whole card switches on
-  and **Mirror this link over UDP** lights up with it. That switch is the
-  card's master switch, and with `enabled` off no forwarder is built,
-  neither the UDP mirror nor the TCP listener (see the config block below).
+- **Accept TCP connections** toggles the listener independently of **Mirror this link over UDP**. Turning one on or off leaves the other transport and its active stations untouched.
 - Binds `tcp_listen_host` (default `127.0.0.1`, this laptop only). A busy
   port falls back to a free one, and `tcp_notice` says which.
 - Accepts any number of stations. Each connection gets a reader thread, a
@@ -203,7 +200,7 @@ routing existed loads exactly as it did:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `enabled` | `false` | The LINK tab's **Mirror this link over UDP**, and the card's master switch: with it off no forwarder is built, neither the UDP mirror nor the TCP listener. Ticking **Accept TCP connections** sets it too |
+| `enabled` | `false` | The LINK tab's **Mirror this link over UDP**: starts the UDP mirror. The TCP router runs whenever `tcp_listen_port` is nonzero or `endpoints` holds a `tcp:` entry, even with `enabled` off |
 | `host`, `port` | `127.0.0.1`, `14550` | Where the mirror sends by default: the UDP link QGroundControl opens on its own |
 | `listen_host`, `listen_port` | `127.0.0.1`, `14551` | The UDP socket Corvus binds to hear from stations; `0` asks for any free port, a busy port falls back to a free one |
 | `endpoints` | `[]` | Extra targets; bare and `udp:` entries are UDP, `tcp:` entries are dialled |

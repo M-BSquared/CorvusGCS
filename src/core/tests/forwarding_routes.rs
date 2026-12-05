@@ -296,3 +296,56 @@ fn a_settings_block_builds_the_router_the_config_asks_for() {
     core.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tcp_router_runs_without_udp_mirror_and_saves_keep_connected_stations() {
+    let tcp_port = free_tcp_port();
+    let (core, dir) = core_in("tcp-alone", json!({"mavlink_connection": "udp:127.0.0.1:24592"}));
+    let (status, answer) = call(
+        &core,
+        "POST",
+        "/api/forwarding",
+        json!({"enabled": false, "tcp_listen_port": tcp_port}),
+    );
+    assert_eq!((status, &answer["ok"]), (200, &json!(true)), "{answer}");
+    assert_eq!(answer["status"]["running"], false);
+    assert_eq!(answer["status"]["tcp_running"], true);
+    assert_eq!(answer["status"]["error"], "");
+    assert_eq!(answer["status"]["tcp_listen_port"], json!(tcp_port));
+
+    let mut station = std::net::TcpStream::connect(("127.0.0.1", tcp_port)).unwrap();
+    wait_for("the TCP station", Duration::from_secs(5), || {
+        forwarding_of(&core)["tcp_peers"]
+            .as_array()
+            .is_some_and(|a| a.len() == 1)
+    });
+    let before = forwarding_of(&core)["tcp_peers"].clone();
+
+    // Toggling commands or turning the UDP mirror on and off leaves the
+    // connected TCP station undisturbed.
+    for change in [
+        json!({"allow_commands": true}),
+        json!({"enabled": true, "listen_port": 0}),
+        json!({"enabled": false}),
+    ] {
+        let (status, answer) = call(&core, "POST", "/api/forwarding", change);
+        assert_eq!((status, &answer["ok"]), (200, &json!(true)), "{answer}");
+        assert_eq!(answer["status"]["tcp_running"], true);
+        assert_eq!(answer["status"]["tcp_peers"], before);
+    }
+
+    // The socket itself was never closed from underneath the peer.
+    station.set_nonblocking(true).unwrap();
+    let mut probe = [0u8; 1];
+    assert!(
+        matches!(
+            std::io::Read::read(&mut station, &mut probe),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ),
+        "station socket must remain open across UDP and permission saves"
+    );
+
+    drop(station);
+    core.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

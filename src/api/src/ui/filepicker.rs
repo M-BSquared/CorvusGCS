@@ -38,6 +38,15 @@ mod system {
         d.pick_file()
     }
 
+    /// Asks for one or more files; the title is the dialog's own. It opens in `start`.
+    pub fn pick_files(title: &str, filter: Option<Filter<'_>>, start: Option<&Path>) -> Vec<PathBuf> {
+        let mut d = dialog(title, start);
+        if let Some(f) = filter {
+            d = d.add_filter(crate::i18n::tr(f.name).as_ref(), f.extensions);
+        }
+        d.pick_files().unwrap_or_default()
+    }
+
     /// Asks for one folder. It opens in `start`.
     pub fn pick_folder(title: &str, start: Option<&Path>) -> Option<PathBuf> {
         dialog(title, start).pick_folder()
@@ -70,12 +79,12 @@ mod system {
     }
 }
 #[cfg(not(target_family = "wasm"))]
-pub use system::{pick_file, pick_folder, read, save_file};
+pub use system::{pick_file, pick_files, pick_folder, read, save_file};
 
 /// In a plugin the program shows the dialog, and the plugin can read what the
 /// operator picked there and nothing else.
 #[cfg(target_family = "wasm")]
-pub use crate::guest::files::{pick_file, pick_folder, read, save_file};
+pub use crate::guest::files::{pick_file, pick_files, pick_folder, read, save_file};
 
 /// The file's name as the backend stores it (`logo.png`), whatever the folder.
 pub fn file_name(path: &Path) -> String {
@@ -126,7 +135,7 @@ pub fn expand_home(path: &str) -> String {
 /// path that is not there yet. Nothing for an empty or unusable value.
 #[cfg(not(target_family = "wasm"))]
 pub fn start_folder(value: &str) -> Option<PathBuf> {
-    let value = value.trim().trim_matches('"');
+    let value = value.lines().next().unwrap_or("").trim().trim_matches('"');
     if value.is_empty() {
         return None;
     }

@@ -287,3 +287,59 @@ fn the_vehicle_routes_fly_a_simulated_vehicle() {
     drop(vehicle);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn autostart_honours_autoconnect_switch() {
+    use corvus_core::vehicle::VehicleOptions;
+    let dir = std::env::temp_dir().join(format!("corvus-autoconnect-off-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        json!({"autoconnect": {"enabled": false}}).to_string(),
+    )
+    .unwrap();
+    let vopts = VehicleOptions {
+        autostart: true,
+        connection: None,
+    };
+    let core = CoreBuilder::new(CoreOptions::in_dir(&dir))
+        .module(VehicleModule::with_options(vopts.clone()))
+        .build()
+        .unwrap();
+    core.start().unwrap();
+    let svc = core.service::<VehicleService>().expect("the vehicle service");
+    let main = svc.active();
+    assert!(!main.bridge.is_running());
+    assert_eq!(
+        core.store()
+            .get("link_status")
+            .and_then(|v| v.as_str().map(str::to_string)),
+        Some("disconnected".to_string())
+    );
+    core.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let port = free_port();
+    let dir_custom = std::env::temp_dir().join(format!("corvus-autoconnect-custom-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_custom);
+    std::fs::create_dir_all(&dir_custom).unwrap();
+    std::fs::write(
+        dir_custom.join("config.json"),
+        json!({
+            "mavlink_connection": format!("udp:127.0.0.1:{port}"),
+            "autoconnect": {"enabled": false}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let core_custom = CoreBuilder::new(CoreOptions::in_dir(&dir_custom))
+        .module(VehicleModule::with_options(vopts))
+        .build()
+        .unwrap();
+    core_custom.start().unwrap();
+    let svc_custom = core_custom.service::<VehicleService>().expect("the vehicle service");
+    assert!(svc_custom.active().bridge.is_running());
+    core_custom.stop();
+    let _ = std::fs::remove_dir_all(&dir_custom);
+}

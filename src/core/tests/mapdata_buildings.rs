@@ -338,3 +338,95 @@ fn close_leaves_no_worker_waiting() {
     assert!(started.elapsed() < Duration::from_secs(2));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn trees_lookup_fetches_splits_and_caches_osm_nodes() {
+    let stub = Stub::start(|req| {
+        let body = String::from_utf8_lossy(&req.body);
+        assert!(
+            body.contains("%22natural%22%3D%22tree%22")
+                && body.contains("%22natural%22%3D%22wood%22")
+                && body.contains("%22landuse%22%3D%22forest%22"),
+            "unexpected Overpass query: {body}"
+        );
+        Reply::json(&json!({
+            "elements": [{
+                "type": "node",
+                "id": 1001,
+                "lon": 11.642,
+                "lat": 48.0802,
+                "tags": {
+                    "natural": "tree",
+                    "height": "12",
+                    "diameter_crown": "6"
+                }
+            }, {
+                "type": "way",
+                "id": 2002,
+                "tags": {"landuse": "forest"},
+                "geometry": [
+                    {"lon": 11.640, "lat": 48.079},
+                    {"lon": 11.641, "lat": 48.079},
+                    {"lon": 11.641, "lat": 48.080},
+                    {"lon": 11.640, "lat": 48.080},
+                    {"lon": 11.640, "lat": 48.079}
+                ]
+            }]
+        }))
+    });
+    let dir = scratch("trees");
+    let svc = service(&dir, &stub.url("/api"));
+    let (_, cx, cy) = b::cell_of(11.642, 48.0802, b::CELL_ZOOM);
+    assert_eq!(svc.lookup_trees(b::CELL_ZOOM, cx, cy), (None, true));
+    wait_for("tree cell cached", || {
+        svc.cache().get_trees(b::CELL_ZOOM, cx, cy).is_some()
+    });
+    let (cached, queued) = svc.lookup_trees(b::CELL_ZOOM, cx, cy);
+    assert!(!queued);
+    let col = gunzip(&cached.unwrap());
+    let features = col["features"].as_array().unwrap();
+    assert!(
+        features.len() > 1,
+        "expected both individual tree node and scattered forest trees, got {}",
+        features.len()
+    );
+    assert_eq!(features[0]["properties"]["height"], 12.0);
+    assert_eq!(features[0]["properties"]["crown"], 3.0);
+    svc.close();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn offline_download_prefetches_trees_and_serves_cached_offline() {
+    let stub = Stub::start(|_| {
+        Reply::json(&json!({
+            "elements": [{
+                "type": "node",
+                "id": 77,
+                "lon": 11.55,
+                "lat": 48.15,
+                "tags": {"natural": "tree", "height": "14"}
+            }]
+        }))
+    });
+    let dir = scratch("bulk-trees");
+    let svc = service(&dir, &stub.url("/api"));
+    let bounds = [11.5, 48.1, 11.6, 48.2];
+    let queued = svc.prefetch_trees(bounds, 2);
+    assert_eq!(queued, 2);
+    wait_for("the two tree blocks", || {
+        stub.count() == 2 && svc.stats()["tree_queued"] == 0
+    });
+    assert!(svc.stats()["tree_cells"].as_i64().unwrap() > 0);
+    svc.close();
+
+    // Opening against an unreachable Overpass URL still serves every cached block offline.
+    let offline = service(&dir, "http://127.0.0.1:9/offline");
+    let (_, cx, cy) = b::cell_of(11.55, 48.15, b::CELL_ZOOM);
+    let (cached, queued) = offline.lookup_trees(b::CELL_ZOOM, cx, cy);
+    assert!(!queued);
+    let col = gunzip(&cached.unwrap());
+    assert_eq!(col["features"].as_array().unwrap().len(), 1);
+    offline.close();
+    let _ = std::fs::remove_dir_all(dir);
+}

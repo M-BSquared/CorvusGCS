@@ -81,11 +81,14 @@ pub struct Http;
 
 impl Fetch for Http {
     fn send(&self, req: &Req<'_>) -> Result<Fetched, NetError> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(req.timeout))
-            .build()
-            .into();
+        let agent = crate::net::agent_for(
+            req.url,
+            crate::net::AgentOptions {
+                timeout: req.timeout,
+                http_status_as_error: false,
+                follow_redirects: true,
+            },
+        );
         let result = match req.body {
             None => {
                 let mut r = agent.get(req.url);

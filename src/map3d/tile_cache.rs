@@ -91,18 +91,21 @@ impl<T: Send + Sync + 'static> TileCache<T> {
         c
     }
 
-    /// A cache of anything addressed by `(name, z, x, y)`: `path` says where
-    /// the backend serves it and `retry` how long a miss waits before it is
-    /// asked for again.
-    pub fn with_path(
+    /// A cache of anything addressed by `(name, z, x, y)` with a decoded byte budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn weighed_with_path(
         ctx: &egui::Context,
         server: &Server,
         capacity: usize,
+        weigh: fn(&T) -> usize,
+        max_bytes: usize,
         path: impl Fn(&Key) -> String + Send + Sync + 'static,
         retry: Duration,
         decode: impl Fn(&[u8]) -> Option<T> + Send + Sync + 'static,
     ) -> TileCache<T> {
-        TileCache::build(ctx, server, capacity, |_| 0, path, retry, decode)
+        let mut c = TileCache::build(ctx, server, capacity, weigh, path, retry, decode);
+        c.max_bytes = max_bytes;
+        c
     }
 
     fn build(
@@ -205,6 +208,18 @@ impl<T: Send + Sync + 'static> TileCache<T> {
         }
     }
 
+    /// How long until a failed tile is retried, if it is still waiting.
+    pub fn next_retry(&self, key: &Key) -> Option<Duration> {
+        let g = self.shared.inner.lock().ok()?;
+        match g.slots.get(key) {
+            Some(Slot::Failed(at)) => {
+                let elapsed = at.elapsed();
+                (elapsed < self.shared.retry).then(|| self.shared.retry - elapsed)
+            }
+            _ => None,
+        }
+    }
+
     /// How many tiles the backend could not give, within the retry time.
     pub fn failures(&self) -> usize {
         let Ok(g) = self.shared.inner.lock() else {
@@ -245,31 +260,70 @@ impl<T: Send + Sync + 'static> TileCache<T> {
         self.shared.inner.lock().map_or(0, |g| g.ready)
     }
 
-    /// Evicts the least recently asked for tiles past the capacity and the
-    /// byte budget.
+    /// Inserts a ready item into the cache for unit tests.
+    #[cfg(test)]
+    pub fn insert_ready(&self, key: Key, value: T) {
+        if let Ok(mut g) = self.shared.inner.lock() {
+            g.bytes += (self.shared.weigh)(&value);
+            g.tick += 1;
+            let now = g.tick;
+            if !matches!(
+                g.slots.insert(key, Slot::Ready(Arc::new(value), now)),
+                Some(Slot::Ready(..))
+            ) {
+                g.ready += 1;
+            }
+        }
+    }
+
+    /// Evicts expired failure slots, excess failure slots, and least recently asked
+    /// for ready tiles past the capacity and the byte budget.
     pub fn trim(&self) {
         let Ok(mut g) = self.shared.inner.lock() else { return };
-        let over = |g: &Inner<T>| g.ready > self.capacity || (g.bytes > self.max_bytes && g.ready > 1);
-        if !over(&g) {
-            return;
+        let retry = self.shared.retry;
+        g.slots
+            .retain(|_, s| !matches!(s, Slot::Failed(at) if at.elapsed() >= retry));
+        let failed_cap = self.capacity.max(32);
+        let failed_count = g.slots.values().filter(|s| matches!(s, Slot::Failed(_))).count();
+        if failed_count > failed_cap {
+            let mut by_age: Vec<(Instant, Key)> = g
+                .slots
+                .iter()
+                .filter_map(|(k, s)| match s {
+                    Slot::Failed(at) => Some((*at, k.clone())),
+                    _ => None,
+                })
+                .collect();
+            by_age.sort_unstable_by_key(|(at, _)| *at);
+            for (_, key) in by_age.into_iter().take(failed_count - failed_cap) {
+                g.slots.remove(&key);
+            }
         }
-        let mut by_age: Vec<(u64, Key)> = g
-            .slots
-            .iter()
-            .filter_map(|(k, s)| match s {
-                Slot::Ready(_, used) => Some((*used, k.clone())),
-                _ => None,
-            })
-            .collect();
-        by_age.sort_unstable_by_key(|(used, _)| *used);
-        for (_, key) in by_age {
-            if !over(&g) {
-                break;
+        let over = |g: &Inner<T>| g.ready > self.capacity || (g.bytes > self.max_bytes && g.ready > 1);
+        if over(&g) {
+            let mut by_age: Vec<(u64, Key)> = g
+                .slots
+                .iter()
+                .filter_map(|(k, s)| match s {
+                    Slot::Ready(_, used) => Some((*used, k.clone())),
+                    _ => None,
+                })
+                .collect();
+            by_age.sort_unstable_by_key(|(used, _)| *used);
+            for (_, key) in by_age {
+                if !over(&g) {
+                    break;
+                }
+                if let Some(Slot::Ready(t, _)) = g.slots.remove(&key) {
+                    g.bytes = g.bytes.saturating_sub((self.shared.weigh)(&t));
+                    g.ready -= 1;
+                }
             }
-            if let Some(Slot::Ready(t, _)) = g.slots.remove(&key) {
-                g.bytes = g.bytes.saturating_sub((self.shared.weigh)(&t));
-                g.ready -= 1;
-            }
+        }
+        if g.slots.capacity() > (self.capacity.saturating_mul(4)).max(64)
+            && g.slots.len() <= self.capacity.saturating_mul(2)
+        {
+            g.slots.shrink_to_fit();
         }
     }
 }

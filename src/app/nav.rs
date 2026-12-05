@@ -77,16 +77,26 @@ pub fn slots(mission: bool) -> Vec<Slot> {
     v
 }
 
-/// Draws the rail into `rect`; returns the page clicked, if any.
-/// The tooltip of SET: names the release while one is waiting.
-pub fn settings_title(update: Option<&str>) -> String {
-    match update {
-        Some(v) => format!("Settings. Version {v} is available"),
-        None => "Settings".to_string(),
+/// What awaits attention under Settings, shown as a dot on `SET`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NoticeDot<'a> {
+    pub app: Option<&'a str>,
+    pub plugins: usize,
+}
+
+/// The tooltip of SET: names the release or plugin updates while waiting.
+pub fn settings_title(update: NoticeDot<'_>) -> String {
+    match (update.app, update.plugins) {
+        (Some(v), 0) => format!("Settings. Version {v} is available"),
+        (Some(v), 1) => format!("Settings. Version {v} and a plugin update are available"),
+        (Some(v), n) => format!("Settings. Version {v} and {n} plugin updates are available"),
+        (None, 1) => "Settings. A plugin update is available".to_string(),
+        (None, n) if n > 1 => format!("Settings. {n} plugin updates are available"),
+        (None, _) => "Settings".to_string(),
     }
 }
 
-/// `--notice`: the colour of the dot that says a release is waiting.
+/// `--notice`: the colour of the dot that says an app release is waiting.
 fn notice() -> Color32 {
     if style::is_dark() {
         Color32::from_rgb(0xF5, 0x8A, 0x2B)
@@ -95,7 +105,8 @@ fn notice() -> Color32 {
     }
 }
 
-/// `update` is the release waiting, when there is one: SET gets a dot on the
+/// Draws the rail into `rect`; returns the page clicked, if any.
+/// `update` is the release or plugin updates waiting: SET gets a dot on the
 /// icon's top right corner (`.nav-item.has-update::after`).
 pub fn show(
     ui: &mut egui::Ui,
@@ -103,7 +114,7 @@ pub fn show(
     mission: bool,
     active: Page,
     labels: bool,
-    update: Option<&str>,
+    update: NoticeDot<'_>,
 ) -> Option<Page> {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0, style::surface_1());
@@ -182,11 +193,18 @@ pub fn show(
                 } else {
                     icons::paint(ui, icon, Rect::from_center_size(r.center(), Vec2::splat(16.0)), icon_c);
                 }
-                if page == Page::Settings && update.is_some() {
+                let dot_color = if update.app.is_some() {
+                    Some(notice())
+                } else if update.plugins > 0 {
+                    Some(style::accent())
+                } else {
+                    None
+                };
+                if let (Page::Settings, Some(c)) = (page, dot_color) {
                     crate::ui::kit::dot(
                         &painter,
                         Pos2::new(r.center().x + 6.0 + 3.5, r.top() + 6.0 + 3.5),
-                        notice(),
+                        c,
                         true,
                     );
                 }
@@ -268,10 +286,28 @@ mod tests {
 
     #[test]
     fn set_names_the_release_that_is_waiting() {
-        assert_eq!(settings_title(None), "Settings");
+        assert_eq!(settings_title(NoticeDot::default()), "Settings");
         assert_eq!(
-            settings_title(Some("2026.12.01")),
+            settings_title(NoticeDot {
+                app: Some("2026.12.01"),
+                plugins: 0,
+            }),
             "Settings. Version 2026.12.01 is available"
+        );
+        assert_eq!(
+            settings_title(NoticeDot { app: None, plugins: 1 }),
+            "Settings. A plugin update is available"
+        );
+        assert_eq!(
+            settings_title(NoticeDot { app: None, plugins: 3 }),
+            "Settings. 3 plugin updates are available"
+        );
+        assert_eq!(
+            settings_title(NoticeDot {
+                app: Some("2026.12.01"),
+                plugins: 2,
+            }),
+            "Settings. Version 2026.12.01 and 2 plugin updates are available"
         );
     }
 }

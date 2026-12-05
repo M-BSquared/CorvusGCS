@@ -10,6 +10,8 @@
 //! stations never had a web page. Recent links and the plug-in suggestion
 //! row come later.
 
+use std::time::{Duration, Instant};
+
 use crate::ui::tip::HoverTr;
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Vec2};
 use serde_json::{json, Value};
@@ -26,6 +28,7 @@ use crate::ui::style::{self, Weight};
 /// The common endpoints offered under the connection string.
 pub const PRESETS: &[(&str, &str, &str)] = &[
     ("SITL / GCS UDP", "udp:0.0.0.0:14550", "Waits on the usual ground-station port. Start here. SITL and most telemetry radios send to it by default."),
+    ("ExpressLRS TX Backpack", "udp:0.0.0.0:14550?link=elrs", "WiFi MAVLink from an ExpressLRS TX Backpack. Limits telemetry rate to match the RF link."),
     ("PX4 onboard UDP", "udp:0.0.0.0:14540", "PX4's companion-computer port. MAVROS and MAVSDK bind it too, and taking it can leave them without telemetry."),
     ("mavlink-router", "udpout:127.0.0.1:14550", "Dials out instead of waiting, because a router in server mode holds the port and expects the station to speak first."),
     ("ArduPilot SITL", "tcp:127.0.0.1:5760", "ArduPilot's simulator on this machine. PX4 SITL serves no TCP. Use the UDP rows above for it."),
@@ -39,10 +42,12 @@ const BAUDS: &[(&str, &str)] = &[
     ("115200", "115200"),
     ("230400", "230400"),
     ("460800", "460800 (ExpressLRS)"),
+    ("921600", "921600 (ExpressLRS high speed)"),
 ];
 
 /// The `Radio` select: how the bytes on the port are spoken.
 const RADIOS: &[(&str, &str)] = &[("", "MAVLink radio"), ("elrs", "ExpressLRS (MAVLink)")];
+const NET_RADIOS: &[(&str, &str)] = &[("", "Direct network"), ("elrs", "ExpressLRS (MAVLink)")];
 /// The `Telemetry` select of an ExpressLRS link: the packet rate the radio
 /// runs at decides how much telemetry it carries, and Corvus asks the aircraft
 /// for that much. The value is the `tlm` option of the serial string.
@@ -58,6 +63,8 @@ const LINES: &[(&str, &str)] = &[("", "Default"), ("off", "Off"), ("on", "On")];
 const FIRMWARES: &[(&str, &str)] = &[("", "Detect"), ("betaflight", "Betaflight")];
 
 const BETAFLIGHT_HINT: &str = "Betaflight speaks MSP, not MAVLink. Corvus shows its telemetry only. Read the controller on the Betaflight page of Setup.";
+
+const SHARE_COMMAND_INFO: &str = "Two stations will be able to arm and change the mode of this aircraft. Leave off to share telemetry only. Corvus transmits as MAVLink system 254 and QGroundControl as 255; if the other station is on 254 too, give it its own. PX4 counts sequence numbers per ID and reports loss that is not happening. The same switch governs TCP stations.";
 
 /// The port the TCP switch starts the listener on when the field never held
 /// one: the usual MAVLink TCP port, the one ArduPilot's simulator serves.
@@ -112,6 +119,25 @@ pub fn build_serial_string(device: &str, baud: &str, opts: &SerialOpts) -> Strin
     } else {
         format!("{base}{}", opts.query())
     }
+}
+
+/// Applies ExpressLRS `link` / `tlm` query options to a UDP/TCP connection string.
+pub fn with_net_link_options(conn: &str, link: &str, tlm: &str) -> String {
+    let trimmed = conn.trim();
+    let base = if trimmed.is_empty() {
+        "udp:0.0.0.0:14550"
+    } else {
+        corvus_core::serial_ports::connection_base(trimmed)
+    };
+    if link != "elrs" {
+        return base.to_string();
+    }
+    let opts = SerialOpts {
+        link: "elrs".into(),
+        telemetry: tlm.to_string(),
+        ..SerialOpts::default()
+    };
+    format!("{base}{}", opts.query())
 }
 
 fn choices(list: &[(&str, &str)]) -> Vec<Choice> {
@@ -183,16 +209,28 @@ pub fn forwarding_hint(s: &Value) -> String {
     let mut text = mirror_hint(s);
     let tcp = s.get("tcp_peers").and_then(Value::as_array).map_or(0, Vec::len);
     if tcp > 0 {
-        text.push_str(&format!(" {tcp} station(s) connected over TCP."));
-        text.push_str(" A connected TCP station can command only while \"Let it command the aircraft\" is on.");
+        text.push(' ');
+        text.push_str(&crate::i18n::tr_fmt(
+            "{a} station(s) connected over TCP.",
+            &[("a", &tcp.to_string())],
+        ));
+        text.push(' ');
+        text.push_str(&crate::i18n::tr(
+            "A connected TCP station can command only while \"Let it command the aircraft\" is on.",
+        ));
     } else if s.get("tcp_running") == Some(&Value::Bool(true)) {
         if let Some(port) = s.get("tcp_listen_port").and_then(Value::as_u64).filter(|p| *p > 0) {
-            text.push_str(&format!(
-                " Accepting TCP connections on {}:{port}.",
+            let where_ = format!(
+                "{}:{port}",
                 s.get("tcp_listen_host")
                     .and_then(Value::as_str)
                     .filter(|h| !h.is_empty())
                     .unwrap_or("127.0.0.1")
+            );
+            text.push(' ');
+            text.push_str(&crate::i18n::tr_fmt(
+                "Accepting TCP connections on {a}.",
+                &[("a", &where_)],
             ));
         }
     }
@@ -209,16 +247,22 @@ fn mirror_hint(s: &Value) -> String {
     let port = get("port").and_then(Value::as_u64).filter(|p| *p > 0).unwrap_or(14550);
     let where_ = format!("{host}:{port}");
     if get("running") != Some(&Value::Bool(true)) {
-        return format!("Mirrors this link to {where_}, the UDP link QGroundControl opens on its own.");
+        return crate::i18n::tr_fmt(
+            "Mirrors this link to {a}, the UDP link QGroundControl opens on its own.",
+            &[("a", &where_)],
+        );
     }
     if let Some(blocked) = get("loop_blocked").filter(|v| truthy(v)) {
-        return format!(
-            "Not mirroring to {}: that is where Corvus receives the vehicle. Choose another port, for example 14560.",
-            plain(blocked)
+        return crate::i18n::tr_fmt(
+            "Not mirroring to {a}: that is where Corvus receives the vehicle. Choose another port, for example 14560.",
+            &[("a", &plain(blocked))],
         );
     }
     if get("sysid_conflict").is_some_and(truthy) {
-        return "The other station is using Corvus' MAVLink system ID (254). Give it its own. In QGroundControl: Application Settings → MAVLink → Ground Station system ID.".into();
+        return crate::i18n::tr(
+            "The other station is using Corvus' MAVLink system ID (254). Give it its own. In QGroundControl: Application Settings → MAVLink → Ground Station system ID.",
+        )
+        .into_owned();
     }
     let refused = get("commands_refused").and_then(Value::as_u64).unwrap_or(0);
     if refused > 0 {
@@ -227,26 +271,39 @@ fn mirror_hint(s: &Value) -> String {
             .and_then(|a| a.first())
             .map(plain);
         let from = who.map(|w| format!(" from {w}")).unwrap_or_default();
-        return format!(
-            "{refused} command(s) refused{from}. That address is not in the endpoint list, so it receives telemetry but cannot command. Add it to forwarding.endpoints to let it."
+        return crate::i18n::tr_fmt(
+            "{a} command(s) refused{b}. That address is not in the endpoint list, so it receives telemetry but cannot command. Add it to forwarding.endpoints to let it.",
+            &[("a", &refused.to_string()), ("b", &from)],
         );
     }
     let peers = get("peers").and_then(Value::as_array).map_or(0, Vec::len);
     let back = match get("listen_port").filter(|v| truthy(v)) {
-        Some(lp) => format!(
-            " Corvus answers on {}:{}.",
-            get("listen_host")
-                .and_then(Value::as_str)
-                .filter(|h| !h.is_empty())
-                .unwrap_or("127.0.0.1"),
-            plain(lp)
-        ),
+        Some(lp) => {
+            let addr = format!(
+                "{}:{}",
+                get("listen_host")
+                    .and_then(Value::as_str)
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or("127.0.0.1"),
+                plain(lp)
+            );
+            format!(" {}", crate::i18n::tr_fmt("Corvus answers on {a}.", &[("a", &addr)]))
+        }
         None => String::new(),
     };
     if peers == 0 {
-        return format!("Mirroring to {where_}. Nothing has answered yet.{back}");
+        return format!(
+            "{}{back}",
+            crate::i18n::tr_fmt("Mirroring to {a}. Nothing has answered yet.", &[("a", &where_)])
+        );
     }
-    format!("{peers} station(s) connected; mirroring to {where_}.{back}")
+    format!(
+        "{}{back}",
+        crate::i18n::tr_fmt(
+            "{a} station(s) connected; mirroring to {b}.",
+            &[("a", &peers.to_string()), ("b", &where_)],
+        )
+    )
 }
 
 fn truthy(v: &Value) -> bool {
@@ -303,21 +360,35 @@ fn tcp_port_field_text(s: &Value) -> String {
 /// The counters line of the share card, once the mirror carried anything:
 /// frames out, frames out over TCP, frames back from the other station.
 fn counters_line(s: &Value, enabled: bool, allow: bool) -> Option<String> {
-    if !enabled {
+    let tcp_running = s.get("tcp_running") == Some(&Value::Bool(true));
+    if !enabled && !tcp_running {
         return None;
     }
     let sent = s.get("frames_sent").and_then(Value::as_u64).unwrap_or(0);
+    let tcp = s.get("tcp_frames_sent").and_then(Value::as_u64).unwrap_or(0);
     let injected = s.get("frames_injected").and_then(Value::as_u64).unwrap_or(0);
-    if sent == 0 && injected == 0 {
-        return None;
-    }
-    let mut t = format!("{sent} frame(s) mirrored");
-    if s.get("tcp_running") == Some(&Value::Bool(true)) {
-        let tcp = s.get("tcp_frames_sent").and_then(Value::as_u64).unwrap_or(0);
-        t.push_str(&format!(", {tcp} over TCP"));
-    }
+    let mut t = if enabled {
+        if sent == 0 && injected == 0 && !(tcp_running && tcp > 0) {
+            return None;
+        }
+        let mut s = crate::i18n::tr_fmt("{a} frame(s) mirrored", &[("a", &sent.to_string())]);
+        if tcp_running {
+            s.push_str(", ");
+            s.push_str(&crate::i18n::tr_fmt("{a} over TCP", &[("a", &tcp.to_string())]));
+        }
+        s
+    } else {
+        if tcp == 0 && injected == 0 {
+            return None;
+        }
+        crate::i18n::tr_fmt("{a} frame(s) sent over TCP", &[("a", &tcp.to_string())])
+    };
     if allow {
-        t.push_str(&format!(", {injected} received from the other station"));
+        t.push_str(", ");
+        t.push_str(&crate::i18n::tr_fmt(
+            "{a} received from the other station",
+            &[("a", &injected.to_string())],
+        ));
     }
     Some(t)
 }
@@ -393,10 +464,12 @@ pub struct LinkTab {
     listing: Option<Pending<Result<Value, String>>>,
     forwarding: Value,
     fwd_port: String,
+    fwd_port_applied: String,
     fwd_tcp_port: String,
     fwd_tcp_applied: String,
     fwd_pending: Option<Pending<Result<Value, String>>>,
     fwd_loading: Option<Pending<Result<Value, String>>>,
+    fwd_last_poll: Option<Instant>,
     last_sent: String,
 }
 
@@ -419,10 +492,12 @@ impl LinkTab {
             listing: None,
             forwarding: Value::Null,
             fwd_port: "14550".into(),
+            fwd_port_applied: "14550".into(),
             fwd_tcp_port: String::new(),
             fwd_tcp_applied: String::new(),
             fwd_pending: None,
             fwd_loading: None,
+            fwd_last_poll: None,
             last_sent: String::new(),
         };
         t.refresh_ports(ctx);
@@ -439,6 +514,7 @@ impl LinkTab {
 
     fn load_forwarding(&mut self, ctx: &egui::Context) {
         let server = self.server.clone();
+        self.fwd_last_poll = Some(Instant::now());
         self.fwd_loading = Some(Pending::spawn(ctx, move || http::get_json(&server, "/api/forwarding")));
     }
 
@@ -521,17 +597,28 @@ impl LinkTab {
                 }
             }
         }
-        for slot in [&mut self.fwd_loading, &mut self.fwd_pending] {
+        for is_poll in [true, false] {
+            let slot = if is_poll {
+                &mut self.fwd_loading
+            } else {
+                &mut self.fwd_pending
+            };
             if let Some(r) = slot.as_ref().and_then(Pending::take) {
                 *slot = None;
                 match r {
                     Ok(v) => {
                         let status = v.get("status").cloned().unwrap_or(v);
                         if let Some(p) = status.get("port").and_then(Value::as_u64) {
-                            self.fwd_port = p.to_string();
+                            let port_text = p.to_string();
+                            if !is_poll || self.fwd_port == self.fwd_port_applied {
+                                self.fwd_port = port_text.clone();
+                            }
+                            self.fwd_port_applied = port_text;
                         }
                         let tcp_field = tcp_port_field_text(&status);
-                        self.fwd_tcp_port = tcp_field.clone();
+                        if !is_poll || self.fwd_tcp_port == self.fwd_tcp_applied {
+                            self.fwd_tcp_port = tcp_field.clone();
+                        }
                         self.fwd_tcp_applied = tcp_field;
                         self.forwarding = status;
                     }
@@ -559,6 +646,15 @@ impl LinkTab {
     pub fn show(&mut self, ui: &mut egui::Ui, rect: Rect, state: &Value) {
         let ctx = ui.ctx().clone();
         self.take_answers();
+        if self.share_open {
+            if self.fwd_loading.is_none()
+                && self.fwd_pending.is_none()
+                && self.fwd_last_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            {
+                self.load_forwarding(&ctx);
+            }
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         let header = section_header(ui, rect, "Connection", 0.0);
         let content = Rect::from_min_max(Pos2::new(rect.left(), header.bottom()), rect.max);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content));
@@ -864,7 +960,7 @@ impl LinkTab {
                 }
                 cy += field_h;
                 if self.opts.link == "elrs" {
-                    cy = field_label(ui, inner_x, cy + 10.0, "Telemetry") + 5.0;
+                    cy = field_label_info(ui, inner_x, cy + 10.0, "Telemetry", BUDGET_HINT, "tlm_budget_info") + 5.0;
                     let sel = Rect::from_min_size(Pos2::new(inner_x, cy), Vec2::new(iw, field_h));
                     let budgets = choices(BUDGETS);
                     if let Some(v) = kit::select(ui, sel, &budgets, &self.opts.telemetry, "", false, "Telemetry", "tlm")
@@ -872,9 +968,6 @@ impl LinkTab {
                         self.opts.telemetry = v;
                     }
                     cy += field_h;
-                    let g = kit::wrapped(ui, BUDGET_HINT, 11.0, style::text_3(), iw);
-                    painter.galley(Pos2::new(inner_x, cy + 5.0), g.clone(), style::text_3());
-                    cy += 5.0 + g.size().y;
                 }
                 cy += 8.0;
                 let open = self.opts_open || self.opts.any();
@@ -897,7 +990,8 @@ impl LinkTab {
                         ("RTS", "rts", true),
                         ("Flight controller", "fc", false),
                     ] {
-                        cy = field_label(ui, inner_x, cy + 8.0, label) + 5.0;
+                        let info = if id == "fc" { BETAFLIGHT_HINT } else { "" };
+                        cy = field_label_info(ui, inner_x, cy + 8.0, label, info, ("link_opt_info", id)) + 5.0;
                         let sel = Rect::from_min_size(Pos2::new(inner_x, cy), Vec2::new(iw, field_h));
                         let list = choices(if lines { LINES } else { FIRMWARES });
                         let cur = match id {
@@ -915,7 +1009,13 @@ impl LinkTab {
                         cy += field_h;
                     }
                     if self.opts.firmware == "betaflight" {
-                        let g = kit::wrapped(ui, BETAFLIGHT_HINT, 11.0, style::warning(), iw);
+                        let g = kit::wrapped(
+                            ui,
+                            "Betaflight telemetry only (Setup, Betaflight).",
+                            11.0,
+                            style::warning(),
+                            iw,
+                        );
                         painter.galley(Pos2::new(inner_x, cy + 5.0), g.clone(), style::warning());
                         cy += 5.0 + g.size().y;
                     }
@@ -946,7 +1046,11 @@ impl LinkTab {
                         let r = row;
                         card::paint(&painter, r, Look::custom(fill, stroke, style::RADIUS_BTN));
                     }
-                    let ng = style::galley(
+                    let cg = style::galley_mono(ui, conn, 10.0, style::text_3());
+                    let info =
+                        Rect::from_center_size(Pos2::new(row.right() - 8.0 - 8.0, row.center().y), Vec2::splat(16.0));
+                    let name_max_w = (info.left() - 6.0 - cg.size().x - 8.0 - (row.left() + 8.0)).max(36.0);
+                    let ng = crate::ui::text::clamped(
                         ui,
                         name,
                         11.0,
@@ -957,15 +1061,15 @@ impl LinkTab {
                             style::text_1()
                         },
                         0.1,
+                        name_max_w,
+                        1,
+                        None,
                     );
                     painter.galley(
                         Pos2::new(row.left() + 8.0, row.center().y - ng.size().y / 2.0),
                         ng,
                         style::text_1(),
                     );
-                    let cg = style::galley_mono(ui, conn, 10.0, style::text_3());
-                    let info =
-                        Rect::from_center_size(Pos2::new(row.right() - 8.0 - 8.0, row.center().y), Vec2::splat(16.0));
                     painter.galley(
                         Pos2::new(
                             info.left() - 6.0 - cg.size().x,
@@ -981,6 +1085,25 @@ impl LinkTab {
                     cy = row.bottom() + 4.0;
                 }
                 cy -= 4.0;
+                let parsed = corvus_core::serial_ports::parse_serial_options(&self.custom);
+                cy = field_label(ui, inner_x, cy + 10.0, "Radio") + 5.0;
+                let sel = Rect::from_min_size(Pos2::new(inner_x, cy), Vec2::new(iw, field_h));
+                let radios = choices(NET_RADIOS);
+                if let Some(v) = kit::select(ui, sel, &radios, &parsed.link, "", false, "Radio", "net_radio") {
+                    self.custom = with_net_link_options(&self.custom, &v, &parsed.telemetry);
+                }
+                cy += field_h;
+                if parsed.link == "elrs" {
+                    cy = field_label_info(ui, inner_x, cy + 10.0, "Telemetry", BUDGET_HINT, "net_tlm_info") + 5.0;
+                    let sel = Rect::from_min_size(Pos2::new(inner_x, cy), Vec2::new(iw, field_h));
+                    let budgets = choices(BUDGETS);
+                    if let Some(v) =
+                        kit::select(ui, sel, &budgets, &parsed.telemetry, "", false, "Telemetry", "net_tlm")
+                    {
+                        self.custom = with_net_link_options(&self.custom, "elrs", &v);
+                    }
+                    cy += field_h;
+                }
             }
             cy += 10.0;
             let busy = self.connecting.is_some() || status == "connecting";
@@ -1021,6 +1144,9 @@ impl LinkTab {
         );
         if clicked {
             self.share_open = !self.share_open;
+            if self.share_open && self.fwd_loading.is_none() && self.fwd_pending.is_none() {
+                self.load_forwarding(ctx);
+            }
         }
         cy += th;
         if self.share_open {
@@ -1044,8 +1170,8 @@ impl LinkTab {
             let field_h = 2.0 + 18.0 + 12.0 * 1.21;
             let input = Rect::from_min_size(Pos2::new(inner_x, cy), Vec2::new(iw, field_h));
             let resp = kit::text_field(ui, input, &mut self.fwd_port, "", true, "fwdport");
-            if resp.lost_focus() {
-                self.save_forwarding(ctx, Some(enabled), allow, None);
+            if resp.lost_focus() && self.fwd_port != self.fwd_port_applied {
+                self.save_forwarding(ctx, None, allow, None);
             }
             cy += field_h + 10.0;
             let mut tcp_on = s.get("tcp_running") == Some(&Value::Bool(true));
@@ -1058,10 +1184,8 @@ impl LinkTab {
                 false,
                 "tcpon",
             ) {
-                // the listener cannot run without the forwarder, so switching
-                // it on turns the mirror on in the same request
                 if tcp_on {
-                    self.save_forwarding(ctx, Some(true), allow, Some(tcp_switch_port(&self.fwd_tcp_port)));
+                    self.save_forwarding(ctx, None, allow, Some(tcp_switch_port(&self.fwd_tcp_port)));
                 } else {
                     self.save_forwarding(ctx, None, allow, Some(0));
                 }
@@ -1071,29 +1195,45 @@ impl LinkTab {
             let tcp_input = Rect::from_min_size(Pos2::new(inner_x, cy), Vec2::new(iw, field_h));
             let resp = kit::text_field(ui, tcp_input, &mut self.fwd_tcp_port, "", true, "tcpport");
             if resp.lost_focus() && self.fwd_tcp_port != self.fwd_tcp_applied {
-                self.save_forwarding(ctx, Some(enabled), allow, parse_tcp_port(&self.fwd_tcp_port));
+                self.save_forwarding(ctx, None, allow, parse_tcp_port(&self.fwd_tcp_port));
             }
             cy += field_h + 5.0;
             let hint = kit::wrapped(ui, &forwarding_hint(&s), 11.0, style::text_3(), iw);
             painter.galley(Pos2::new(inner_x, cy), hint.clone(), style::text_3());
             cy += hint.size().y + 10.0;
+            let cmd_label = "Let it command the aircraft";
+            let lg = style::galley(ui, cmd_label, 12.0, Weight::W400, style::text_1(), 0.0);
+            let info_cx = (inner_x + 14.0 + 8.0 + lg.size().x + 6.0 + 8.0).min(inner_x + iw - 8.0);
+            let check_w = (info_cx - 12.0 - inner_x).max(40.0);
             if kit::checkbox(
                 ui,
                 Pos2::new(inner_x, cy),
-                iw,
-                "Let it command the aircraft",
+                check_w,
+                cmd_label,
                 &mut allow,
                 true,
                 "fwdallow",
             ) {
-                self.save_forwarding(ctx, Some(enabled), allow, None);
+                self.save_forwarding(ctx, None, allow, None);
             }
+            crate::ui::popover::info(
+                ui,
+                Pos2::new(info_cx, cy + lg.size().y.max(14.0) / 2.0),
+                cmd_label,
+                SHARE_COMMAND_INFO,
+                "fwdallowinfo",
+            );
             cy += 15.0;
             if allow {
-                let warn = "Two stations will be able to arm and change the mode of this aircraft. Leave off to share telemetry only. The same switch governs TCP stations. Corvus transmits as MAVLink system 254 and QGroundControl as 255; if the other station is on 254 too, give it its own. PX4 counts sequence numbers per ID and reports loss that is not happening.";
-                let g = kit::wrapped(ui, warn, 11.0, style::warning(), iw);
-                painter.galley(Pos2::new(inner_x, cy + 10.0), g.clone(), style::warning());
-                cy += 10.0 + g.size().y;
+                let g = kit::wrapped(
+                    ui,
+                    "Two stations can now arm and command this aircraft.",
+                    11.0,
+                    style::warning(),
+                    iw,
+                );
+                painter.galley(Pos2::new(inner_x, cy + 8.0), g.clone(), style::warning());
+                cy += 8.0 + g.size().y;
             }
             let err = s.get("error").and_then(Value::as_str).filter(|e| !e.is_empty());
             let notice = s.get("notice").and_then(Value::as_str).filter(|e| !e.is_empty());
@@ -1132,10 +1272,33 @@ impl LinkTab {
 }
 
 /// `.link-field-label`: 10 px, uppercase. Returns the y under it.
-fn field_label(ui: &egui::Ui, x: f32, y: f32, text: &str) -> f32 {
-    let g = style::galley(ui, &text.to_uppercase(), 10.0, Weight::W600, style::text_3(), 0.7);
-    let h = g.size().y;
-    ui.painter().galley(Pos2::new(x, y), g, style::text_3());
+fn field_label(ui: &mut egui::Ui, x: f32, y: f32, text: &str) -> f32 {
+    field_label_info(ui, x, y, text, "", ())
+}
+
+fn field_label_info(
+    ui: &mut egui::Ui,
+    x: f32,
+    y: f32,
+    text: &str,
+    info_text: &str,
+    id: impl std::hash::Hash + std::fmt::Debug,
+) -> f32 {
+    let g = style::galley(
+        ui,
+        &crate::i18n::tr(text).to_uppercase(),
+        10.0,
+        Weight::W600,
+        style::text_3(),
+        0.7,
+    );
+    let h = g.size().y.max(if info_text.is_empty() { 0.0 } else { 16.0 });
+    let gw = g.size().x;
+    ui.painter()
+        .galley(Pos2::new(x, y + (h - g.size().y) / 2.0), g, style::text_3());
+    if !info_text.is_empty() {
+        crate::ui::popover::info(ui, Pos2::new(x + gw + 6.0 + 8.0, y + h / 2.0), text, info_text, id);
+    }
     y + h
 }
 
@@ -1231,6 +1394,14 @@ mod tests {
         let read = corvus_core::serial_ports::parse_serial_options(&build_serial_string("/dev/x", "460800", &opts));
         assert_eq!((read.link.as_str(), read.firmware.as_str()), ("elrs", "betaflight"));
         assert_eq!((read.dtr, read.rts), (Some(false), Some(false)));
+        assert_eq!(
+            with_net_link_options("udp:0.0.0.0:14550", "elrs", "low"),
+            "udp:0.0.0.0:14550?link=elrs&tlm=low"
+        );
+        assert_eq!(
+            with_net_link_options("udp:0.0.0.0:14550?link=elrs&tlm=low", "", ""),
+            "udp:0.0.0.0:14550"
+        );
         let only_dtr = SerialOpts {
             dtr: "on".into(),
             ..SerialOpts::default()
@@ -1352,21 +1523,14 @@ mod tests {
     }
 
     #[test]
-    fn ticking_the_tcp_switch_turns_the_whole_card_on_in_one_request() {
-        // the listener cannot run without the forwarder, so its switch sends
-        // the mirror switch on with it: the field's port first, the usual one
-        // when the field holds nothing usable
-        let on = forwarding_payload(Some(true), false, "14550", Some(tcp_switch_port("14700")));
+    fn ticking_the_tcp_switch_leaves_udp_mirror_untouched() {
+        let on = forwarding_payload(None, false, "14550", Some(tcp_switch_port("14700")));
         assert_eq!(
             on,
-            json!({"enabled": true, "allow_commands": false, "port": 14550, "tcp_listen_port": 14700})
+            json!({"allow_commands": false, "port": 14550, "tcp_listen_port": 14700})
         );
-        let on_default = forwarding_payload(Some(true), true, "", Some(tcp_switch_port("")));
-        assert_eq!(
-            on_default,
-            json!({"enabled": true, "allow_commands": true, "tcp_listen_port": 5760})
-        );
-        // unticking says nothing about the mirror: the core keeps it as it has it
+        let on_default = forwarding_payload(None, true, "", Some(tcp_switch_port("")));
+        assert_eq!(on_default, json!({"allow_commands": true, "tcp_listen_port": 5760}));
         let off = forwarding_payload(None, true, "", Some(0));
         assert_eq!(off, json!({"allow_commands": true, "tcp_listen_port": 0}));
     }
@@ -1390,9 +1554,15 @@ mod tests {
             counters_line(&tcp, true, false),
             Some("12 frame(s) mirrored, 3 over TCP".into())
         );
-        // the line stays with the mirror: nothing flowed, no line, TCP or not
-        let only_tcp = json!({"frames_sent": 0, "frames_injected": 0, "tcp_running": true, "tcp_frames_sent": 7});
-        assert_eq!(counters_line(&only_tcp, true, true), None);
+        let only_tcp = json!({"frames_sent": 0, "frames_injected": 2, "tcp_running": true, "tcp_frames_sent": 7});
+        assert_eq!(
+            counters_line(&only_tcp, false, true),
+            Some("7 frame(s) sent over TCP, 2 received from the other station".into())
+        );
+        assert_eq!(
+            counters_line(&only_tcp, false, false),
+            Some("7 frame(s) sent over TCP".into())
+        );
         assert_eq!(counters_line(&json!({"frames_sent": 12}), false, true), None);
         // TCP frames are counted only while the listener runs
         let stopped = json!({"frames_sent": 12, "frames_injected": 0, "tcp_running": false, "tcp_frames_sent": 9});

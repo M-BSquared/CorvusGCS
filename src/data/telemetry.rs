@@ -44,6 +44,15 @@ pub fn initial_state() -> Value {
     serde_json::from_str(INITIAL_STATE).expect("the initial state is valid JSON")
 }
 
+/// Whether `battery_percent` comes from an autopilot reading or the voltage
+/// estimator rather than an unknown `-1` capacity placeholder.
+pub fn battery_percent_known(state: &Value) -> bool {
+    if state.get("battery_source").and_then(Value::as_str) == Some("estimate") {
+        return true;
+    }
+    !matches!(state.get("battery_percent_fc").and_then(Value::as_f64), Some(v) if v < 0.0)
+}
+
 #[derive(Debug)]
 struct Shared {
     state: Value,

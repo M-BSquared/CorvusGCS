@@ -7,7 +7,7 @@
 use serde_json::{json, Value};
 
 /// Bounded so the shelf stays a shelf.
-pub const MAX_BUTTONS: usize = 12;
+pub const MAX_BUTTONS: usize = 32;
 
 pub const CTRL_C: &str = "\x03";
 

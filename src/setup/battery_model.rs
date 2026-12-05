@@ -495,6 +495,7 @@ pub struct Line {
 pub struct Live {
     pub connected: bool,
     pub percent: f64,
+    pub percent_known: bool,
     pub voltage: f64,
     pub cells: f64,
     pub using_estimate: bool,
@@ -507,6 +508,7 @@ pub fn live(s: &Value, pack: &Pack, units: &Units) -> Live {
     let connected = s.get("connected").is_some_and(truthy);
     let cells = cells_of(s, pack);
     let percent = if connected { num0(s, "battery_percent") } else { 0.0 };
+    let percent_known = connected && crate::data::telemetry::battery_percent_known(s);
     let voltage = if connected { num0(s, "battery_voltage") } else { 0.0 };
     let current = if connected { num0(s, "battery_current") } else { 0.0 };
     let estimated = number_of(s, "battery_percent_est");
@@ -516,7 +518,11 @@ pub fn live(s: &Value, pack: &Pack, units: &Units) -> Live {
     let consumed = number_of(s, "battery_consumed_mah");
     let remaining_time = number_of(s, "battery_time_remaining");
     let temperature = s.get("battery_temperature").and_then(Value::as_f64);
-    let lv = level(percent, connected);
+    let lv = if percent_known {
+        level(percent, connected)
+    } else {
+        "off"
+    };
     let line = |key, label, value: String, level| Line {
         key,
         label,
@@ -527,7 +533,7 @@ pub fn live(s: &Value, pack: &Pack, units: &Units) -> Live {
         line(
             "remaining",
             "Remaining",
-            if connected {
+            if connected && percent_known {
                 format!("{}%", js_to_fixed(js_round(percent), 0))
             } else {
                 dash()
@@ -632,6 +638,7 @@ pub fn live(s: &Value, pack: &Pack, units: &Units) -> Live {
     Live {
         connected,
         percent,
+        percent_known,
         voltage,
         cells,
         using_estimate,
@@ -849,6 +856,12 @@ mod tests {
         let l = live(&off, &Pack::default(), &Units::default());
         assert!(l.lines.iter().all(|x| x.value == "\u{2014}"));
         assert_eq!(l.lines[0].level, Some("off"));
+        let unknown =
+            json!({"connected": true, "battery_voltage": 25.2, "battery_percent": 0, "battery_percent_fc": -1});
+        let u = live(&unknown, &Pack::default(), &Units::default());
+        assert!(!u.percent_known);
+        assert_eq!(u.lines[0].value, "\u{2014}");
+        assert_eq!(u.lines[0].level, Some("off"));
     }
 
     #[test]

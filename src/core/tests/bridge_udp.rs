@@ -505,3 +505,27 @@ fn the_forwarder_routes_the_vehicle_and_corvus_own_frames_to_a_tcp_station() {
     drop(vehicle);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_bridge_connects_over_expresslrs_udp_with_budget_query() {
+    let port = free_port();
+    let dir = std::env::temp_dir().join(format!("corvus-elrs-udp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Arc::new(VehicleStateStore::new());
+    let conn = format!("udp:127.0.0.1:{port}?link=elrs&tlm=low");
+    let bridge = Bridge::new(Arc::clone(&store), BridgeConfig::new(&conn, dir.join("logs")));
+    let vehicle = Vehicle::start(port);
+    bridge.start();
+
+    wait_for("heartbeat over ELRS UDP", Duration::from_secs(15), || {
+        store.get("connected").is_some_and(|v| v == true)
+    });
+    assert!(bridge.arm(true));
+    wait_for("ARM ACK", Duration::from_secs(5), || {
+        vehicle.commands.lock().unwrap().contains(&400)
+    });
+
+    bridge.stop();
+    drop(vehicle);
+    let _ = std::fs::remove_dir_all(&dir);
+}

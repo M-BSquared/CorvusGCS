@@ -250,6 +250,10 @@ impl MapRail {
                     Item::Measure => {
                         let on = !map.measure.active;
                         map.measure.set_active(on);
+                        if on {
+                            map.plugins.cancel_pick();
+                            map.tools.plan.set_active(false);
+                        }
                     }
                     Item::Regions => {
                         let on = !map.regions_visible;

@@ -176,7 +176,7 @@ pub struct Init {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MapEvent {
-    /// "click", "drag", "drag_end", "picked" or "pick_cancelled".
+    /// "click", "double_click", "drag", "drag_end", "delete", "picked" or "pick_cancelled".
     pub kind: String,
     pub key: String,
     pub at: [f64; 2],

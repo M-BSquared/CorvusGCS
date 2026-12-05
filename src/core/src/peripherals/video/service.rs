@@ -310,13 +310,14 @@ fn whep_request(
     timeout: Duration,
     limit: usize,
 ) -> Wire {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .max_redirects_will_error(false)
-        .timeout_global(Some(timeout))
-        .build()
-        .into();
+    let agent = crate::net::agent_for(
+        url,
+        crate::net::AgentOptions {
+            timeout,
+            http_status_as_error: false,
+            follow_redirects: false,
+        },
+    );
     let mut headers_all: Vec<(&str, &str)> = Vec::new();
     for (k, v) in headers {
         headers_all.push((k.as_str(), v.as_str()));

@@ -488,7 +488,7 @@ impl BatteryPage {
 
         // the fill, clipped to the rounded body so its square end never
         // pokes out of the corner
-        let target = if live.connected {
+        let target = if live.connected && live.percent_known {
             live.percent.clamp(0.0, 100.0) as f32
         } else {
             0.0
@@ -496,7 +496,7 @@ impl BatteryPage {
         let shown = ctx.animate_value_with_time(ui.scope_id().with("battery-fill"), target, 0.22);
         let fill_x = X0 + (X1 - X0) * shown / 100.0;
         if fill_x > X0 {
-            let fill = match model::level(live.percent, live.connected) {
+            let fill = match model::level(live.percent, live.connected && live.percent_known) {
                 "healthy" => style::healthy().gamma_multiply(0.55),
                 "warning" => style::warning().gamma_multiply(0.55),
                 "critical" => style::critical().gamma_multiply(0.6),
@@ -575,7 +575,7 @@ impl BatteryPage {
             };
             text(&m.text, 8.5, Weight::W400, style::text_3(), 0.3, sx, base, *anchor);
         }
-        let percent = if live.connected {
+        let percent = if live.connected && live.percent_known {
             format!(
                 "{}%",
                 crate::data::units::js_to_fixed(crate::data::units::js_round(live.percent), 0)
@@ -592,7 +592,7 @@ impl BatteryPage {
             X0 + (X1 - X0) / 2.0,
             mid + 6.5,
         );
-        let source = if !live.connected {
+        let source = if !live.connected || !live.percent_known {
             ""
         } else if live.using_estimate {
             "from cell voltage"

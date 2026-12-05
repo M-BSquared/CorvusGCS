@@ -336,12 +336,10 @@
   field and leaving it, or switching TCP off, closes the listener.
 </p>
 <p>
-  The tick switches the whole card on: <strong>Mirror this link over
-  UDP</strong> lights up with it, and turning that switch off ends sharing
-  entirely, TCP included. The mirror running alongside does no harm: with
-  nobody listening its frames go to an empty port, and where it would mirror
-  into Corvus' own vehicle port (the PX4 SITL case above) the loop guard
-  skips that target anyway. Give the TCP port a number of its own, one the
+  <strong>Accept TCP connections</strong> works independently of <strong>Mirror
+  this link over UDP</strong>: you can share over TCP only, over UDP only, or
+  over both at once. Turning one on or off, or changing the command permission,
+  leaves connected TCP stations open. Give the TCP port a number of its own, one the
   vehicle link does not use, so a station connecting reaches the router and
   never the aircraft's own endpoint. A port that is busy is not an error:
   Corvus takes a free one instead and the LINK tab says which, the same

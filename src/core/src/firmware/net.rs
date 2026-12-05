@@ -79,10 +79,14 @@ impl Net for HttpNet {
             Some(f) => f(url),
             None => url.to_string(),
         };
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs_f64(timeout.max(0.001))))
-            .build()
-            .into();
+        let agent = crate::net::agent_for(
+            &url,
+            crate::net::AgentOptions {
+                timeout: Duration::from_secs_f64(timeout.max(0.001)),
+                http_status_as_error: true,
+                follow_redirects: true,
+            },
+        );
         let response = agent
             .get(&url)
             .header("User-Agent", &format!("CorvusGCS/{}", crate::version::version()))

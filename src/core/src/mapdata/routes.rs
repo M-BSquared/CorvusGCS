@@ -60,6 +60,7 @@ pub fn register(reg: &mut Registry) {
     );
     reg.get_pattern("/api/tiles/{source}/{z:d}/{x:d}/{y:d}.png", tile_serve);
     reg.get_pattern("/api/buildings/{z:d}/{x:d}/{y:d}.json", buildings_serve);
+    reg.get_pattern("/api/trees/{z:d}/{x:d}/{y:d}.json", trees_serve);
 }
 
 fn res(core: &Core) -> Option<Arc<Resources>> {
@@ -147,7 +148,7 @@ fn tiles_sources(core: &Core, _req: &Request) -> Response {
     }
     let buildings = match r.as_ref().and_then(|r| r.buildings.as_ref()) {
         Some(b) => b.stats(),
-        None => json!({"cells": 0, "bytes": 0}),
+        None => json!({"cells": 0, "bytes": 0, "tree_cells": 0, "tree_bytes": 0}),
     };
     let mut providers = Vec::new();
     for prov in ts::list_providers() {
@@ -353,9 +354,18 @@ fn tiles_download(core: &Core, req: &Request) -> Response {
         }
     }
     let mut building_blocks = 0usize;
-    if payload.get("buildings").is_some_and(truthy) {
-        if let Some(b) = &r.buildings {
+    let mut tree_blocks = 0usize;
+    let want_buildings = payload.get("buildings").is_some_and(truthy);
+    let want_trees = payload.get("trees").map_or(want_buildings, truthy);
+    if let Some(b) = &r.buildings {
+        if want_buildings {
             building_blocks = b.prefetch(
+                [bounds.0, bounds.1, bounds.2, bounds.3],
+                super::buildings::PREFETCH_MAX_BLOCKS as i64,
+            );
+        }
+        if want_trees {
+            tree_blocks = b.prefetch_trees(
                 [bounds.0, bounds.1, bounds.2, bounds.3],
                 super::buildings::PREFETCH_MAX_BLOCKS as i64,
             );
@@ -364,6 +374,7 @@ fn tiles_download(core: &Core, req: &Request) -> Response {
     Response::json(json!({
         "job_id": job_id, "name": name, "terrain_job_id": terrain_job,
         "terrain_source_job_id": chosen_job, "building_blocks": building_blocks,
+        "tree_blocks": tree_blocks,
     }))
 }
 
@@ -822,6 +833,29 @@ fn buildings_serve(core: &Core, req: &Request) -> Response {
         return buildings_body(EMPTY_BUILDINGS, false, true);
     };
     match service.lookup(z, x, y) {
+        (Some(payload), _) => buildings_body(&payload, true, true),
+        (None, coming) => buildings_body(
+            if coming {
+                PENDING_BUILDINGS
+            } else {
+                UNAVAILABLE_BUILDINGS
+            },
+            false,
+            false,
+        ),
+    }
+}
+
+/// The OSM trees of one grid cell as GeoJSON, served like buildings.
+fn trees_serve(core: &Core, req: &Request) -> Response {
+    let (z, x, y) = (parse_coord(req, "z"), parse_coord(req, "x"), parse_coord(req, "y"));
+    let r = res(core);
+    let service = r.as_ref().and_then(|r| r.buildings.as_ref());
+    let Some(service) = service.filter(|_| z == CELL_ZOOM && x >= 0 && y >= 0 && x < (1i64 << z) && y < (1i64 << z))
+    else {
+        return buildings_body(EMPTY_BUILDINGS, false, true);
+    };
+    match service.lookup_trees(z, x, y) {
         (Some(payload), _) => buildings_body(&payload, true, true),
         (None, coming) => buildings_body(
             if coming {

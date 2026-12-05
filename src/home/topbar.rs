@@ -364,8 +364,13 @@ pub fn blocks(state: &Value, units: &Units) -> Vec<Block> {
     };
     let pct = num(state, "battery_percent");
     let pct = if pct.is_nan() { 0.0 } else { pct };
+    let pct_known = crate::data::telemetry::battery_percent_known(state);
+    let voltage = num(state, "battery_voltage");
+    let voltage_known = !voltage.is_nan() && voltage > 0.0;
     let batt_tone = if !connected {
         Tone::Off
+    } else if !pct_known {
+        Tone::Plain
     } else if pct > 25.0 {
         Tone::Healthy
     } else if pct > 12.0 {
@@ -413,13 +418,15 @@ pub fn blocks(state: &Value, units: &Units) -> Vec<Block> {
         },
         Block {
             label: "Battery",
-            value: if connected {
-                format!("{} V", js_to_fixed(num(state, "battery_voltage"), 1))
+            value: if connected && voltage_known {
+                format!("{} V", js_to_fixed(voltage, 1))
             } else {
                 dash()
             },
-            sub: if connected {
+            sub: if connected && pct_known {
                 format!("{}%", crate::data::units::js_number(pct))
+            } else if connected {
+                dash()
             } else {
                 String::new()
             },
@@ -874,5 +881,17 @@ mod tests {
         assert!(b.iter().skip(3).take(2).all(|b| b.value == "—" && b.tone == Tone::Off));
         assert_eq!(b[5].value, "—");
         assert_eq!(b[5].sub, "m AMSL");
+    }
+
+    #[test]
+    fn unknown_battery_remaining_is_not_critical_zero_percent() {
+        let st = json!({
+            "connected": true, "battery_voltage": 25.2, "battery_percent": 0,
+            "battery_percent_fc": -1, "battery_source": "autopilot"
+        });
+        let b = blocks(&st, &Units::default());
+        assert_eq!(b[4].value, "25.2 V");
+        assert_eq!(b[4].sub, "—");
+        assert_eq!(b[4].tone, Tone::Plain);
     }
 }

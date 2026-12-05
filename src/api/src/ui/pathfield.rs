@@ -46,6 +46,8 @@ pub enum Mode<'a> {
     Folder,
     /// A file or a folder, as the person prefers.
     Either(Option<Filter<'a>>),
+    /// One or more existing files, or a folder.
+    FilesOrFolder(Option<Filter<'a>>),
     /// A file to write: its suggested name, optionally of a kind.
     #[allow(dead_code)]
     Save { name: &'a str, filter: Option<Filter<'a>> },
@@ -55,6 +57,7 @@ pub enum Mode<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     PickFile,
+    PickFiles,
     PickFolder,
     SaveFile,
 }
@@ -69,6 +72,10 @@ impl Mode<'_> {
                 (Action::PickFile, "Choose file\u{2026}"),
                 (Action::PickFolder, "Choose folder\u{2026}"),
             ],
+            Mode::FilesOrFolder(_) => vec![
+                (Action::PickFiles, "Choose files\u{2026}"),
+                (Action::PickFolder, "Choose folder\u{2026}"),
+            ],
             Mode::Save { .. } => vec![(Action::SaveFile, "Choose\u{2026}")],
         }
     }
@@ -76,7 +83,7 @@ impl Mode<'_> {
     /// The extension filter the file dialog gets; a folder has none.
     pub fn filter(&self) -> Option<Filter<'_>> {
         match self {
-            Mode::File(f) | Mode::Either(f) => *f,
+            Mode::File(f) | Mode::Either(f) | Mode::FilesOrFolder(f) => *f,
             Mode::Save { filter, .. } => *filter,
             Mode::Folder => None,
         }
@@ -87,6 +94,7 @@ impl Mode<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Picked {
     Chosen(PathBuf),
+    Many(Vec<PathBuf>),
     Cleared,
 }
 
@@ -95,6 +103,11 @@ impl Picked {
     pub fn text(&self) -> String {
         match self {
             Picked::Chosen(p) => p.to_string_lossy().into_owned(),
+            Picked::Many(paths) => paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("\n"),
             Picked::Cleared => String::new(),
         }
     }
@@ -234,7 +247,7 @@ impl<'a> PathField<'a> {
         let (text, color) = if value.trim().is_empty() {
             (crate::i18n::tr(self.placeholder).into_owned(), style::text_3())
         } else {
-            (value.clone(), style::text_1())
+            (display_value(value), style::text_1())
         };
         let shown = fit_middle(&text, inner.width(), |s| {
             style::galley_mono(ui, s, 12.0, color).size().x
@@ -265,8 +278,8 @@ impl<'a> PathField<'a> {
                     Some(a) => {
                         let start = filepicker::start_folder(value).or_else(|| filepicker::start_folder(self.opens_in));
                         if let Some(p) = run(*a, &self.mode, self.title, start.as_deref()) {
-                            *value = p.to_string_lossy().into_owned();
-                            out = Some(Picked::Chosen(p));
+                            *value = p.text();
+                            out = Some(p);
                         }
                     }
                     None => {
@@ -280,16 +293,43 @@ impl<'a> PathField<'a> {
     }
 }
 
-fn run(action: Action, mode: &Mode<'_>, title: &str, start: Option<&std::path::Path>) -> Option<PathBuf> {
+fn display_value(value: &str) -> String {
+    let lines: Vec<&str> = value.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() <= 1 {
+        return lines.first().copied().unwrap_or("").to_string();
+    }
+    let names = lines
+        .iter()
+        .map(|l| filepicker::file_name(std::path::Path::new(l)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    crate::i18n::tr_fmt(
+        "{n} files: {names}",
+        &[("n", &lines.len().to_string()), ("names", &names)],
+    )
+}
+
+fn run(action: Action, mode: &Mode<'_>, title: &str, start: Option<&std::path::Path>) -> Option<Picked> {
     match action {
-        Action::PickFile => filepicker::pick_file(title, mode.filter(), start),
-        Action::PickFolder => filepicker::pick_folder(title, start),
+        Action::PickFile => filepicker::pick_file(title, mode.filter(), start).map(Picked::Chosen),
+        Action::PickFiles => {
+            let mut paths = filepicker::pick_files(title, mode.filter(), start);
+            if paths.is_empty() {
+                None
+            } else if paths.len() == 1 {
+                Some(Picked::Chosen(paths.remove(0)))
+            } else {
+                paths.sort();
+                Some(Picked::Many(paths))
+            }
+        }
+        Action::PickFolder => filepicker::pick_folder(title, start).map(Picked::Chosen),
         Action::SaveFile => {
             let name = match mode {
                 Mode::Save { name, .. } => *name,
                 _ => "",
             };
-            filepicker::save_file(title, name, mode.filter(), start)
+            filepicker::save_file(title, name, mode.filter(), start).map(Picked::Chosen)
         }
     }
 }
@@ -378,6 +418,13 @@ mod tests {
                 (Action::PickFolder, "Choose folder\u{2026}")
             ]
         );
+        assert_eq!(
+            Mode::FilesOrFolder(None).actions(),
+            vec![
+                (Action::PickFiles, "Choose files\u{2026}"),
+                (Action::PickFolder, "Choose folder\u{2026}")
+            ]
+        );
         let save = Mode::Save {
             name: "a.params",
             filter: None,
@@ -389,6 +436,7 @@ mod tests {
     fn the_mode_decides_the_filter() {
         assert_eq!(Mode::File(Some(PNG)).filter(), Some(PNG));
         assert_eq!(Mode::Either(Some(PNG)).filter(), Some(PNG));
+        assert_eq!(Mode::FilesOrFolder(Some(PNG)).filter(), Some(PNG));
         assert_eq!(
             Mode::Save {
                 name: "x",

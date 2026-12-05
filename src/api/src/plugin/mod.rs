@@ -53,10 +53,14 @@ pub enum MapEvent {
     Drag(String, [f64; 2]),
     /// A dragged marker was let go over this point.
     DragEnd(String, [f64; 2]),
+    /// Delete or Backspace was pressed for a selected or hovered marker.
+    Delete(String),
     /// The click `pick_point` waited for.
     Picked([f64; 2]),
     /// Escape or a right click gave the pick up.
     PickCancelled,
+    /// Clicking empty map or pressing Escape cleared the selection.
+    Deselect,
 }
 
 /// One tool a plugin offers an AI client through Corvus' MCP server

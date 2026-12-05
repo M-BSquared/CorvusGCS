@@ -678,6 +678,7 @@ pub struct Store {
     beside: Option<BTreeMap<String, Local>>,
     list: Option<Pending<Answers>>,
     entries: Option<Answers>,
+    fetch_enabled: bool,
     have: BTreeMap<String, Installed>,
     /// What waits for its download, also across starts.
     wanted: Wanted,
@@ -708,6 +709,7 @@ impl Store {
             beside: None,
             list: None,
             entries: None,
+            fetch_enabled: true,
             have: BTreeMap::new(),
             job: None,
             waiting: VecDeque::new(),
@@ -717,6 +719,36 @@ impl Store {
             message: None,
             done: VecDeque::new(),
         }
+    }
+
+    /// Whether the release store may be fetched over the network.
+    pub fn fetch_enabled(&self) -> bool {
+        self.fetch_enabled
+    }
+
+    /// Switches release-server fetching on or off. When turned off, any pending
+    /// or cached remote release entries are dropped so pinned plugins stay as
+    /// they are; local folder offers remain visible.
+    pub fn set_fetch_enabled(&mut self, on: bool) {
+        if self.fetch_enabled == on {
+            return;
+        }
+        self.fetch_enabled = on;
+        if on {
+            self.entries = None;
+        } else {
+            self.list = None;
+            self.entries = if self.beside.is_some() {
+                Some(Answers::new())
+            } else {
+                None
+            };
+        }
+    }
+
+    /// Number of installed plugins that have an eligible update on offer.
+    pub fn updates_available(&self) -> usize {
+        self.rows().into_iter().filter(Row::update_available).count()
     }
 
     /// Where the plugins are installed.
@@ -743,7 +775,7 @@ impl Store {
                 .copied()
                 .collect();
             match &self.source {
-                Some(src) if !wanted.is_empty() => {
+                Some(src) if self.fetch_enabled && !wanted.is_empty() => {
                     let src = src.clone();
                     self.list = Some(Pending::spawn(ctx, move || fetch_all(&src, &wanted)));
                 }
@@ -1521,5 +1553,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn offline_freeze_skips_remote_fetch_and_clears_update_count() {
+        let ctx = egui::Context::default();
+        let pkg = module(&manifest("3.0.0", NOW, &["telemetry.rates"]));
+        let url = serve(release(&[pkg], None));
+        let mut src = source(url, "freeze");
+        src.sandbox = Some(testlib::sandbox());
+        // Pre-install an older version (2.0.0) on disk.
+        let older = src.dir.parent().unwrap().join("old.corvus-plugin");
+        std::fs::write(&older, module(&manifest("2.0.0", NOW, &["telemetry.rates"]))).unwrap();
+        install_file(&src, &older).unwrap();
+
+        let mut store = Store::with_source(Some(src.clone()));
+        store.set_fetch_enabled(false);
+        assert!(!store.fetch_enabled());
+        store.want(&ctx);
+        until(&mut store, &ctx, "offline scan", |s| !s.busy());
+        assert_eq!(store.updates_available(), 0);
+        assert!(store.rows()[0].installed.is_some());
+        assert!(store.rows()[0].offer.is_none());
+
+        store.set_fetch_enabled(true);
+        store.want(&ctx);
+        until(&mut store, &ctx, "online fetch", |s| !s.busy());
+        assert_eq!(store.updates_available(), 1);
+
+        store.set_fetch_enabled(false);
+        assert_eq!(store.updates_available(), 0);
+        clean(&src);
     }
 }

@@ -556,6 +556,9 @@ fn coerce_updates(raw: &Value) -> Option<Map> {
     if let Some(b) = json::bool_of(raw, "check") {
         out.insert("check".into(), b.into());
     }
+    if let Some(b) = json::bool_of(raw, "plugins") {
+        out.insert("plugins".into(), b.into());
+    }
     if let Some(s) = raw
         .get("skipped")
         .and_then(Value::as_str)
@@ -610,7 +613,14 @@ fn coerce_block(key: &str, raw: &Value, coercers: &Coercers) -> Option<Map> {
         "theme" => strings_of(raw, &["name", "accent"]),
         "map" => strings_of(
             raw,
-            &["base_layer", "provider", "three_d", "three_d_detail", "terrain_source"],
+            &[
+                "base_layer",
+                "provider",
+                "three_d",
+                "three_d_detail",
+                "three_d_trees",
+                "terrain_source",
+            ],
         ),
         "map_tokens" => coerce_map_tokens(raw),
         "branding" => strings_of(raw, &["logo"]),

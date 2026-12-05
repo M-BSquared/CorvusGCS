@@ -433,6 +433,10 @@ fn a_download_runs_records_its_region_and_the_region_is_renamed_and_removed() {
     assert!(b["terrain_job_id"].is_string());
     assert!(b["terrain_source_job_id"].is_null());
     assert!(b["building_blocks"].as_u64().unwrap() > 0);
+    assert!(b["tree_blocks"].as_u64().unwrap() > 0);
+    let (_, src_info) = call(&core, "GET", "/api/tiles/sources", json!({}));
+    assert!(src_info["buildings"]["cells"].is_number());
+    assert!(src_info["buildings"]["tree_cells"].is_number());
     let job = b["job_id"].as_str().unwrap().to_string();
     let done = poll_job(&core, &job);
     assert_eq!(done["state"], "done");

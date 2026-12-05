@@ -55,6 +55,8 @@ pub struct Effects {
     pub flight_bar_shrink: bool,
     pub notification_marks: bool,
     pub takeoff_land_split: bool,
+    pub updates_check: bool,
+    pub plugin_updates: bool,
     pub track: crate::map::TrackLook,
     /// The top bar blocks switched off, by caption.
     pub topbar_hidden: Vec<&'static str>,
@@ -89,6 +91,8 @@ impl Effects {
             flight_bar_shrink: model::flag(cfg, "ui", "flight_bar_shrink", false),
             notification_marks: model::flag(cfg, "ui", "notification_marks", false),
             takeoff_land_split: model::flag(cfg, "ui", "takeoff_land_split", false),
+            updates_check: model::flag(cfg, "updates", "check", true),
+            plugin_updates: model::flag(cfg, "updates", "plugins", true),
             track: crate::map::TrackLook {
                 earlier: model::flag(cfg, "ui", "track_earlier_flights", true),
                 rainbow: model::flag(cfg, "ui", "track_rainbow", false),
@@ -518,9 +522,13 @@ impl SettingsPage {
             return;
         }
         // The pills carry no label strings the cards read back: a pill is its
-        // index, and the update dot sits on About.
+        // index, and an update dot sits on About or Plugins.
         let items: Vec<(&str, &'static str)> = TABS.iter().map(|t| (t.1, t.2)).collect();
-        let dots: Vec<bool> = TABS.iter().map(|t| t.0 == "about" && self.update_available()).collect();
+        let plugin_updates = plugins.store.updates_available() > 0;
+        let dots: Vec<bool> = TABS
+            .iter()
+            .map(|t| (t.0 == "about" && self.update_available()) || (t.0 == "plugins" && plugin_updates))
+            .collect();
         f.y -= 12.0;
         if let Some(i) = form::pills(ui, f, &items, self.tab, &dots) {
             if i != self.tab {
