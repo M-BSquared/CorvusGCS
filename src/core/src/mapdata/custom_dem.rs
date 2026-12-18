@@ -44,6 +44,9 @@ pub const PROVISIONAL_TTL_S: f64 = 30.0;
 pub const PROVISIONAL_CACHE_SIZE: usize = 96;
 pub const MIN_MAXZOOM: i64 = 10;
 pub const MAX_MAXZOOM: i64 = 18;
+/// Metres over which the tile server fades a model into the default
+/// elevation inside its edge (`CustomDemStore::with_edge_feather`).
+pub const EDGE_FEATHER_M: f64 = 40.0;
 const EARTH_PX_M: f64 = 156543.03392804097;
 
 pub const SURFACE_STEP_M: f64 = 2.0;
@@ -361,6 +364,9 @@ pub struct CustomDemStore {
     root: PathBuf,
     inner: Mutex<Inner>,
     closed: AtomicBool,
+    /// Metres over which a model fades into the default elevation around it
+    /// (`with_edge_feather`); 0 cuts it off at its edge.
+    feather_m: f64,
 }
 
 fn summarise(meta: &mut Value) {
@@ -474,9 +480,19 @@ impl CustomDemStore {
                 provisional: Lru::new(PROVISIONAL_CACHE_SIZE),
             }),
             closed: AtomicBool::new(false),
+            feather_m: 0.0,
         };
         store.load_all();
         store
+    }
+
+    /// The store, with each model faded into the default elevation over
+    /// `metres` inside its edge (and around a hole in its data), so a model
+    /// that ends, or sits a few metres off the default, shows no step where
+    /// it does. Only a tile that has the default elevation under it fades.
+    pub fn with_edge_feather(mut self, metres: f64) -> CustomDemStore {
+        self.feather_m = if metres.is_finite() { metres.max(0.0) } else { 0.0 };
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -872,7 +888,10 @@ impl CustomDemStore {
             if guard.is_empty() || guard[0].levels.is_empty() {
                 return None;
             }
-            render_tile(&guard, z, x, y, base_values.as_deref())
+            match base_values.as_deref() {
+                Some(b) if self.feather_m > 0.0 => (render_tile_feathered(&guard, z, x, y, b, self.feather_m), true),
+                b => render_tile(&guard, z, x, y, b),
+            }
         };
         let blob = encode_heights(TILE_SIZE, &values, ENCODING)?;
         let complete = base_values.is_some() || filled;
@@ -943,6 +962,7 @@ pub fn render_tile(grids: &[LoadedGrid], z: i64, x: i64, y: i64, base: Option<&[
             z,
             ox,
             oy,
+            size,
             steps,
             (c_lo, c_hi, r_lo, r_hi),
             &mut out,
@@ -960,6 +980,7 @@ pub fn render_tile(grids: &[LoadedGrid], z: i64, x: i64, y: i64, base: Option<&[
                 z,
                 ox,
                 oy,
+                size,
                 steps,
                 (0, size as i64 - 1, 0, size as i64 - 1),
                 &mut out,
@@ -974,6 +995,136 @@ pub fn render_tile(grids: &[LoadedGrid], z: i64, x: i64, y: i64, base: Option<&[
         }
     }
     (out, filled)
+}
+
+/// Pixels a model's fade reaches at most, so a tile at the deepest zooms
+/// costs a bounded amount of work (96 pixels is 38 m at zoom 18 at 48°).
+pub const MAX_FEATHER_PX: usize = 96;
+
+/// Heights for every pixel of a tile, faded from `base` at the model's edge
+/// to the model over `feather_m` metres inward: the weight of the model is
+/// a smoothstep of the distance to the nearest pixel no grid covers. That
+/// distance is measured over the tile and a margin as wide as the fade, so
+/// two neighbouring tiles see the same edge and meet without a seam, and
+/// grids that touch are one surface with no fade between them.
+pub fn render_tile_feathered(grids: &[LoadedGrid], z: i64, x: i64, y: i64, base: &[f64], feather_m: f64) -> Vec<f64> {
+    let size = TILE_SIZE;
+    if base.len() != size * size {
+        return render_tile(grids, z, x, y, None).0;
+    }
+    let centre_lat = tile_lonlat(
+        z,
+        (x * size as i64) as f64 + size as f64 / 2.0,
+        (y * size as i64) as f64 + size as f64 / 2.0,
+    )
+    .1;
+    let ground = EARTH_PX_M * centre_lat.to_radians().cos().max(0.05) / (1i64 << z) as f64;
+    let ramp = (feather_m / ground).clamp(1.0, MAX_FEATHER_PX as f64);
+    // The margin is a multiple of half a lattice step, so the window is a
+    // whole number of steps and its lattice points are the tile's.
+    let half = LATTICE_STEP / 2;
+    let pad = (ramp.ceil() as usize).div_ceil(half) * half;
+    let win = size + 2 * pad;
+    let (ox, oy) = (x * size as i64 - pad as i64, y * size as i64 - pad as i64);
+    let mut model = vec![f64::NAN; win * win];
+    let mut covered = vec![false; win * win];
+    for grid in grids {
+        let [w, s, e, n] = grid.bounds;
+        let (px0, py0) = lonlat_pixel(z, w, n);
+        let (px1, py1) = lonlat_pixel(z, e, s);
+        let last = win as i64 - 1;
+        let c_lo = 0.max((px0 - ox as f64).floor() as i64 - 1);
+        let c_hi = last.min((px1 - ox as f64).ceil() as i64 + 1);
+        let r_lo = 0.max((py0 - oy as f64).floor() as i64 - 1);
+        let r_hi = last.min((py1 - oy as f64).ceil() as i64 + 1);
+        if c_lo > c_hi || r_lo > r_hi {
+            continue;
+        }
+        let level = grid.pick_level(ground);
+        sample(
+            grid,
+            level,
+            z,
+            ox,
+            oy,
+            win,
+            win / LATTICE_STEP,
+            (c_lo, c_hi, r_lo, r_hi),
+            &mut model,
+            &mut covered,
+            false,
+        );
+    }
+    let dist = edge_distance(&covered, win, ramp as f32);
+    let mut out = base.to_vec();
+    for j in 0..size {
+        for i in 0..size {
+            let at = (j + pad) * win + i + pad;
+            let m = model[at];
+            if !covered[at] || m.is_nan() {
+                continue;
+            }
+            let t = (f64::from(dist[at]) / ramp).clamp(0.0, 1.0);
+            let wgt = t * t * (3.0 - 2.0 * t);
+            let b = &mut out[j * size + i];
+            *b += (m - *b) * wgt;
+        }
+    }
+    out
+}
+
+/// Pixels from each covered pixel to the nearest one that is not, up to
+/// `cap` (two pass chamfer, 1 and √2). Past the window's border is taken as
+/// covered: a tile pixel is at least `cap` inside it, so what lies beyond
+/// cannot be nearer than the cap.
+fn edge_distance(covered: &[bool], win: usize, cap: f32) -> Vec<f32> {
+    let diag = std::f32::consts::SQRT_2;
+    let mut d: Vec<f32> = covered.iter().map(|c| if *c { cap } else { 0.0 }).collect();
+    for j in 0..win {
+        for i in 0..win {
+            let at = j * win + i;
+            let mut v = d[at];
+            if v == 0.0 {
+                continue;
+            }
+            if i > 0 {
+                v = v.min(d[at - 1] + 1.0);
+            }
+            if j > 0 {
+                v = v.min(d[at - win] + 1.0);
+                if i > 0 {
+                    v = v.min(d[at - win - 1] + diag);
+                }
+                if i + 1 < win {
+                    v = v.min(d[at - win + 1] + diag);
+                }
+            }
+            d[at] = v;
+        }
+    }
+    for j in (0..win).rev() {
+        for i in (0..win).rev() {
+            let at = j * win + i;
+            let mut v = d[at];
+            if v == 0.0 {
+                continue;
+            }
+            if i + 1 < win {
+                v = v.min(d[at + 1] + 1.0);
+            }
+            if j + 1 < win {
+                v = v.min(d[at + win] + 1.0);
+                if i + 1 < win {
+                    v = v.min(d[at + win + 1] + diag);
+                }
+                if i > 0 {
+                    v = v.min(d[at + win - 1] + diag);
+                }
+            }
+            d[at] = v;
+        }
+    }
+    d
 }
 
 fn nearest_grid(grids: &[LoadedGrid], z: i64, ox: i64, oy: i64) -> Option<&LoadedGrid> {
@@ -1004,6 +1155,7 @@ fn sample(
     z: i64,
     ox: i64,
     oy: i64,
+    win: usize,
     steps: usize,
     window: (i64, i64, i64, i64),
     out: &mut [f64],
@@ -1032,7 +1184,7 @@ fn sample(
     let (last_c, last_r) = (width - 1, height - 1);
     let (lo_c, hi_c) = (-0.5, width as f64 - 0.5);
     let (lo_r, hi_r) = (-0.5, height as f64 - 0.5);
-    let size = TILE_SIZE;
+    let size = win;
     let inv = 1.0 / step as f64;
     for j in r_lo..=r_hi {
         let v = (j as f64 + 0.5) * inv;

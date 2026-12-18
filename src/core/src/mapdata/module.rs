@@ -225,7 +225,7 @@ impl Module for MapDataModule {
         let custom_dem = {
             let root = cache_dir.join("custom-dem");
             match std::fs::create_dir_all(&root) {
-                Ok(()) => Some(CustomDemStore::new(root)),
+                Ok(()) => Some(CustomDemStore::new(root).with_edge_feather(super::custom_dem::EDGE_FEATHER_M)),
                 Err(e) => {
                     eprintln!("corvus: custom elevation store init failed: {e}");
                     None

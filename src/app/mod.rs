@@ -645,8 +645,10 @@ impl App {
                 );
                 self.scene_map = main.size();
                 if self.page != Page::Mission {
+                    self.map.stop_preview(ui.ctx());
                     self.map.planner = false;
                     self.map.bottom_lift = 0.0;
+                    self.map.top_lift = 0.0;
                     self.rail.planner = false;
                 }
                 if self.page == Page::Home {
@@ -655,6 +657,7 @@ impl App {
                     self.map.measure.units = self.units;
                     self.mission.observe(&state);
                     self.map.flown = self.mission.flown_route();
+                    self.map.top_lift = self.flight.bar_bottom;
                     self.map.show(&mut map_ui, &state);
                     self.hud.show(
                         &mut map_ui,

@@ -138,7 +138,7 @@ const COMPASS: Sw = ui_sw(
     "On, the compass rose turns and the needle always points to the top, so the top of the dial is where the aircraft is heading. Off (the default), north stays up and the needle turns inside the rose, the same way the map is drawn.",
 );
 
-pub(super) const TRACK: [Sw; 4] = [
+pub(super) const TRACK: [Sw; 5] = [
     ui_sw(
         "track_earlier_flights",
         true,
@@ -161,7 +161,13 @@ pub(super) const TRACK: [Sw; 4] = [
         "track_in_air",
         true,
         "Track in the air in 3D",
-        "On (the default): in 3D the track is also drawn as a thin line at the height it was flown, above the track on the ground. Off: only the track on the ground.",
+        "On (the default): in 3D the track is drawn at the height it was flown, with its shadow on the ground below. Off: only the track on the ground.",
+    ),
+    ui_sw(
+        "track_speed_colors",
+        true,
+        "Colour the last flight by speed",
+        "On (the default): once the aircraft is disarmed, the track of the last flight is drawn from green where it flew slowest to red where it flew fastest. Point at the track to read the speed and height there. Off: it keeps the aircraft's colour.",
     ),
 ];
 

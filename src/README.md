@@ -62,6 +62,7 @@ CORVUS_GUI_PICK=~/card cargo run                      # development builds: a pl
 CORVUS_GUI_CLICK="178,472;400,200;enter" cargo run    # several presses, half a second apart; enter is the key, a leading r is a right click ("r600,400"), a leading d a double click ("d452,411")
 CORVUS_GUI_3D=11.5,47.4,13,200,82 cargo run             # open the 3D map, here: lng,lat,zoom[,bearing[,pitch]]; 1 alone keeps the view
 CORVUS_GUI_3D_PANEL=1 CORVUS_GUI_3D=1 cargo run         # with the 3D panel (buildings, elevation models) open
+CORVUS_GUI_FLY=chase cargo run                          # open the onboard view (chase, cockpit, or pip for the small window)
 CORVUS_GUI_SCENE=file.json cargo run                     # a picture's staging: the frame, steps at their times (src/app/scene.rs, made by src/scene)
 CORVUS_GUI_SOAK=1 cargo run --release                   # the window drives itself: pages, map, 3D, language (src/app/soak.rs)
 ```
@@ -673,12 +674,31 @@ on the CPU and stay on the GPU; a frame is uniforms and draw calls.
   tiles, so they need no reader here.
 - **Cracks.** Neighbouring leaves can come from different levels or models,
   so their edges do not meet. Each leaf hangs a skirt below its edges.
+- **No jumps.** Nothing on the ground changes from one frame to the next.
+  A leaf made again (finer elevation, a surface model taken down under trees
+  and buildings) and a leaf made where the level of detail changed ease in
+  over 450 ms from the shape the screen showed the frame before: its own old
+  mesh, an ancestor up to three levels up, or its four children
+  (`shape_shown`, `gpu::Morph`, a per vertex delta the vertex shader fades
+  out). Only a mesh drawn last frame counts as that shape. A cell of
+  buildings or trees made again on new ground eases the same way
+  (`eased_from`). A finer image fades in over the coarser one in 300 ms
+  (`gpu::fade`). A leaf without a mesh yet is drawn by its children or its
+  parent, and a mesh waiting for the upload budget by the one it replaced.
+  The view keeps asking for frames only while something eases
+  (`gpu::easing`).
+- **Edge of an own model.** The backend blends an own model into the default
+  terrain over 40 m inside its edge and around each hole in it
+  (`custom_dem::render_tile_feathered`, a distance transform over the tile
+  and a margin, so neighbouring tiles meet), so the edge is a slope and not a
+  wall. On a surface model a building stands on the street beside it and the
+  model is taken down under it (`buildings::footings`).
 - **Budgets.** Per frame at most 40 leaf meshes are built (nearest first), 64
   meshes and 16 textures (5 ms) uploaded; what does not fit waits for the next
   frame and the view asks for it. A leaf whose own image is not on the GPU yet
   draws its nearest ancestor's (`Item::fallback`), so a tile arriving does not
   blink. Tiles are asked for from the far leaves to the near ones because the
-  cache serves the last asked first. The GPU holds at most 1600 meshes and 480
+  cache serves the last asked first. The GPU holds at most 900 meshes and 320
   textures (`gpu::Pool`, longest unused go first); the track ribbons follow the
   camera and are made, drawn and freed in one paint (`Item::transient`).
 - **On the ground.** Reading the ground is what costs, so it is done once: a
@@ -707,6 +727,29 @@ on the CPU and stay on the GPU; a frame is uniforms and draw calls.
 - **Camera.** The wheel zooms to the pointer, tilt stops at 60 degrees as
   MapLibre's does, the camera is kept 8 m above the ground under it by lowering
   the tilt, and two fingers pinch, twist and tilt.
+- **Onboard view** (`map3d/fly.rs`, `map/flight.rs`). The eye on the map rail
+  flies the 3D camera with the aircraft: Cockpit sits on it, Chase 12 m behind
+  and above (the wheel changes that). Only the heading turns the picture; the
+  horizon stays level and the model (multicopter, fixed wing or VTOL in the
+  vehicle colour) shows roll and pitch. Reports are carried on at their speed
+  for at most 0.5 s and eased, a jump over 150 m snaps. A drag looks around and
+  springs back. The tiles follow the distance from the eye up to the sight (1
+  to 8 km, 3 by default), past which the ground fades into a haze. The readouts
+  give the height above the elevation model, the AMSL height and the ground
+  speed, and a red pill names an obstacle (surface model, buildings, trees)
+  closer than the warning distance (10 m by default) along the course. Sight and
+  warning are in the 3D panel and kept in the config's `map` (`fly_sight`,
+  `fly_warning`). The same view runs in a small window over the map, a second
+  `Map3d`. On the Mission page "Preview flight" flies the plan from home at its
+  speeds, with play, pause, 1x to 10x and a slider. The small window is a
+  second `Map3d` made with `Map3d::sharing`: it reads the main view's tile
+  caches and texture ids and fetches nothing of its own, so a tile is fetched,
+  held and uploaded once. The tile caches (`TileCache::begin_pass`), the GPU
+  pools and the texture ids keep what any view drew in this egui pass or the
+  last (the caches up to twice their bounds), and the GPU's upload budget is
+  one per pass: two views over more ground than the caches hold evicted each
+  other's tiles every frame before, and the map flickered. The GPU's objects
+  are let go of only once no view draws (`gpu::release_if_requested`).
 - **Hills and markers.** Ground and track are depth tested. Screen markers
   (home, vehicle, other vehicles, plugin markers and text) and the pieces of the
   geofence outline are hidden by a ray test against the elevation (`line_blocked`).
@@ -808,8 +851,8 @@ The interface is used in the field, so it must not crash, hang or grow.
   toast memories forgotten after their repeat window), the translation cache
   and miss set, tracks (20000 points), the HTTP client (16 KB per head line,
   200 headers, 256 MB per body, 16 MB per SSE line or event, write timeouts),
-  the 3D map (at most 480 GPU textures and 2400 meshes, the least recently
-  drawn go first, and 160 MB of decoded imagery and 48 MB of decoded elevation
+  the 3D map (at most 320 GPU textures and 900 meshes, the least recently
+  drawn go first, at most 900 leaf meshes on the CPU, and 96 MB of decoded imagery and 48 MB of decoded elevation
   on the CPU side, counted in bytes so a source with larger tiles is held too), `data::intern` (256 texts). A test holds each bound.
 - **Soak.** `corvus-build soak` starts the interface in a sandbox home (never
   the operator's own `~/.corvus`) with `CORVUS_GUI_SOAK=1`, its built in

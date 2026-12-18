@@ -296,6 +296,13 @@ Nothing open: every setup route answers, and the frozen fixtures (`src/core/test
     switches.
   * 3D on Linux, Windows and a second screen with another pixel density
     (listed above as well).
+  * The 3D eases in motion: finer elevation and a change of the level of
+    detail easing from the shape shown, buildings and trees easing with the
+    ground, a finer image fading in. Held by tests and seen in still pictures
+    only; look at a slope while zooming in over an own surface model.
+* P2 Onboard view: play a log or a stored track back in it (the replay half of
+  what the operator asked for; live and the mission preview are built). Not
+  seen against a SITL the operator runs, nor with a fixed wing or VTOL.
 * P2 `gilrs` is in (`control/gamepad.rs`): the Linux build host needs
   `libudev-dev` (the CI jobs install it), the machine `libudev1`. Check the
   first CI run of the AppImage and the `.deb`, and a real pad on each system.

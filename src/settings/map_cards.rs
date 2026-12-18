@@ -18,7 +18,10 @@ use crate::ui::style::{self, Weight};
 
 const MAP_RATE_HINT: &str = "How many times a second the aircraft on the map move, in 3D with their height line and shadow. 30 Hz needs about a third less CPU in 3D, which a laptop on battery notices. 60 Hz (the default) moves them more smoothly. The flight instruments and moving the map by hand always run at the display's full rate.";
 
-const DEM_NOTE: &str = "Your own surface or terrain model as GeoTIFF, XYZ text or ESRI ASCII grid. Several files load into one model. Corvus stores and serves it on this computer, so it works offline. Choose it in the 3D view under Elevation; around your data the free elevation fills in.";
+const TRACK_WIDTH_HINT: &str =
+    "How wide the flown track is drawn in the 3D view. It keeps this width on the screen however far away it is.";
+
+const DEM_NOTE:&str = "Your own surface or terrain model as GeoTIFF, XYZ text or ESRI ASCII grid. Several files load into one model. Corvus stores and serves it on this computer, so it works offline. Choose it in the 3D view under Elevation; around your data the free elevation fills in.";
 
 const DEM_ACCEPT: [&str; 6] = ["tif", "tiff", "txt", "xyz", "asc", "csv"];
 
@@ -46,6 +49,21 @@ impl SettingsPage {
                     if let Some(v) = form::switch(ui, f, ("sw", r.key), r.label, r.hint, on) {
                         self.write(ui.ctx(), model::patch("ui", r.key, json!(v)), true);
                     }
+                }
+                let width = model::track_width(&self.cfg);
+                let opts = [
+                    Card::new("thin", "Thin", "Keeps the map clear"),
+                    Card::new("normal", "Normal", "The default"),
+                    Card::new("wide", "Wide", "Easy to see from far away"),
+                ];
+                let mut picked = None;
+                form::field(ui, f, "Track width in 3D", "", TRACK_WIDTH_HINT, |ui, x, y, w| {
+                    let mut inner = Form::new(x, y, w);
+                    picked = form::option_cards(ui, &mut inner, "trackwidth", &opts, width, 3);
+                    inner.y - y
+                });
+                if let Some(w) = picked {
+                    self.write(ui.ctx(), model::patch("ui", "track_width", json!(w)), true);
                 }
             });
             form::card(ui, f, "Map tools", |ui, f| {

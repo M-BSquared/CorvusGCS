@@ -207,6 +207,7 @@ mod tests {
             bearing: 0.0,
             size: (1000.0, 700.0),
             ground: 500.0,
+            fly: None,
         }
     }
 

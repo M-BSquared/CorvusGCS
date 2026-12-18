@@ -32,9 +32,11 @@ pub fn default_path() -> Option<PathBuf> {
 
 fn point(p: &Point) -> Value {
     let r7 = |v: f64| (v * 1e7).round() / 1e7;
-    match p.alt {
-        Some(a) => json!([r7(p.lng), r7(p.lat), (a * 10.0).round() / 10.0]),
-        None => json!([r7(p.lng), r7(p.lat)]),
+    let alt = p.alt.map(|a| (a * 10.0).round() / 10.0);
+    match (alt, p.speed) {
+        (alt, Some(s)) => json!([r7(p.lng), r7(p.lat), alt, (s * 100.0).round() / 100.0]),
+        (Some(a), None) => json!([r7(p.lng), r7(p.lat), a]),
+        (None, None) => json!([r7(p.lng), r7(p.lat)]),
     }
 }
 
@@ -57,6 +59,7 @@ fn read_flight(v: &Value) -> Vec<Point> {
                         lng,
                         lat,
                         alt: p.get(2).and_then(Value::as_f64),
+                        speed: p.get(3).and_then(Value::as_f64).filter(|s| s.is_finite() && *s >= 0.0),
                     })
                 })
                 .collect()
@@ -151,6 +154,7 @@ mod tests {
                 lng: 11.64 + i as f64 * 1e-4,
                 lat: 48.07,
                 alt: (i % 2 == 0).then_some(12.34),
+                speed: (i % 3 == 0).then_some(7.256),
             })
             .collect()
     }
@@ -166,6 +170,9 @@ mod tests {
         assert_eq!(back.main.1.len(), 1);
         assert_eq!(back.main.0[0].alt, Some(12.3));
         assert_eq!(back.main.0[1].alt, None);
+        assert_eq!(back.main.0[0].speed, Some(7.26));
+        assert_eq!(back.main.0[1].speed, None);
+        assert_eq!((back.main.0[3].alt, back.main.0[3].speed), (None, Some(7.26)));
         assert!((back.main.0[2].lng - 11.6402).abs() < 1e-9);
         assert_eq!(back.fleet["link-2:1"].0.len(), 4);
     }
@@ -181,6 +188,13 @@ mod tests {
         let mut fleet = BTreeMap::new();
         fleet.insert("a".to_string(), (line(1), vec![]));
         assert_eq!(encode(&(vec![], vec![]), &fleet), None);
+    }
+
+    #[test]
+    fn a_file_from_before_speeds_were_kept_still_reads() {
+        let s = decode(r#"{"v":1,"main":{"current":[[11.6,48.1,5.0],[11.7,48.1]],"past":[]}}"#);
+        assert_eq!(s.main.0.len(), 2);
+        assert_eq!((s.main.0[0].alt, s.main.0[0].speed), (Some(5.0), None));
     }
 
     #[test]

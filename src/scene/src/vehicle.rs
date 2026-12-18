@@ -109,6 +109,8 @@ struct Sim {
     items: Vec<Vec<(String, Wv)>>,
     shell: Option<String>,
     file: Option<Vec<u8>>,
+    /// The flight has landed at its end and the aircraft disarmed itself.
+    ended: bool,
 }
 
 fn int(v: i64) -> Wv {
@@ -201,6 +203,7 @@ impl Sim {
             items: Vec::new(),
             shell: None,
             file: None,
+            ended: false,
         }
     }
 
@@ -293,6 +296,12 @@ impl Sim {
     // ---- telemetry --------------------------------------------------------
 
     fn heartbeat(&mut self) {
+        if self.o.armed && !self.ended && self.o.model.sample(self.t()).touched_down {
+            self.ended = true;
+            self.o.armed = false;
+            self.say(6, "Landing detected");
+            self.say(6, "Disarmed");
+        }
         let armed = if self.o.armed { 128 } else { 0 };
         self.send(
             &msg("HEARTBEAT")

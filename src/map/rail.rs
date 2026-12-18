@@ -43,6 +43,8 @@ pub enum Item {
     Layers,
     Regions,
     ThreeD,
+    /// The flight view: the 3D map from the aircraft or behind it.
+    Flight,
     Measure,
     /// The camera windows; there once a camera is set up.
     Camera,
@@ -58,6 +60,7 @@ impl Item {
             Item::Layers => ("layers", "Map layers"),
             Item::Regions => ("frame", "Show downloaded areas"),
             Item::ThreeD => ("box", "3D mode"),
+            Item::Flight => ("eye", "Onboard view: the 3D map from the aircraft"),
             Item::Measure => ("ruler", "Measure a distance (click two points)"),
             Item::Camera => ("video", "Camera windows (set up under Setup, Video)"),
             Item::Divider => ("", ""),
@@ -75,6 +78,7 @@ impl Item {
                 | Item::Regions
                 | Item::Measure
                 | Item::ThreeD
+                | Item::Flight
                 | Item::Camera
         )
     }
@@ -111,6 +115,7 @@ fn items_all(measure: bool, planner: bool, camera: bool) -> Vec<Item> {
         Item::Layers,
         Item::Regions,
         Item::ThreeD,
+        Item::Flight,
     ];
     if measure {
         v.push(Item::Measure);
@@ -215,7 +220,8 @@ impl MapRail {
                 || (item == Item::Layers && self.layers_open)
                 || (item == Item::Regions && map.regions_visible)
                 || (item == Item::Measure && map.measure.active)
-                || (item == Item::ThreeD && map.three_d())
+                || (item == Item::ThreeD && map.three_d() && !map.fly_mode().flies())
+                || (item == Item::Flight && (map.fly_mode().flies() || map.pip_on))
                 || (item == Item::Camera && !self.open_cameras.is_empty());
             let (fill, color) = if active {
                 (style::accent_dark(), style::text_1())
@@ -244,8 +250,21 @@ impl MapRail {
                     Item::Center => map.recenter(state),
                     Item::Layers => self.layers_open = !self.layers_open,
                     Item::ThreeD => {
-                        let on = !map.three_d();
-                        map.tilt_three_d(on);
+                        if map.fly_mode().flies() {
+                            map.set_fly_mode(ui.ctx(), crate::map3d::fly::Mode::Map);
+                        } else {
+                            let on = !map.three_d();
+                            map.tilt_three_d(on);
+                        }
+                    }
+                    Item::Flight => {
+                        if map.fly_mode().flies() {
+                            map.set_fly_mode(ui.ctx(), crate::map3d::fly::Mode::Map);
+                        } else if map.pip_on {
+                            map.set_pip(false);
+                        } else {
+                            map.set_fly_mode(ui.ctx(), crate::map3d::fly::Mode::Chase);
+                        }
                     }
                     Item::Measure => {
                         let on = !map.measure.active;
@@ -451,8 +470,8 @@ mod tests {
 
     #[test]
     fn the_rail_as_map_js_builds_it() {
-        assert_eq!(items(true, false, false).len(), 8);
-        assert_eq!(*items(false, false, false).last().unwrap(), Item::ThreeD);
+        assert_eq!(items(true, false, false).len(), 9);
+        assert_eq!(*items(false, false, false).last().unwrap(), Item::Flight);
         assert_eq!(items(true, false, false)[3], Item::Divider);
         assert_eq!(
             items(true, true, false),
@@ -468,6 +487,7 @@ mod tests {
             "the planner's rail (mission.js MAP_CONTROLS)"
         );
         assert!(Item::Layers.works() && Item::Regions.works() && Item::Measure.works() && Item::ThreeD.works());
+        assert!(Item::Flight.works());
     }
 
     #[test]

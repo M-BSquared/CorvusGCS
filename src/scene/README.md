@@ -26,6 +26,10 @@ cargo run -p corvus_scene -- run map --set theme=blue
 * `--set key=value` changes a field for this run (a number, `true`, a list or an
   object as JSON, or a word), for example `--set airframe=hexa_x`,
   `--set path=figure_eight`, `--set 'path_options={"alt": 70}'`.
+  `path_options` also takes `speeds` (speeds spread along the path, eased from
+  one to the next), `once` (a round flown a single time, from where it passes
+  home) and `land` (down and disarmed at the end, so the flight is over):
+  `speed_track` uses all three to colour the track by speed.
 
 A run builds the program and its plugins first. The window opens on the screen;
 leave it alone until it closes.

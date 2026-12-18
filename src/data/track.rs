@@ -9,13 +9,14 @@
 //! the curved stretches filled in by a Hermite curve, the way it is drawn
 //! there, and earlier flights stay as history until a new arm closes one.
 
-/// One track point: longitude, latitude and the height above home, which
-/// rides along for a future 3D view.
+/// One track point: longitude, latitude, the height above home and the
+/// speed over ground in m/s, which colours the track once the flight is over.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
     pub lng: f64,
     pub lat: f64,
     pub alt: Option<f64>,
+    pub speed: Option<f64>,
 }
 
 const TRACK_JITTER_M: f64 = 0.3;
@@ -27,6 +28,11 @@ const TRACK_TOLERANCE_M: f64 = 0.25;
 const TRACK_WINDOW_MAX: usize = 400;
 const TRACK_MAX_POINTS: usize = 20000;
 const TRACK_SMOOTH_STEP_M: f64 = 1.5;
+/// A sample whose speed strays this far from the straight change between
+/// the ends of its leg makes a vertex, so a straight leg flown slow, fast,
+/// slow keeps the colours of its speed: 1 m/s, or a share of the speed.
+const TRACK_SPEED_TOL_MS: f64 = 1.0;
+const TRACK_SPEED_TOL_SHARE: f64 = 0.15;
 const TRACK_SMOOTH_MAX_SEG_M: f64 = 20.0;
 const TRACK_SMOOTH_MAX_TURN: f64 = std::f64::consts::PI / 3.0;
 const R: f64 = 6371000.0;
@@ -73,6 +79,23 @@ fn metres_from_segment(p: &Point, a: &Point, b: &Point, z_scale: f64) -> f64 {
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
+/// Whether `s` flew faster or slower than the speed changing evenly along
+/// the leg from `a` to `b` would have it, by more than the tolerance.
+fn speed_strays(s: &Point, a: &Point, b: &Point) -> bool {
+    let (Some(vs), Some(va), Some(vb)) = (s.speed, a.speed, b.speed) else {
+        return false;
+    };
+    let leg = metres_between(a, b);
+    let t = if leg > 0.0 {
+        (metres_between(a, s) / leg).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let expected = va + (vb - va) * t;
+    let tol = TRACK_SPEED_TOL_MS.max(TRACK_SPEED_TOL_SHARE * va.max(vb).max(vs));
+    (vs - expected).abs() > tol
+}
+
 fn metres_moved(a: &Point, b: &Point, z_scale: f64) -> f64 {
     let flat = metres_between(a, b);
     match (z_scale > 0.0, a.alt, b.alt) {
@@ -101,8 +124,16 @@ pub struct Track {
 }
 
 impl Track {
-    /// Extends the track with a sample; true when it changed.
-    pub fn record(&mut self, lng: f64, lat: f64, h_acc: Option<f64>, altitude: Option<f64>) -> bool {
+    /// Extends the track with a sample; true when it changed. `speed` is the
+    /// speed over ground in m/s.
+    pub fn record(
+        &mut self,
+        lng: f64,
+        lat: f64,
+        h_acc: Option<f64>,
+        altitude: Option<f64>,
+        speed: Option<f64>,
+    ) -> bool {
         if !lng.is_finite() || !lat.is_finite() {
             return false;
         }
@@ -113,7 +144,10 @@ impl Track {
         let alt = altitude
             .filter(|a| a.is_finite())
             .map(|a| crate::data::units::js_round(a * 10.0) / 10.0);
-        let p = Point { lng, lat, alt };
+        let speed = speed
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .map(|s| (s * 100.0).round() / 100.0);
+        let p = Point { lng, lat, alt, speed };
         if let Some(tip) = self.current.last() {
             if metres_moved(tip, &p, TRACK_JITTER_M / TRACK_JITTER_V_M) < TRACK_JITTER_M {
                 return false;
@@ -129,7 +163,7 @@ impl Track {
                 || self
                     .window
                     .iter()
-                    .any(|s| metres_from_segment(s, &anchor, &p, z_scale) > tol);
+                    .any(|s| metres_from_segment(s, &anchor, &p, z_scale) > tol || speed_strays(s, &anchor, &p));
             if strays {
                 self.window.clear();
                 self.current.push(p);
@@ -292,10 +326,15 @@ fn smooth_segment(prev: Option<&Point>, a: &Point, b: &Point, next: Option<&Poin
                 (Some(za), Some(zb)) => Some(za + (zb - za) * t),
                 _ => None,
             };
+            let speed = match (a.speed, b.speed) {
+                (Some(va), Some(vb)) => Some(va + (vb - va) * t),
+                _ => None,
+            };
             Point {
                 lng: a.lng + x / k,
                 lat: a.lat + y,
                 alt,
+                speed,
             }
         })
         .collect()
@@ -320,14 +359,58 @@ mod tests {
         let mut t = Track::default();
         for i in 0..100 {
             let (lng, lat) = north(i as f64);
-            t.record(lng, lat, Some(0.5), Some(10.0));
+            t.record(lng, lat, Some(0.5), Some(10.0), None);
         }
         assert_eq!(t.current.len(), 2);
         let tip = t.current[1];
         assert!(
-            !t.record(tip.lng, tip.lat + 1e-7, Some(0.5), Some(10.0)),
+            !t.record(tip.lng, tip.lat + 1e-7, Some(0.5), Some(10.0), None),
             "a hover moved the track"
         );
+    }
+
+    #[test]
+    fn a_straight_leg_flown_slow_fast_slow_keeps_its_speeds() {
+        let mut t = Track::default();
+        for i in 0..=150 {
+            let (lng, lat) = north(i as f64);
+            let speed = if (50..100).contains(&i) { 12.0 } else { 3.0 };
+            t.record(lng, lat, Some(0.5), Some(10.0), Some(speed));
+        }
+        assert!(t.current.len() >= 4, "{:?}", t.current);
+        let fast = t.current.iter().filter(|p| p.speed == Some(12.0)).count();
+        assert!(fast >= 1, "the fast stretch left no point");
+        let mut steady = Track::default();
+        for i in 0..=150 {
+            let (lng, lat) = north(i as f64);
+            steady.record(lng, lat, Some(0.5), Some(10.0), Some(8.0 + 0.3 * ((i % 2) as f64)));
+        }
+        assert_eq!(steady.current.len(), 2, "noise in the speed made vertices");
+        assert!(!steady.record(f64::NAN, 1.0, None, None, Some(1.0)));
+        let mut bad = Track::default();
+        bad.record(11.0, 48.0, None, None, Some(f64::NAN));
+        assert_eq!(bad.current[0].speed, None);
+    }
+
+    #[test]
+    fn smoothing_carries_the_speed_along_the_curve() {
+        let pts: Vec<Point> = (0..6)
+            .map(|i| {
+                let a = (i as f64 * 30.0).to_radians();
+                let (lng, lat) = east(30.0 * a.sin(), 30.0 * a.cos());
+                Point {
+                    lng,
+                    lat,
+                    alt: None,
+                    speed: Some(i as f64),
+                }
+            })
+            .collect();
+        let drawn = smooth(&pts);
+        assert!(drawn.len() > pts.len());
+        let speeds: Vec<f64> = drawn.iter().filter_map(|p| p.speed).collect();
+        assert_eq!(speeds.len(), drawn.len());
+        assert!(speeds.windows(2).all(|w| w[1] >= w[0]), "{speeds:?}");
     }
 
     #[test]
@@ -335,11 +418,11 @@ mod tests {
         let mut t = Track::default();
         for i in 0..=50 {
             let (lng, lat) = north(i as f64);
-            t.record(lng, lat, None, None);
+            t.record(lng, lat, None, None, None);
         }
         for i in 1..=50 {
             let (lng, lat) = east(i as f64, 50.0);
-            t.record(lng, lat, None, None);
+            t.record(lng, lat, None, None, None);
         }
         assert_eq!(t.current.len(), 3, "{:?}", t.current);
         assert!(
@@ -348,7 +431,8 @@ mod tests {
                 &Point {
                     lng: north(50.0).0,
                     lat: north(50.0).1,
-                    alt: None
+                    alt: None,
+                    speed: None
                 }
             ) < 1.5
         );
@@ -357,8 +441,8 @@ mod tests {
     #[test]
     fn no_fix_is_not_a_point_and_tolerance_follows_accuracy() {
         let mut t = Track::default();
-        assert!(!t.record(0.0, 0.0, None, None));
-        assert!(!t.record(f64::NAN, 1.0, None, None));
+        assert!(!t.record(0.0, 0.0, None, None, None));
+        assert!(!t.record(f64::NAN, 1.0, None, None, None));
         assert_eq!(tolerance(None), 0.25);
         assert_eq!(tolerance(Some(0.02)), 0.1);
         assert_eq!(tolerance(Some(1.2)), 0.3);
@@ -373,8 +457,8 @@ mod tests {
         assert!(t.check_for_takeoff(Some(true)));
         assert!(!t.check_for_takeoff(None));
         let (a, b) = (north(0.0), north(10.0));
-        t.record(a.0, a.1, None, None);
-        t.record(b.0, b.1, None, None);
+        t.record(a.0, a.1, None, None, None);
+        t.record(b.0, b.1, None, None, None);
         assert!(t.start_new_flight());
         assert_eq!((t.past.len(), t.current.len()), (1, 0));
         assert!(!t.start_new_flight(), "an empty flight is not one");
@@ -389,14 +473,24 @@ mod tests {
             .map(|i| {
                 let a = (i as f64 * 30.0).to_radians();
                 let (lng, lat) = east(30.0 * a.sin(), 30.0 * a.cos());
-                Point { lng, lat, alt: None }
+                Point {
+                    lng,
+                    lat,
+                    alt: None,
+                    speed: None,
+                }
             })
             .collect();
         let drawn = smooth(&pts);
         assert!(drawn.len() > pts.len());
         let legs: Vec<Point> = [north(0.0), north(100.0), east(100.0, 100.0)]
             .iter()
-            .map(|&(lng, lat)| Point { lng, lat, alt: None })
+            .map(|&(lng, lat)| Point {
+                lng,
+                lat,
+                alt: None,
+                speed: None,
+            })
             .collect();
         assert_eq!(smooth(&legs), legs);
     }
@@ -404,9 +498,9 @@ mod tests {
     #[test]
     fn clearing_drops_every_flight() {
         let mut t = Track::default();
-        t.record(11.0, 48.0, None, None);
+        t.record(11.0, 48.0, None, None, None);
         assert!(!t.has_line(), "one point is not a line");
-        t.record(11.001, 48.0, None, None);
+        t.record(11.001, 48.0, None, None, None);
         t.start_new_flight();
         assert!(t.has_line());
         let before = t.revision;

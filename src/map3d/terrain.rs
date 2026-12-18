@@ -32,6 +32,10 @@ pub struct Spec {
     pub maxzoom: u8,
     pub usable: bool,
     pub attribution: String,
+    /// An operator's model that holds what stands on the ground (a DOM):
+    /// buildings and trees in it are flattened where the map draws its own.
+    /// One the import could not classify counts as one.
+    pub surface: bool,
 }
 
 /// The models the backend lists.
@@ -59,6 +63,7 @@ pub fn catalogue(sources: &Value) -> Vec<Spec> {
                         maxzoom: d.get("maxzoom").and_then(Value::as_u64).unwrap_or(15) as u8,
                         usable: !flag("token_required") || flag("token_set"),
                         attribution: s("attribution"),
+                        surface: s("provider") == "custom" && s("kind") != "terrain",
                         id,
                     })
                 })
@@ -292,9 +297,47 @@ impl Terrain {
         Some(tile.sample(fx - tx as f64, fy - ty as f64) as f64)
     }
 
+    /// What `finest_height_at` reads over tile `(z, x, y)`: every tile here
+    /// from zoom `z` to the model's last, else the ancestor it falls back
+    /// to, as one number. Two equal answers read the same heights, so what
+    /// stands on that ground is made again only when this moves, not each
+    /// time elevation arrives somewhere else. Nothing is queued or kept.
+    pub fn signature(&self, z: u8, x: u32, y: u32) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.spec.id.hash(&mut h);
+        let top = self.spec.maxzoom;
+        let z = z.min(top);
+        // Past three zooms finer a cell is 64 tiles and more: those deeper
+        // still are counted by the ones at the third.
+        for zz in z..=top.min(z.saturating_add(3)) {
+            let d = zz - z;
+            let (x0, y0) = (x << d, y << d);
+            for ty in y0..y0 + (1 << d) {
+                for tx in x0..x0 + (1 << d) {
+                    if let Some(t) = self.cache.probe(&(self.spec.id.clone(), zz, tx, ty)) {
+                        (zz, tx, ty, Arc::as_ptr(&t) as usize).hash(&mut h);
+                    }
+                }
+            }
+        }
+        for d in 1..=z.min(12) {
+            if let Some(t) = self.cache.probe(&(self.spec.id.clone(), z - d, x >> d, y >> d)) {
+                (z - d, Arc::as_ptr(&t) as usize).hash(&mut h);
+                break;
+            }
+        }
+        h.finish()
+    }
+
     /// Moves on whenever elevation arrives or is dropped.
     pub fn generation(&self) -> u64 {
         self.cache.generation()
+    }
+
+    /// The pass the views draw now (`TileCache::begin_pass`).
+    pub fn begin_pass(&self, pass: u64) {
+        self.cache.begin_pass(pass);
     }
 
     /// Drops every elevation tile held.
@@ -406,6 +449,7 @@ mod tests {
             maxzoom,
             usable: true,
             attribution: String::new(),
+            surface: true,
         }
     }
 
@@ -457,6 +501,27 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the tile did not come");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn a_cell_signature_moves_only_with_the_elevation_under_it() {
+        let server = Server::local(9);
+        let t = Terrain::new(&egui::Context::default(), &server, spec(18));
+        let flat = || DemTile::from_heights(2, vec![500.0; 4]);
+        let id = t.spec.id.clone();
+        let (x, y) = (17443u32, 11379u32);
+        let empty = t.signature(15, x, y);
+        t.cache.insert_ready((id.clone(), 15, x + 5, y), flat());
+        t.cache.insert_ready((id.clone(), 17, (x + 5) * 4, y * 4), flat());
+        assert_eq!(t.signature(15, x, y), empty, "elevation next door changes nothing here");
+        t.cache.insert_ready((id.clone(), 12, x >> 3, y >> 3), flat());
+        let coarse = t.signature(15, x, y);
+        assert_ne!(coarse, empty, "the ancestor it falls back to");
+        t.cache.insert_ready((id.clone(), 17, x * 4 + 3, y * 4 + 1), flat());
+        let fine = t.signature(15, x, y);
+        assert_ne!(fine, coarse, "a finer tile inside the cell");
+        assert_eq!(t.signature(15, x, y), fine, "the same tiles, the same answer");
+        assert!(t.cache.queued().is_empty(), "looking asks for nothing");
     }
 
     #[test]

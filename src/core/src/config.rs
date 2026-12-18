@@ -484,6 +484,7 @@ const UI_BOOLS: &[&str] = &[
     "track_rainbow",
     "track_clear_on_restart",
     "track_in_air",
+    "track_speed_colors",
     "flight_hud",
     "hud_square",
     "topbar_show_altitude",
@@ -518,6 +519,12 @@ fn coerce_ui(raw: &Value) -> Option<Map> {
         .filter(|v| matches!(v.as_str(), Some("amsl" | "relative")))
     {
         out.insert("topbar_altitude".into(), v.clone());
+    }
+    if let Some(v) = raw
+        .get("track_width")
+        .filter(|v| matches!(v.as_str(), Some("thin" | "normal" | "wide")))
+    {
+        out.insert("track_width".into(), v.clone());
     }
     if let Some(r) = number(raw.get("map_animation_rate")).filter(|r| *r == 30.0 || *r == 60.0) {
         out.insert("map_animation_rate".into(), (r as i64).into());
@@ -620,6 +627,8 @@ fn coerce_block(key: &str, raw: &Value, coercers: &Coercers) -> Option<Map> {
                 "three_d_detail",
                 "three_d_trees",
                 "terrain_source",
+                "fly_sight",
+                "fly_warning",
             ],
         ),
         "map_tokens" => coerce_map_tokens(raw),
@@ -987,6 +996,14 @@ mod tests {
 
     fn partials() -> Value {
         serde_json::from_str(include_str!("../tests/data/config_partial_cases.json")).unwrap()
+    }
+
+    #[test]
+    fn the_track_width_is_kept_only_when_it_names_a_width() {
+        let kept = coerce_ui(&json!({"track_width": "wide"})).expect("kept");
+        assert_eq!(kept.get("track_width"), Some(&json!("wide")));
+        assert!(coerce_ui(&json!({"track_width": "huge"})).is_none());
+        assert!(coerce_ui(&json!({"track_width": 3})).is_none());
     }
 
     fn tmp(name: &str) -> std::path::PathBuf {

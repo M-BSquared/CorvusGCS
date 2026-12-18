@@ -82,6 +82,22 @@
    "settle": 50.0
   },
   {
+   "id": "speed_track",
+   "title": "The flown track coloured by speed: slow green, fast red",
+   "page": "home",
+   "panel": "collapsed",
+   "path": "figure_eight",
+   "path_options": {
+    "size": 90.0,
+    "alt": 40.0,
+    "once": true,
+    "land": true,
+    "speeds": [2.0, 5.0, 12.0, 18.0, 18.0, 9.0, 3.0, 1.5, 4.0, 14.0, 20.0, 11.0, 4.0, 2.0]
+   },
+   "takeoff": 8.0,
+   "settle": 140.0
+  },
+  {
    "id": "three_d",
    "web": "map-3d-dom",
    "title": "The map in 3D",

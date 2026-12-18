@@ -6,7 +6,7 @@
 use eframe::egui::{self, Pos2, Rect, Vec2};
 use serde_json::Value;
 
-use crate::map3d::Map3d;
+use crate::map3d::{fly, Map3d};
 use crate::ui::kit;
 use crate::ui::menu;
 use crate::ui::style::{self, Weight};
@@ -50,10 +50,12 @@ pub fn show(ui: &mut egui::Ui, anchor: Rect, t: &mut Map3d, sources: &Value) -> 
     let failed_h = failed.as_ref().map_or(0.0, |g| g.size().y + 6.0);
     let toggle_h = 2.0 + 22.0 + 6.0;
     let field_h = toggle_h * 2.0 + 6.0 + hint_h;
+    let flight_h = head_h + toggle_h * 2.0 + 4.0;
     let h = 5.0
         + failed_h
         + head_h
         + field_h
+        + flight_h
         + if rows.is_empty() {
             0.0
         } else {
@@ -68,6 +70,8 @@ pub fn show(ui: &mut egui::Ui, anchor: Rect, t: &mut Map3d, sources: &Value) -> 
     let mut picked = None;
     let mut flip_buildings = false;
     let mut flip_trees = false;
+    let mut sight = None;
+    let mut warning = None;
     let mut out = Out::default();
     egui::Area::new(ui.scope_id().with("threed"))
         .order(egui::Order::Foreground)
@@ -101,6 +105,39 @@ pub fn show(ui: &mut egui::Ui, anchor: Rect, t: &mut Map3d, sources: &Value) -> 
             let hg = kit::wrapped_weight(ui, HINT, 10.5, Weight::W500, style::text_3(), WIDTH - 22.0, 1.4);
             painter.galley(Pos2::new(x + 6.0, y), hg.clone(), style::text_3());
             y += hg.size().y + 6.0;
+            y = head(ui, x, y, "Onboard view");
+            let sight_text = |m: f64| format!("{} km", m / 1000.0);
+            let warn_text = |m: f64| format!("{m} m");
+            for (label, list, now, text, out, id) in [
+                (
+                    "Sight",
+                    &fly::SIGHTS[..],
+                    t.flight.sight,
+                    &sight_text as &dyn Fn(f64) -> String,
+                    &mut sight,
+                    "flysight",
+                ),
+                (
+                    "Obstacle warning",
+                    &fly::WARNINGS[..],
+                    t.flight.warn,
+                    &warn_text,
+                    &mut warning,
+                    "flywarn",
+                ),
+            ] {
+                let lg = style::galley(ui, label, 12.0, Weight::W600, style::text_1(), 0.0);
+                painter.galley(
+                    Pos2::new(x + 6.0, y + 2.0 + (22.0 - lg.size().y) / 2.0),
+                    lg,
+                    style::text_1(),
+                );
+                if let Some(v) = stepper(ui, Pos2::new(menu.right() - 5.0 - 6.0, y + 2.0), list, now, text, id) {
+                    *out = Some(v);
+                }
+                y += toggle_h;
+            }
+            y += 4.0;
             if !rows.is_empty() {
                 y = head(ui, x, y, "Elevation");
                 for (id, label) in &rows {
@@ -127,5 +164,49 @@ pub fn show(ui: &mut egui::Ui, anchor: Rect, t: &mut Map3d, sources: &Value) -> 
     if flip_trees {
         t.set_trees(!t.trees_on);
     }
+    if let Some(v) = sight {
+        t.set_sight(v);
+    }
+    if let Some(v) = warning {
+        t.set_warning(v);
+    }
     out
+}
+
+/// A value of `list` between a step back and a step on, its right edge at
+/// `right`; the value picked when a step is pressed.
+fn stepper(ui: &egui::Ui, right: Pos2, list: &[f64], now: f64, text: &dyn Fn(f64) -> String, id: &str) -> Option<f64> {
+    let i = list
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - now).abs().total_cmp(&(b.1 - now).abs()))
+        .map_or(0, |(i, _)| i);
+    let b = 22.0;
+    let value_w = 58.0;
+    let more = Rect::from_min_size(Pos2::new(right.x - b, right.y), Vec2::splat(b));
+    let value = Rect::from_min_size(Pos2::new(more.left() - value_w, right.y), Vec2::new(value_w, b));
+    let less = Rect::from_min_size(Pos2::new(value.left() - b, right.y), Vec2::splat(b));
+    let painter = ui.painter();
+    let g = style::galley(ui, &text(now), 12.0, Weight::W600, style::text_1(), 0.0);
+    painter.galley(value.center() - g.size() / 2.0, g, style::text_1());
+    let mut picked = None;
+    for (r, icon, to, key) in [
+        (less, "minus", i.checked_sub(1), "less"),
+        (more, "plus", Some(i + 1).filter(|j| *j < list.len()), "more"),
+    ] {
+        let resp = ui.interact(r, ui.scope_id().with((id, key)), egui::Sense::click());
+        let live = to.is_some();
+        let fill = if resp.hovered() && live {
+            style::surface_hover()
+        } else {
+            style::surface_3()
+        };
+        painter.rect_filled(r, style::RADIUS_BTN, fill);
+        let color = if live { style::text_1() } else { style::text_disabled() };
+        crate::ui::icons::paint(ui, icon, Rect::from_center_size(r.center(), Vec2::splat(13.0)), color);
+        if resp.clicked() {
+            picked = to.and_then(|j| list.get(j).copied());
+        }
+    }
+    picked
 }

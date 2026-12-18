@@ -43,7 +43,18 @@ pub struct Path {
     pub points: Vec<Point>,
     pub speed: f64,
     pub looped: bool,
+    /// Speeds spread evenly along the path, eased from one to the next, in
+    /// place of `speed` (`path_options.speeds`): a track to colour by speed.
+    pub speeds: Vec<f64>,
+    /// At the end of a path flown once: down to the ground and disarmed
+    /// (`path_options.land`), so the flight is over.
+    pub lands: bool,
 }
+
+/// Metres a second the aircraft comes down at to land.
+const DESCENT: f64 = 1.5;
+/// Seconds it holds over the end before it comes down.
+const HOLD: f64 = 2.0;
 
 fn ring(home: (f64, f64), n: usize, alt: f64, at: impl Fn(f64) -> (f64, f64)) -> Vec<Point> {
     (0..n)
@@ -70,8 +81,10 @@ pub fn path(kind: &str, home: (f64, f64), opts: &Value) -> Result<Path, String> 
         points,
         speed,
         looped,
+        speeds: Vec::new(),
+        lands: false,
     };
-    Ok(match kind {
+    let mut p = match kind {
         "parked" => made(ring(home, 6, 0.0, |a| (0.02 * a.sin(), 0.02 * a.cos())), 0.002, true),
         "hover" => {
             let drift = n("drift", 3.0);
@@ -158,7 +171,32 @@ pub fn path(kind: &str, home: (f64, f64), opts: &Value) -> Result<Path, String> 
             made(points, n("speed", 2.5), false)
         }
         other => return Err(format!("no path called {other}")),
-    })
+    };
+    if p.parked {
+        return Ok(p);
+    }
+    if opts["once"].as_bool() == Some(true) && p.looped {
+        // A round flown once begins where it passes closest to home, so the
+        // aircraft does not jump there after its climb.
+        let (mn, me) = metres(home.0);
+        let from_home = |q: &Point| ((q.lat - home.0) * mn).hypot((q.lon - home.1) * me);
+        let nearest = p
+            .points
+            .iter()
+            .enumerate()
+            .min_by(|a, b| from_home(a.1).total_cmp(&from_home(b.1)))
+            .map_or(0, |(i, _)| i);
+        p.points.rotate_left(nearest);
+        p.looped = false;
+    }
+    if let Some(v) = opts["speeds"].as_array() {
+        p.speeds = v.iter().filter_map(Value::as_f64).collect();
+        if p.speeds.is_empty() || p.speeds.iter().any(|s| !s.is_finite() || *s < 0.1) {
+            return Err("path_options.speeds: speeds of 0.1 m/s or more".into());
+        }
+    }
+    p.lands = opts["land"].as_bool() == Some(true) && !p.looped;
+    Ok(p)
 }
 
 /// One instant of a flight.
@@ -178,6 +216,8 @@ pub struct Fix {
     pub vy: f64,
     pub landed: bool,
     pub takeoff: bool,
+    /// Back on the ground at the end of the flight, to be disarmed.
+    pub touched_down: bool,
 }
 
 /// `path` flown from `home`.
@@ -189,7 +229,12 @@ pub struct Model {
     pub takeoff: f64,
     legs: Vec<(Point, Point, f64)>,
     length: f64,
+    /// With `speeds`: the seconds to each whole metre along the path.
+    clock: Vec<f64>,
 }
+
+/// Metres a step of the clock is.
+const STEP: f64 = 1.0;
 
 fn ease(x: f64) -> f64 {
     let x = x.clamp(0.0, 1.0);
@@ -214,14 +259,68 @@ impl Model {
                 (w[0], w[1], d)
             })
             .collect();
-        let length = legs.iter().map(|l| l.2).sum();
-        Model {
+        let length: f64 = legs.iter().map(|l| l.2).sum();
+        let mut m = Model {
             path,
             home,
             takeoff,
             legs,
             length,
+            clock: Vec::new(),
+        };
+        if !m.path.speeds.is_empty() {
+            let steps = (length / STEP).ceil().max(1.0) as usize;
+            let mut t = 0.0;
+            m.clock.push(t);
+            for i in 0..steps {
+                t += STEP / m.speed_at((i as f64 + 0.5) * STEP);
+                m.clock.push(t);
+            }
         }
+        m
+    }
+
+    /// The speed `dist` metres along the path.
+    fn speed_at(&self, dist: f64) -> f64 {
+        let s = &self.path.speeds;
+        match s.len() {
+            0 => self.path.speed,
+            1 => s[0],
+            n => {
+                let u = (dist.rem_euclid(self.length.max(1e-9)) / self.length.max(1e-9)) * (n - 1) as f64;
+                let i = (u.floor() as usize).min(n - 2);
+                s[i] + (s[i + 1] - s[i]) * ease(u - i as f64)
+            }
+        }
+    }
+
+    /// Seconds one pass along the path takes.
+    fn pass_time(&self) -> f64 {
+        match self.clock.last() {
+            Some(t) => *t,
+            None => self.length / self.path.speed.max(1e-9),
+        }
+    }
+
+    /// Metres along the path `t` seconds after it began, laps included.
+    fn flown(&self, t: f64) -> f64 {
+        if self.clock.len() < 2 {
+            return t * self.path.speed;
+        }
+        let lap = self.pass_time().max(1e-9);
+        let laps = (t / lap).floor().max(0.0);
+        let rest = t - laps * lap;
+        let i = self
+            .clock
+            .partition_point(|c| *c <= rest)
+            .clamp(1, self.clock.len() - 1);
+        let (a, b) = (self.clock[i - 1], self.clock[i]);
+        let k = if b > a {
+            ((rest - a) / (b - a)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        laps * self.length + ((i - 1) as f64 + k) * STEP
     }
 
     fn bearing(&self, a: (f64, f64), b: (f64, f64)) -> f64 {
@@ -298,13 +397,28 @@ impl Model {
                 ..Fix::default()
             };
         }
-        let mut flown = (t - self.takeoff) * self.path.speed;
+        let mut flown = self.flown(t - self.takeoff);
         let arrived = !self.path.looped && flown >= self.length;
         if arrived {
             flown = self.length * (1.0 - 1e-9);
         }
-        let speed = if arrived { 0.0 } else { self.path.speed };
+        let speed = if arrived { 0.0 } else { self.speed_at(flown) };
         let (lat, lon, alt) = self.at(flown);
+        if arrived && self.path.lands {
+            let down = (t - self.takeoff - self.pass_time() - HOLD).max(0.0) * DESCENT;
+            let height = (alt - down).max(0.0);
+            return Fix {
+                lat,
+                lon,
+                alt_agl: height,
+                heading: self.tangent(flown),
+                climb: if down > 0.0 && height > 0.0 { -DESCENT } else { 0.0 },
+                pitch: (-1.5_f64).to_radians(),
+                landed: height <= 0.0,
+                touched_down: height <= 0.0,
+                ..Fix::default()
+            };
+        }
         let heading = self.tangent(flown);
         let rate = turn(self.tangent(flown + speed * 0.5), self.tangent(flown - speed * 0.5));
         let r = heading.to_radians();
@@ -352,6 +466,69 @@ impl Model {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn speed_track() -> Model {
+        let opts = json!({"size": 90.0, "alt": 40.0, "once": true, "land": true,
+            "speeds": [2.0, 5.0, 12.0, 18.0, 18.0, 9.0, 3.0, 1.5, 4.0, 14.0, 20.0, 11.0, 4.0, 2.0]});
+        Model::new(path("figure_eight", HOP_START, &opts).unwrap(), HOP_START, 8.0)
+    }
+
+    #[test]
+    fn a_speed_profile_speeds_up_and_slows_down_along_the_path() {
+        let m = speed_track();
+        let mut last = 0.0;
+        let (mut slowest, mut fastest) = (f64::MAX, 0.0_f64);
+        for i in 0..2000 {
+            let t = m.takeoff + f64::from(i) * m.pass_time() / 2000.0;
+            let f = m.sample(t);
+            let flown = m.flown(t - m.takeoff);
+            assert!(flown + 1e-9 >= last, "never back: {flown} after {last}");
+            last = flown;
+            slowest = slowest.min(f.ground_speed);
+            fastest = fastest.max(f.ground_speed);
+        }
+        assert!(slowest < 2.5 && fastest > 19.0, "{slowest} to {fastest}");
+        // Slow stretches take longer: the mean over time is below the mean of
+        // the speeds named.
+        let mean = m.length / m.pass_time();
+        assert!((4.0..9.0).contains(&mean), "{mean} m/s on average");
+    }
+
+    #[test]
+    fn a_path_flown_once_lands_at_its_end_and_is_over_before_its_picture() {
+        let m = speed_track();
+        let first = m.path.points[0];
+        let (mn, me) = metres(HOP_START.0);
+        let off = ((first.lat - HOP_START.0) * mn).hypot((first.lon - HOP_START.1) * me);
+        assert!(off < 2.0, "it sets off from home, not {off} m away");
+        let end = m.takeoff + m.pass_time();
+        assert!(!m.sample(end - 1.0).landed);
+        let coming_down = m.sample(end + HOLD + 5.0);
+        assert!(coming_down.climb < 0.0 && coming_down.alt_agl < 40.0 && coming_down.alt_agl > 0.0);
+        let down = end + HOLD + 40.0 / DESCENT + 0.5;
+        let f = m.sample(down);
+        assert!(f.landed && f.touched_down && f.alt_agl == 0.0 && f.ground_speed == 0.0);
+        let settle = crate::scene::all()
+            .into_iter()
+            .find(|s| s.id() == "speed_track")
+            .map(|s| s.number("settle"))
+            .unwrap();
+        assert!(down + 5.0 < settle, "landed at {down} s, the picture at {settle} s");
+    }
+
+    #[test]
+    fn a_looped_path_never_lands_and_bad_speeds_are_refused() {
+        let looped = Model::new(
+            path("orbit", HOP_START, &json!({"land": true, "speeds": [5.0, 15.0]})).unwrap(),
+            HOP_START,
+            8.0,
+        );
+        assert!(!looped.path.lands);
+        assert!(!looped.sample(10_000.0).touched_down);
+        assert!(looped.sample(10_000.0).ground_speed >= 5.0);
+        assert!(path("swoop", HOP_START, &json!({"speeds": [3.0, 0.0]})).is_err());
+        assert!(path("swoop", HOP_START, &json!({"speeds": []})).is_err());
+    }
 
     #[test]
     fn the_hop_lifts_off_flies_its_curve_once_and_holds_at_its_end() {

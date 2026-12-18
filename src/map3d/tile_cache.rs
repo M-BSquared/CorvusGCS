@@ -41,6 +41,13 @@ struct Inner<T> {
     queue: VecDeque<Key>,
     /// The weight of the tiles held, by `Shared::weigh`.
     bytes: usize,
+    /// The pass of the views reading the cache, and the ask it began at.
+    pass: u64,
+    pass_start: u64,
+    /// Tiles asked for from this ask on (the last pass and this one) are
+    /// drawn now and stay up to twice the bounds. `u64::MAX` until a view
+    /// says which pass it draws.
+    keep_from: u64,
 }
 
 type PathOf = Arc<dyn Fn(&Key) -> String + Send + Sync>;
@@ -127,6 +134,9 @@ impl<T: Send + Sync + 'static> TileCache<T> {
                 ready: 0,
                 queue: VecDeque::new(),
                 bytes: 0,
+                pass: 0,
+                pass_start: 0,
+                keep_from: u64::MAX,
             }),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -208,6 +218,16 @@ impl<T: Send + Sync + 'static> TileCache<T> {
         }
     }
 
+    /// The tile when it is here, neither queueing it nor counting it as
+    /// asked for: looking whether something changed does not keep it.
+    pub fn probe(&self, key: &Key) -> Option<Arc<T>> {
+        let g = self.shared.inner.lock().ok()?;
+        match g.slots.get(key) {
+            Some(Slot::Ready(t, _)) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
     /// How long until a failed tile is retried, if it is still waiting.
     pub fn next_retry(&self, key: &Key) -> Option<Duration> {
         let g = self.shared.inner.lock().ok()?;
@@ -229,6 +249,23 @@ impl<T: Send + Sync + 'static> TileCache<T> {
             .values()
             .filter(|s| matches!(s, Slot::Failed(at) if at.elapsed() < self.shared.retry))
             .count()
+    }
+
+    /// Says which egui pass the views reading the cache draw now; every view
+    /// calls it, the first of a pass moves it on. What the last pass and this
+    /// one asked for is then not trimmed away while the bounds allow twice
+    /// themselves: two views over more ground than the bounds hold would
+    /// otherwise evict each other's tiles every frame, and what was evicted
+    /// comes back as a new image the GPU uploads again, which flickers.
+    pub fn begin_pass(&self, pass: u64) {
+        let Ok(mut g) = self.shared.inner.lock() else { return };
+        if g.keep_from == u64::MAX || pass != g.pass {
+            // An ask counts on first and is stamped with the new count.
+            let next = g.tick.saturating_add(1);
+            g.keep_from = if g.keep_from == u64::MAX { next } else { g.pass_start };
+            g.pass_start = next;
+            g.pass = pass;
+        }
     }
 
     /// Drops every tile, for a changed source.
@@ -299,8 +336,11 @@ impl<T: Send + Sync + 'static> TileCache<T> {
                 g.slots.remove(&key);
             }
         }
-        let over = |g: &Inner<T>| g.ready > self.capacity || (g.bytes > self.max_bytes && g.ready > 1);
-        if over(&g) {
+        let over = |g: &Inner<T>, k: usize| {
+            g.ready > self.capacity.saturating_mul(k) || (g.bytes > self.max_bytes.saturating_mul(k) && g.ready > 1)
+        };
+        if over(&g, 1) {
+            let keep_from = g.keep_from;
             let mut by_age: Vec<(u64, Key)> = g
                 .slots
                 .iter()
@@ -310,8 +350,13 @@ impl<T: Send + Sync + 'static> TileCache<T> {
                 })
                 .collect();
             by_age.sort_unstable_by_key(|(used, _)| *used);
-            for (_, key) in by_age {
-                if !over(&g) {
+            for (used, key) in by_age {
+                if !over(&g, 1) {
+                    break;
+                }
+                // Oldest first: from here on every tile is drawn now, and goes
+                // only past twice the bounds.
+                if used >= keep_from && !over(&g, 2) {
                     break;
                 }
                 if let Some(Slot::Ready(t, _)) = g.slots.remove(&key) {
@@ -473,6 +518,73 @@ mod tests {
         cache.clear();
         assert_eq!((cache.held(), cache.bytes()), (0, 0));
         assert!(cache.generation() > before, "a clear is a change too");
+    }
+
+    #[test]
+    fn what_two_views_draw_now_is_not_trimmed_away_up_to_twice_the_bound() {
+        let ctx = egui::Context::default();
+        let cache: TileCache<Vec<u8>> = TileCache::weighed(
+            &ctx,
+            &Server::local(9),
+            3,
+            |t| t.len(),
+            usize::MAX,
+            |b| Some(b.to_vec()),
+        );
+        let key = |x: u32| -> Key { ("sat".into(), 17, x, 0) };
+        cache.insert_ready(key(99), vec![0]);
+        // Two views draw five tiles in one pass: more than the bound of three.
+        cache.begin_pass(10);
+        for x in 0..5 {
+            cache.insert_ready(key(x), vec![0]);
+        }
+        cache.trim();
+        assert_eq!(cache.held(), 5, "one tile nobody draws went, the five drawn stay");
+        assert!(cache.peek(&key(99)).is_none());
+        // The next pass draws them again: they stay.
+        cache.begin_pass(11);
+        for x in 0..5 {
+            assert!(cache.peek(&key(x)).is_some());
+        }
+        cache.trim();
+        assert_eq!(cache.held(), 5);
+        // Two passes that draw none of them: back to the bound.
+        cache.begin_pass(12);
+        cache.begin_pass(13);
+        cache.trim();
+        assert_eq!(cache.held(), 3);
+        // Never past twice the bound, whatever is drawn.
+        cache.begin_pass(14);
+        for x in 10..20 {
+            cache.insert_ready(key(x), vec![0]);
+        }
+        cache.trim();
+        assert_eq!(cache.held(), 6);
+    }
+
+    #[test]
+    fn a_pass_said_twice_by_two_views_moves_nothing() {
+        let ctx = egui::Context::default();
+        let cache: TileCache<Vec<u8>> = TileCache::weighed(
+            &ctx,
+            &Server::local(9),
+            1,
+            |t| t.len(),
+            usize::MAX,
+            |b| Some(b.to_vec()),
+        );
+        let key = |x: u32| -> Key { ("sat".into(), 17, x, 0) };
+        cache.begin_pass(5);
+        cache.insert_ready(key(0), vec![0]);
+        cache.begin_pass(6);
+        cache.insert_ready(key(1), vec![0]);
+        cache.begin_pass(6);
+        cache.trim();
+        assert_eq!(
+            cache.held(),
+            2,
+            "the main view's tile of the last pass and the small window's of this one"
+        );
     }
 
     #[test]

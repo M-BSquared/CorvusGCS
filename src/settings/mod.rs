@@ -98,6 +98,8 @@ impl Effects {
                 rainbow: model::flag(cfg, "ui", "track_rainbow", false),
                 clear_on_restart: model::flag(cfg, "ui", "track_clear_on_restart", false),
                 in_air: model::flag(cfg, "ui", "track_in_air", true),
+                speed_colors: model::flag(cfg, "ui", "track_speed_colors", true),
+                width: model::track_width_factor(cfg),
             },
             topbar_hidden: [
                 ("topbar_show_altitude", true, "Altitude"),
@@ -589,14 +591,26 @@ mod tests {
     #[test]
     fn the_track_compass_and_top_bar_switches_reach_the_window() {
         let none = Effects::of(&serde_json::json!({}));
-        assert!(none.track.earlier && !none.track.rainbow && !none.track.clear_on_restart && none.track.in_air);
+        assert!(
+            none.track.earlier
+                && !none.track.rainbow
+                && !none.track.clear_on_restart
+                && none.track.in_air
+                && none.track.speed_colors
+        );
         assert!(!none.compass_nose_up && none.topbar_hidden.is_empty());
         let set = Effects::of(&serde_json::json!({"ui": {
             "track_earlier_flights": false, "track_rainbow": true, "track_clear_on_restart": true,
-            "track_in_air": false, "compass_nose_up": true,
+            "track_in_air": false, "track_speed_colors": false, "compass_nose_up": true,
             "topbar_show_altitude": false, "topbar_show_vspeed": false, "topbar_show_groundspeed": true
         }}));
-        assert!(!set.track.earlier && set.track.rainbow && set.track.clear_on_restart && !set.track.in_air);
+        assert!(
+            !set.track.earlier
+                && set.track.rainbow
+                && set.track.clear_on_restart
+                && !set.track.in_air
+                && !set.track.speed_colors
+        );
         assert!(set.compass_nose_up);
         assert_eq!(set.topbar_hidden, vec!["Altitude", "Vertical speed"]);
     }

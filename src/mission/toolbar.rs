@@ -324,6 +324,7 @@ impl MissionPage {
             painter.galley(hint.min + Vec2::new(12.0, 8.0), g, style::text_2());
             below = hint.bottom() + 8.0;
         }
+        self.top_room = below - map.top();
         // FINISH: tablet mode only, and only while a shape can be finished.
         if crate::app::touch::on()
             && matches!(self.tool, Tool::Shape(Shape::Corridor | Shape::Area))

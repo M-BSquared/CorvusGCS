@@ -8,6 +8,7 @@
 
 pub mod cameras;
 pub mod credit;
+pub mod flight;
 pub mod flown;
 pub mod measure;
 pub mod others;
@@ -15,6 +16,7 @@ pub mod rail;
 pub mod regions;
 pub mod search;
 pub mod search_card;
+pub mod speed;
 pub mod tiles_card;
 pub mod tiles_model;
 pub mod tools;
@@ -105,8 +107,12 @@ pub struct TrackLook {
     pub rainbow: bool,
     /// Cleared when the autopilot reboots.
     pub clear_on_restart: bool,
-    /// In 3D, a thin line at the height flown above the track on the ground.
+    /// In 3D, a line at the height flown above the track on the ground.
     pub in_air: bool,
+    /// Once landed, the last flight in the colours of its speed, read by pointing at it.
+    pub speed_colors: bool,
+    /// How wide the track is drawn in 3D, 1 the normal width (`ui.track_width`).
+    pub width: f64,
 }
 
 impl Default for TrackLook {
@@ -116,7 +122,31 @@ impl Default for TrackLook {
             rainbow: false,
             clear_on_restart: false,
             in_air: true,
+            speed_colors: true,
+            width: 1.0,
         }
+    }
+}
+
+/// The one flight drawn in the colours of its speed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SpeedFlight {
+    /// The flight in progress until the next arm.
+    Current,
+    /// The latest earlier flight, by its index.
+    Past(usize),
+}
+
+/// Which flight wears the speed colours once landed: only ever the last one,
+/// the flight in progress when it has a line, else the latest earlier one.
+/// Every earlier flight keeps its own colour.
+fn speed_flight(on: bool, current: usize, past: usize) -> Option<SpeedFlight> {
+    if !on {
+        None
+    } else if current >= 2 {
+        Some(SpeedFlight::Current)
+    } else {
+        past.checked_sub(1).map(SpeedFlight::Past)
     }
 }
 
@@ -187,6 +217,11 @@ pub struct Map {
     /// 3D mode: the tilted view, made when it is first switched on.
     three: Option<Map3d>,
     three_d: bool,
+    /// The small window with the flight view, and its own 3D view.
+    pub pip_on: bool,
+    pip: Option<Map3d>,
+    /// A planned mission flown in the flight view before it is uploaded.
+    pub preview: Option<crate::map3d::fly::Preview>,
     /// Tilting back to the flat map; 3D is left when it is flat.
     leaving: bool,
     /// Longitude, latitude and zoom of the flat view's centre, as last drawn.
@@ -196,6 +231,9 @@ pub struct Map {
     pub planner: bool,
     /// Room the page keeps along the bottom, which the credit moves above.
     pub bottom_lift: f32,
+    /// Room the page's own controls keep along the top (its toolbar and the
+    /// line under it): the flight view's readouts sit below it.
+    pub top_lift: f32,
     /// What the plugins draw on it.
     pub plugins: crate::plugins::layer::Layer,
 }
@@ -259,10 +297,14 @@ impl Map {
             saved_rev: 0,
             three: None,
             three_d: false,
+            pip_on: false,
+            pip: None,
+            preview: None,
             leaving: false,
             view: None,
             planner: false,
             bottom_lift: 0.0,
+            top_lift: 0.0,
             plugins: Default::default(),
         };
         map.set_source(ctx, DEFAULT_SOURCE);
@@ -390,14 +432,24 @@ impl Map {
             let _ = self.memory.set_zoom(t.cam.zoom);
             self.follow = false;
             t.release();
+            // The small window over the flat map still draws with them.
+            if self.pip.is_none() {
+                crate::map3d::gpu::request_release();
+            }
         }
     }
 
     /// Releases 3D tile and GPU caches when leaving the map page.
     pub fn release_three_d(&mut self) {
+        // The small window goes first, so the main view reads its caches alone
+        // and lets go of them; `pip_on` stays and it opens again on return.
+        if let Some(mut p) = self.pip.take() {
+            p.release();
+        }
         if let Some(t) = self.three.as_mut() {
             t.release();
         }
+        crate::map3d::gpu::request_release();
     }
 
     /// The 3D view and the source catalogue, for the panel that sets it up.
@@ -435,12 +487,16 @@ impl Map {
         self.ensure_three(ui.ctx());
         let shapes = self.three_shapes();
         let follow = self.follow;
+        let dt = f64::from(ui.input(|i| i.stable_dt));
+        let pose = self.flight_pose(state, dt);
+        let units = self.measure.units;
         let Some(t) = self.three.as_mut() else {
             return;
         };
         t.set_source(&self.source, max_zoom);
         t.follow_sources(&self.sources);
-        if let (true, Some((lng, lat))) = (follow, vehicle) {
+        let flying = t.flight.flies();
+        if let (true, false, Some((lng, lat))) = (follow, flying, vehicle) {
             t.cam.lng = lng;
             t.cam.lat = lat;
         }
@@ -467,7 +523,11 @@ impl Map {
                 track_color,
                 past_colors,
                 in_air: self.look.in_air,
+                track_width: self.look.width,
                 allow_pan: !self.plugins.suppress_map_pan(),
+                pose,
+                units,
+                room: (self.top_lift, self.bottom_lift),
             },
         );
         if flat {
@@ -476,7 +536,7 @@ impl Map {
             ui.ctx().request_repaint();
             return;
         }
-        if input.dragged {
+        if input.dragged && !flying {
             self.follow = false;
             self.credit.fold();
         }
@@ -568,6 +628,11 @@ impl Map {
             let (t, sources) = self.three_settings(&ctx);
             crate::map3d::panel::show(ui, anchor, t, sources);
         }
+        if flying {
+            self.fly_bar(ui, rect);
+        } else {
+            self.show_pip(ui, rect, state);
+        }
         self.paint_attribution(ui, rect);
     }
 
@@ -575,6 +640,10 @@ impl Map {
     pub fn zoom(&mut self, by: i32) {
         if self.three_d {
             if let Some(t) = self.three.as_mut() {
+                if t.flight.flies() {
+                    t.flight.zoom(f64::from(by.signum()) * 0.35);
+                    return;
+                }
                 t.zoom_by(f64::from(by.signum()) * ZOOM_STEP);
             }
             return;
@@ -697,7 +766,8 @@ impl Map {
         if let Some((lng, lat)) = real_fix(state.get("position")) {
             let h_acc = state.get("gps_h_acc").and_then(Value::as_f64);
             let alt = state.get("altitude_agl").and_then(Value::as_f64);
-            self.track.record(lng, lat, h_acc, alt);
+            let speed = state.get("groundspeed").and_then(Value::as_f64);
+            self.track.record(lng, lat, h_acc, alt, speed);
             if self.first_fix {
                 self.first_fix = false;
                 let _ = self.memory.set_zoom(FIRST_FIX_ZOOM);
@@ -825,6 +895,7 @@ impl Map {
         };
         self.heading = Some(heading);
 
+        self.fly_from_env(ui.ctx());
         let my_position = vehicle.map_or(walkers::lon_lat(DEFAULT_CENTER.0, DEFAULT_CENTER.1), |(lng, lat)| {
             walkers::lon_lat(lng, lat)
         });
@@ -870,6 +941,7 @@ impl Map {
             regions,
             outline,
             track: &self.track,
+            landed: state.get("armed").and_then(Value::as_bool) != Some(true),
             home,
             vehicle,
             heading,
@@ -886,11 +958,13 @@ impl Map {
         map = map.zoom_speed(2.0);
         let response = ui.add(map);
         if crate::map3d::gpu::release_pending() {
+            let pass = ui.ctx().cumulative_pass_nr();
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             ui.painter().add(egui::PaintCallback {
                 rect: response.rect,
-                callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(|_, p| {
+                callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(move |_, p| {
                     // SAFETY: egui_glow calls this on its own context, inside its paint.
-                    unsafe { crate::map3d::gpu::release_if_requested(p.gl()) }
+                    unsafe { crate::map3d::gpu::release_if_requested(p.gl(), pass) }
                 })),
             });
         }
@@ -912,6 +986,7 @@ impl Map {
                 self.keep_in_view(ui, response.rect, lng, lat);
             }
         }
+        self.show_pip(ui, response.rect, state);
         self.paint_attribution(ui, response.rect);
     }
 
@@ -1037,6 +1112,8 @@ struct Layers<'a, 'o> {
     /// The geofence area, when the Home map is asked to show it.
     outline: Option<Vec<[f64; 2]>>,
     track: &'a Track,
+    /// Not armed: a flight that is over, or none under way.
+    landed: bool,
     home: Option<(f64, f64)>,
     vehicle: Option<(f64, f64)>,
     heading: f32,
@@ -1047,7 +1124,18 @@ struct Layers<'a, 'o> {
 /// with its name chip at the centre (`.region-label`).
 fn paint_region(painter: &egui::Painter, projector: &Projector, rect: egui::Rect, r: &crate::map::regions::Merged) {
     let b = r.bounds;
-    let at = |lng: f64, lat: f64| screen(projector, rect, &Point { lng, lat, alt: None });
+    let at = |lng: f64, lat: f64| {
+        screen(
+            projector,
+            rect,
+            &Point {
+                lng,
+                lat,
+                alt: None,
+                speed: None,
+            },
+        )
+    };
     let ring = [at(b.w, b.s), at(b.e, b.s), at(b.e, b.n), at(b.w, b.n)];
     let blue = Color32::from_rgb(0x4C, 0xC9, 0xFF);
     painter.rect_filled(egui::Rect::from_two_pos(ring[0], ring[2]), 0, blue.gamma_multiply(0.06));
@@ -1234,6 +1322,7 @@ impl Plugin for Layers<'_, '_> {
                         lng: c[0],
                         lat: c[1],
                         alt: None,
+                        speed: None,
                     },
                 ))
             };
@@ -1252,6 +1341,7 @@ impl Plugin for Layers<'_, '_> {
                     lng: p[0],
                     lat: p[1],
                     alt: None,
+                    speed: None,
                 },
             ))
         };
@@ -1263,25 +1353,72 @@ impl Plugin for Layers<'_, '_> {
         let (line_main, line_past) = crate::map::others::line_colors(flown_hex.as_deref().unwrap_or(""), false, 0);
         let past = past_colors(&self.look, flown_hex.as_deref().unwrap_or(""), self.track.past.len());
         let _ = line_past;
-        for (flight, color) in self.track.past.iter().zip(&past).filter(|_| flown) {
+        // Once landed, the last flight (the one in progress until the next
+        // arm, else the latest earlier one) in the colours of its speed.
+        let last_past = self.track.past.len().checked_sub(1);
+        let by_speed = flown && self.look.speed_colors && self.landed;
+        let speed_flight = match speed_flight(by_speed, self.track.current.len(), self.track.past.len()) {
+            Some(SpeedFlight::Current) => Some(&self.track.current),
+            Some(SpeedFlight::Past(i)) => self.track.past.get(i),
+            None => None,
+        };
+        let speed_line = speed_flight.and_then(|f| {
+            let scale = crate::map::speed::Scale::of(f)?;
+            let flight = track::smooth(f);
+            let pts = flight.iter().map(|p| screen(projector, rect, p)).collect();
+            Some(crate::map::speed::Line { pts, flight, scale })
+        });
+        let past_is_speed = speed_line.is_some() && self.track.current.len() < 2;
+        for (i, (flight, color)) in self.track.past.iter().zip(&past).enumerate().filter(|_| flown) {
+            if past_is_speed && Some(i) == last_past {
+                continue;
+            }
             let pts: Vec<Pos2> = track::smooth(flight)
                 .iter()
                 .map(|p| screen(projector, rect, p))
                 .collect();
             paint_flight(&painter, &pts, *color, true);
         }
-        if flown {
+        if flown && (speed_line.is_none() || past_is_speed) {
             let pts: Vec<Pos2> = track::smooth(&self.track.current)
                 .iter()
                 .map(|p| screen(projector, rect, p))
                 .collect();
             paint_flight(&painter, &pts, line_main, false);
         }
+        if let Some(line) = &speed_line {
+            crate::map::speed::paint(&painter, line);
+        }
+        let speed_hover = speed_line.as_ref().and_then(|line| {
+            let q = response.hover_pos().filter(|_| !self.measure.active)?;
+            crate::map::speed::nearest(line, q).map(|(at, p)| (at, p, line.scale))
+        });
         if let Some((lng, lat)) = self.home.filter(|_| flown) {
-            paint_home(&painter, screen(projector, rect, &Point { lng, lat, alt: None }));
+            paint_home(
+                &painter,
+                screen(
+                    projector,
+                    rect,
+                    &Point {
+                        lng,
+                        lat,
+                        alt: None,
+                        speed: None,
+                    },
+                ),
+            );
         }
         if let Some((lng, lat)) = self.vehicle {
-            let c = screen(projector, rect, &Point { lng, lat, alt: None });
+            let c = screen(
+                projector,
+                rect,
+                &Point {
+                    lng,
+                    lat,
+                    alt: None,
+                    speed: None,
+                },
+            );
             paint_vehicle_in(
                 &painter,
                 c,
@@ -1302,6 +1439,7 @@ impl Plugin for Layers<'_, '_> {
                         lng: p[0],
                         lat: p[1],
                         alt: None,
+                        speed: None,
                     },
                 ))
             };
@@ -1319,6 +1457,7 @@ impl Plugin for Layers<'_, '_> {
                     lng: p[0],
                     lat: p[1],
                     alt: None,
+                    speed: None,
                 },
             );
             paint_pin(&painter, c);
@@ -1392,10 +1531,14 @@ impl Plugin for Layers<'_, '_> {
                         lng: p[0],
                         lat: p[1],
                         alt: None,
+                        speed: None,
                     },
                 ))
             };
             paint_measure(&painter, ui, &at, self.measure);
+        }
+        if let Some((at, p, scale)) = speed_hover {
+            crate::map::speed::paint_readout(&painter, at, &p, scale, &self.measure.units);
         }
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.run(ui, response, projector, memory.zoom());
@@ -1538,6 +1681,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn only_the_last_flight_is_coloured_by_speed() {
+        assert_eq!(
+            speed_flight(true, 120, 3),
+            Some(SpeedFlight::Current),
+            "the flight just landed"
+        );
+        assert_eq!(
+            speed_flight(true, 0, 3),
+            Some(SpeedFlight::Past(2)),
+            "after a restart: the latest earlier one, never an older one"
+        );
+        assert_eq!(speed_flight(true, 1, 0), None, "a single point is no line");
+        assert_eq!(speed_flight(false, 120, 3), None, "switched off, or still in the air");
+    }
+
+    #[test]
     fn earlier_flights_follow_the_track_switches() {
         let theme_main = style::track();
         let on = TrackLook::default();
@@ -1572,11 +1731,13 @@ mod tests {
             lng: 11.6,
             lat: 48.1,
             alt: None,
+            speed: None,
         });
         m.track.current.push(Point {
             lng: 11.7,
             lat: 48.1,
             alt: None,
+            speed: None,
         });
         m.update(&st(61_000.0));
         assert!(m.track.has_line());
@@ -1588,11 +1749,13 @@ mod tests {
             lng: 11.6,
             lat: 48.1,
             alt: None,
+            speed: None,
         });
         keep.track.current.push(Point {
             lng: 11.7,
             lat: 48.1,
             alt: None,
+            speed: None,
         });
         keep.update(&st(2_000.0));
         assert!(keep.track.has_line());
@@ -1633,7 +1796,7 @@ mod tests {
         assert_eq!(real_fix(None), None);
     }
 
-    fn test_map() -> Map {
+    pub(super) fn test_map() -> Map {
         Map {
             flown: None,
             server: Server::local(1),
@@ -1666,10 +1829,14 @@ mod tests {
             saved_rev: 0,
             three: None,
             three_d: false,
+            pip_on: false,
+            pip: None,
+            preview: None,
             leaving: false,
             view: None,
             planner: false,
             bottom_lift: 0.0,
+            top_lift: 0.0,
             plugins: Default::default(),
         }
     }

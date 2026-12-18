@@ -116,6 +116,7 @@ mod tests {
                 lng: 11.6 + i as f64 * 0.0005,
                 lat: 48.08 + (i % 3) as f64 * 0.0001,
                 alt: Some(50.0),
+                speed: None,
             })
             .collect()
     }

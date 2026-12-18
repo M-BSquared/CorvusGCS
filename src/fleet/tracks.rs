@@ -79,6 +79,7 @@ impl Tracks {
             lng: position[0],
             lat: position[1],
             alt: None,
+            speed: None,
         };
         if !p.lng.is_finite() || !p.lat.is_finite() || (p.lng == 0.0 && p.lat == 0.0) {
             return changed;
@@ -304,11 +305,13 @@ mod tests {
                 lng: 1.0,
                 lat: 1.0,
                 alt: None,
+                speed: None,
             },
             Point {
                 lng: 1.1,
                 lat: 1.1,
                 alt: None,
+                speed: None,
             },
         ];
         t.stash("a", line.clone(), vec![]);
@@ -329,11 +332,13 @@ mod tests {
                 lng: 1.0,
                 lat: 1.0,
                 alt: None,
+                speed: None,
             },
             Point {
                 lng: 1.1,
                 lat: 1.1,
                 alt: None,
+                speed: None,
             },
         ];
         t.stash("a", line.clone(), vec![]);

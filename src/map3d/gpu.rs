@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use eframe::egui;
 use eframe::egui_glow;
@@ -52,17 +53,69 @@ pub fn next_id() -> u64 {
 pub struct MeshData {
     pub id: u64,
     pub verts: Vec<f32>,
-    pub indices: Vec<u32>,
+    /// Shared where many meshes have the same triangles (every leaf of the
+    /// ground has), so they are held once.
+    pub indices: Arc<[u32]>,
+    /// Where the mesh grows out of: what it replaced is drawn first and
+    /// eases into this one (`Morph`), so new heights never jump.
+    pub morph: Option<Morph>,
+}
+
+/// Per vertex, how far the shape a mesh replaced lay above it (metres, may
+/// be negative), and when it was made. The vertex shader draws
+/// `height + delta * (1 - progress)`, so the old shape turns into the new
+/// one over `MORPH_MS`.
+pub struct Morph {
+    pub delta: Vec<f32>,
+    pub born: Instant,
+}
+
+/// How long the ground takes to ease from an old shape to a new one, and a
+/// map image to fade in over the coarser one it replaces (milliseconds).
+pub const MORPH_MS: f32 = 450.0;
+pub const FADE_MS: f32 = 300.0;
+
+/// How far an ease begun at `born` has come at `now`, 0 to 1, smoothed at
+/// both ends.
+pub fn progress(born: Instant, now: Instant, ms: f32) -> f32 {
+    let t = (now.saturating_duration_since(born).as_secs_f32() * 1000.0 / ms).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 impl MeshData {
-    pub fn new(verts: Vec<f32>, indices: Vec<u32>) -> MeshData {
+    pub fn new(verts: Vec<f32>, indices: impl Into<Arc<[u32]>>) -> MeshData {
         debug_assert!(verts.len().is_multiple_of(FLOATS));
         MeshData {
             id: next_id(),
             verts,
-            indices,
+            indices: indices.into(),
+            morph: None,
         }
+    }
+
+    /// The mesh easing in from a shape `delta` metres above it per vertex.
+    /// A delta of the wrong length, or one too small to see, is dropped.
+    pub fn with_morph(mut self, delta: Vec<f32>, born: Instant) -> MeshData {
+        let whole = delta.len() * FLOATS == self.verts.len();
+        if whole && delta.iter().any(|d| d.abs() > 0.05) {
+            self.morph = Some(Morph { delta, born });
+        }
+        self
+    }
+
+    /// How far the mesh has eased into its own shape at `now`; 1 when it
+    /// eases in from nothing.
+    pub fn morph_progress(&self, now: Instant) -> f32 {
+        self.morph.as_ref().map_or(1.0, |m| progress(m.born, now, MORPH_MS))
+    }
+
+    /// The height drawn at `now` for vertex `v`.
+    pub fn height_now(&self, v: usize, now: Instant) -> Option<f32> {
+        let z = *self.verts.get(v * FLOATS + 2)?;
+        Some(match &self.morph {
+            Some(m) => z + m.delta.get(v).copied().unwrap_or(0.0) * (1.0 - self.morph_progress(now)),
+            None => z,
+        })
     }
 }
 
@@ -84,6 +137,10 @@ pub struct Item {
     /// What to draw while `texture` is not on the GPU yet: the nearest
     /// ancestor's image and its own `uv`, so a tile arriving never blinks.
     pub fallback: Option<(Texture, [f32; 4])>,
+    /// The mesh this one replaced, drawn in its stead while this one waits
+    /// for the upload budget of a later frame, so the ground there never
+    /// blinks out when its elevation changes.
+    pub previous: Option<Arc<MeshData>>,
     /// Draw at the view centre's height, for ground with no elevation yet.
     pub flat: bool,
     /// What the vertex shade multiplies where there is no texture.
@@ -115,6 +172,22 @@ pub struct Scene {
     /// The track and other lines: ribbons the depth test hides behind the
     /// ground, blended, a little nearer than the ground they lie on.
     pub line_items: Vec<Item>,
+    /// The flight view's haze, which thickens with distance from the eye.
+    pub fog: Option<Fog>,
+    /// egui.s pass this is drawn in. Two views drawn in one pass (the map
+    /// and the small flight view) count as one frame, so neither lets go of
+    /// what the other just drew.
+    pub pass: u64,
+}
+
+/// Distance fog: what is farther than `start` metres from `eye` (local
+/// metres) fades into `color`, wholly at `end`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fog {
+    pub eye: [f32; 3],
+    pub start: f32,
+    pub end: f32,
+    pub color: [f32; 3],
 }
 
 /// What a frame cost, for the debug overlay and for tests.
@@ -153,6 +226,9 @@ static STATS: Mutex<Stats> = Mutex::new(Stats {
     submit_ms: 0.0,
 });
 static DEFERRED: AtomicBool = AtomicBool::new(false);
+/// Something drawn last frame was still easing in: a mesh into its shape or
+/// an image over the one before it.
+static EASING: AtomicBool = AtomicBool::new(false);
 /// Set once the window is known to have no stencil buffer.
 static NO_STENCIL: AtomicBool = AtomicBool::new(false);
 
@@ -179,6 +255,12 @@ pub fn note_plan(leaves: usize, built: usize, ms: f32) {
 /// Whether the last frame left work for the next one, so the view asks for it.
 pub fn deferred() -> bool {
     DEFERRED.load(Ordering::Relaxed)
+}
+
+/// Whether the last frame drew something still easing in, so the view asks
+/// for the next one.
+pub fn easing() -> bool {
+    EASING.load(Ordering::Relaxed)
 }
 
 /// Objects the GPU keeps by id, each with the frame it was last drawn in.
@@ -252,11 +334,15 @@ struct GlMesh {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     ebo: glow::Buffer,
+    /// `Morph::delta`, for a mesh that eases in.
+    delta: Option<glow::Buffer>,
     count: i32,
 }
 
 struct GlTexture {
     texture: glow::Texture,
+    /// When it was uploaded: it fades in over the image drawn before it.
+    born: Instant,
 }
 
 struct Uniforms {
@@ -269,6 +355,13 @@ struct Uniforms {
     alpha: Option<glow::UniformLocation>,
     use_tex: Option<glow::UniformLocation>,
     tex: Option<glow::UniformLocation>,
+    eye: Option<glow::UniformLocation>,
+    fog: Option<glow::UniformLocation>,
+    fog_color: Option<glow::UniformLocation>,
+    morph: Option<glow::UniformLocation>,
+    uv2: Option<glow::UniformLocation>,
+    tex2: Option<glow::UniformLocation>,
+    mix: Option<glow::UniformLocation>,
 }
 
 struct Gpu {
@@ -278,20 +371,37 @@ struct Gpu {
     textures: Pool<GlTexture>,
     /// Meshes made for one frame, freed when it is drawn.
     scratch: Vec<GlMesh>,
+    /// The egui pass last drawn in; every view drawn in one pass shares it.
     frame: u64,
+    /// What the views drawn so far in this pass have uploaded, so a second
+    /// view does not get a budget of its own on top of the first.
+    spent: Spent,
     anisotropy: Option<f32>,
+    /// The time the frame being drawn eases to.
+    now: Instant,
+}
+
+/// The uploads of one pass, over all the views drawn in it.
+#[derive(Default, Clone, Copy)]
+struct Spent {
+    textures: usize,
+    meshes: usize,
+    upload_ms: f32,
 }
 
 /// What a frame may still upload, and what it did.
 #[derive(Default)]
 struct Budget {
-    started: Option<std::time::Instant>,
     textures: usize,
+    /// Milliseconds spent making textures in this pass.
+    upload_ms: f32,
     meshes: usize,
     transient: u32,
     draws: u32,
     textured: u32,
     deferred: bool,
+    /// Something drawn is still easing in.
+    easing: bool,
 }
 
 /// None until first used. `Err` when this GL cannot run the shaders; the map
@@ -304,31 +414,50 @@ uniform vec3 u_off;   // east, north in metres from the view centre, and minus i
 uniform float u_k;    // true metres per mercator metre at the centre
 uniform float u_flat; // 1 draws at the centre's height
 uniform vec4 u_uv;
+uniform vec3 u_eye;
+uniform float u_morph; // 1 draws the mesh's own heights, 0 those it replaced
+uniform vec4 u_uv2;
 in vec3 a_pos;
 in vec2 a_uv;
 in float a_shade;
+in float a_delta;
 out vec2 v_uv;
+out vec2 v_uv2;
 out float v_shade;
+out float v_dist;
 void main() {
-    float up = u_flat > 0.5 ? 0.0 : a_pos.z + u_off.z;
+    float z = u_morph < 1.0 ? a_pos.z + a_delta * (1.0 - u_morph) : a_pos.z;
+    float up = u_flat > 0.5 ? 0.0 : z + u_off.z;
     vec3 p = vec3(a_pos.xy * u_k + u_off.xy, up);
     gl_Position = u_mvp * vec4(p, 1.0);
     v_uv = u_uv.xy + a_uv * u_uv.zw;
+    v_uv2 = u_uv2.xy + a_uv * u_uv2.zw;
     v_shade = a_shade;
+    v_dist = length(p - u_eye);
 }
 "#;
 
 const FRAGMENT: &str = r#"
 uniform sampler2D u_tex;
+uniform sampler2D u_tex2;
+uniform float u_mix;  // below 1 the image fades in over u_tex2
 uniform float u_use_tex;
 uniform vec3 u_color;
 uniform float u_alpha;
+uniform vec3 u_fog;   // start, end, and 1 when there is fog
+uniform vec3 u_fog_color;
 in vec2 v_uv;
+in vec2 v_uv2;
 in float v_shade;
+in float v_dist;
 out vec4 frag;
 void main() {
     vec3 base = u_use_tex > 0.5 ? texture(u_tex, v_uv).rgb : u_color;
-    frag = vec4(base * v_shade, u_alpha);
+    if (u_use_tex > 0.5 && u_mix < 1.0) {
+        base = mix(texture(u_tex2, v_uv2).rgb, base, u_mix);
+    }
+    float f = u_fog.z > 0.5 ? smoothstep(u_fog.x, u_fog.y, v_dist) : 0.0;
+    frag = vec4(mix(base * v_shade, u_fog_color, f), u_alpha);
 }
 "#;
 
@@ -439,6 +568,7 @@ unsafe fn create(gl: &glow::Context) -> Result<Gpu, String> {
     gl.bind_attrib_location(program, 0, "a_pos");
     gl.bind_attrib_location(program, 1, "a_uv");
     gl.bind_attrib_location(program, 2, "a_shade");
+    gl.bind_attrib_location(program, 3, "a_delta");
     gl.link_program(program);
     gl.detach_shader(program, vs);
     gl.detach_shader(program, fs);
@@ -467,13 +597,22 @@ unsafe fn create(gl: &glow::Context) -> Result<Gpu, String> {
             alpha: u("u_alpha"),
             use_tex: u("u_use_tex"),
             tex: u("u_tex"),
+            eye: u("u_eye"),
+            fog: u("u_fog"),
+            fog_color: u("u_fog_color"),
+            morph: u("u_morph"),
+            uv2: u("u_uv2"),
+            tex2: u("u_tex2"),
+            mix: u("u_mix"),
         },
         program,
         meshes: Pool::new(),
         textures: Pool::new(),
         scratch: Vec::new(),
         frame: 0,
+        spent: Spent::default(),
         anisotropy,
+        now: Instant::now(),
     })
 }
 
@@ -495,7 +634,11 @@ unsafe fn make_mesh(gl: &glow::Context, mesh: &MeshData) -> Option<GlMesh> {
     gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
     gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(&mesh.verts), glow::STATIC_DRAW);
     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
-    gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, as_bytes(&mesh.indices), glow::STATIC_DRAW);
+    gl.buffer_data_u8_slice(
+        glow::ELEMENT_ARRAY_BUFFER,
+        as_bytes(&mesh.indices[..]),
+        glow::STATIC_DRAW,
+    );
     let stride = (FLOATS * 4) as i32;
     gl.enable_vertex_attrib_array(0);
     gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
@@ -503,11 +646,29 @@ unsafe fn make_mesh(gl: &glow::Context, mesh: &MeshData) -> Option<GlMesh> {
     gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, stride, 12);
     gl.enable_vertex_attrib_array(2);
     gl.vertex_attrib_pointer_f32(2, 1, glow::FLOAT, false, stride, 20);
+    let delta = match &mesh.morph {
+        Some(m) => {
+            let Ok(buf) = gl.create_buffer() else {
+                gl.bind_vertex_array(None);
+                gl.delete_vertex_array(vao);
+                gl.delete_buffer(vbo);
+                gl.delete_buffer(ebo);
+                return None;
+            };
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(buf));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(&m.delta), glow::STATIC_DRAW);
+            gl.enable_vertex_attrib_array(3);
+            gl.vertex_attrib_pointer_f32(3, 1, glow::FLOAT, false, 4, 0);
+            Some(buf)
+        }
+        None => None,
+    };
     gl.bind_vertex_array(None);
     Some(GlMesh {
         vao,
         vbo,
         ebo,
+        delta,
         count: mesh.indices.len() as i32,
     })
 }
@@ -516,6 +677,9 @@ unsafe fn free_mesh(gl: &glow::Context, m: &GlMesh) {
     gl.delete_vertex_array(m.vao);
     gl.delete_buffer(m.vbo);
     gl.delete_buffer(m.ebo);
+    if let Some(d) = m.delta {
+        gl.delete_buffer(d);
+    }
 }
 
 impl Gpu {
@@ -552,7 +716,14 @@ impl Gpu {
         if let Some(a) = self.anisotropy {
             gl.tex_parameter_f32(glow::TEXTURE_2D, 0x84FE, a);
         }
-        self.textures.insert(t.id, GlTexture { texture }, self.frame);
+        self.textures.insert(
+            t.id,
+            GlTexture {
+                texture,
+                born: Instant::now(),
+            },
+            self.frame,
+        );
         Some(())
     }
 
@@ -565,9 +736,11 @@ impl Gpu {
             if self.textures.contains(t.id) {
                 return Some((t.id, uv));
             }
-            let spent = b.started.map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
-            if b.textures < UPLOADS_PER_FRAME && (b.textures == 0 || spent < UPLOAD_MS) {
-                if self.upload_texture(gl, t).is_some() {
+            if b.textures < UPLOADS_PER_FRAME && (b.textures == 0 || b.upload_ms < UPLOAD_MS) {
+                let began = std::time::Instant::now();
+                let made = self.upload_texture(gl, t);
+                b.upload_ms += began.elapsed().as_secs_f32() * 1000.0;
+                if made.is_some() {
                     b.textures += 1;
                     return Some((t.id, uv));
                 }
@@ -576,6 +749,20 @@ impl Gpu {
             }
         }
         None
+    }
+
+    /// What the item's own image, `picked` and only just uploaded, fades in
+    /// over: the coarser image drawn before it, with its `uv` and how far the
+    /// fade has come.
+    fn fading_over(&mut self, item: &Item, picked: u64) -> Option<(glow::Texture, [f32; 4], f32)> {
+        if item.texture.as_ref().map(|t| t.id) != Some(picked) {
+            return None;
+        }
+        let born = self.textures.touch(picked, self.frame)?.born;
+        let (under, uv) = item.fallback.as_ref()?;
+        let mix = fade(born, self.now, self.textures.contains(under.id))?;
+        let texture = self.textures.touch(under.id, self.frame)?.texture;
+        Some((texture, *uv, mix))
     }
 
     unsafe fn draw(&mut self, gl: &glow::Context, scene: &Scene, item: &Item, b: &mut Budget) {
@@ -615,19 +802,34 @@ impl Gpu {
             b.transient += 1;
             r
         } else {
-            if !self.meshes.contains(item.mesh.id) {
-                if b.meshes >= MESH_UPLOADS_PER_FRAME {
+            let id = match resident_mesh(item, |id| self.meshes.contains(id), b.meshes < MESH_UPLOADS_PER_FRAME) {
+                Resident::Here(id) => id,
+                Resident::Upload => {
+                    let m = make_mesh(gl, &item.mesh)?;
+                    self.meshes.insert(item.mesh.id, m, self.frame);
+                    b.meshes += 1;
+                    item.mesh.id
+                }
+                Resident::Stand(id) => {
+                    b.deferred = true;
+                    id
+                }
+                Resident::Wait => {
                     b.deferred = true;
                     return None;
                 }
-                let m = make_mesh(gl, &item.mesh)?;
-                self.meshes.insert(item.mesh.id, m, self.frame);
-                b.meshes += 1;
-            }
-            let m = self.meshes.touch(item.mesh.id, self.frame)?;
+            };
+            let m = self.meshes.touch(id, self.frame)?;
             (m.vao, m.count)
         };
+        let drawn = match &item.previous {
+            Some(p) if !item.transient && !self.meshes.contains(item.mesh.id) => p.as_ref(),
+            _ => item.mesh.as_ref(),
+        };
+        let morph = drawn.morph_progress(self.now);
         let picked = self.pick_texture(gl, item, b);
+        let under = picked.and_then(|(id, _)| self.fading_over(item, id));
+        b.easing |= morph < 1.0 || under.is_some();
         let u = &self.uniforms;
         let off = (
             ((item.origin.0 - scene.centre.0) * scene.k) as f32,
@@ -640,6 +842,17 @@ impl Gpu {
         gl.uniform_4_f32(u.uv.as_ref(), uv[0], uv[1], uv[2], uv[3]);
         gl.uniform_3_f32(u.color.as_ref(), item.color[0], item.color[1], item.color[2]);
         gl.uniform_1_f32(u.alpha.as_ref(), item.alpha);
+        gl.uniform_1_f32(u.morph.as_ref(), morph);
+        match under {
+            Some((texture, uv2, mix)) => {
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.active_texture(glow::TEXTURE0);
+                gl.uniform_4_f32(u.uv2.as_ref(), uv2[0], uv2[1], uv2[2], uv2[3]);
+                gl.uniform_1_f32(u.mix.as_ref(), mix);
+            }
+            None => gl.uniform_1_f32(u.mix.as_ref(), 1.0),
+        }
         match picked.and_then(|(id, _)| self.textures.touch(id, self.frame)) {
             Some(t) => {
                 gl.uniform_1_f32(u.use_tex.as_ref(), 1.0);
@@ -655,14 +868,54 @@ impl Gpu {
         Some(count)
     }
 
-    unsafe fn forget_unused(&mut self, gl: &glow::Context) {
+    /// Frees the meshes made for one paint only.
+    unsafe fn free_scratch(&mut self, gl: &glow::Context) {
         for m in self.scratch.drain(..) {
             free_mesh(gl, &m);
         }
+    }
+
+    /// Lets go of what the frames before stopped drawing. Run as a new frame
+    /// begins, so what any view drew in the last one stays.
+    unsafe fn forget_unused(&mut self, gl: &glow::Context) {
         let frame = self.frame;
         self.meshes.sweep(frame, KEEP_FRAMES, MAX_MESHES, |m| free_mesh(gl, &m));
         self.textures
             .sweep(frame, KEEP_FRAMES, MAX_TEXTURES, |t| gl.delete_texture(t.texture));
+    }
+}
+
+/// Which mesh an item is drawn with this frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Resident {
+    /// Its own, already on the GPU.
+    Here(u64),
+    /// Its own, uploaded now.
+    Upload,
+    /// The one it replaced, still on the GPU, while its own waits.
+    Stand(u64),
+    /// Nothing yet.
+    Wait,
+}
+
+/// How far an image uploaded at `born` has faded in over the one drawn
+/// before it, or `None` once it is wholly in or when there is nothing on the
+/// GPU under it to fade from.
+fn fade(born: Instant, now: Instant, under_here: bool) -> Option<f32> {
+    let mix = progress(born, now, FADE_MS);
+    (under_here && mix < 1.0).then_some(mix)
+}
+
+fn resident_mesh(item: &Item, on_gpu: impl Fn(u64) -> bool, may_upload: bool) -> Resident {
+    if on_gpu(item.mesh.id) {
+        Resident::Here(item.mesh.id)
+    } else if may_upload {
+        Resident::Upload
+    } else {
+        match item.previous.as_ref().map(|p| p.id).filter(|id| on_gpu(*id)) {
+            Some(id) => Resident::Stand(id),
+            None => Resident::Wait,
+        }
     }
 }
 
@@ -696,7 +949,14 @@ pub unsafe fn paint(gl: &glow::Context, scene: &Scene) {
         *guard = Some(made);
     }
     let Some(Ok(gpu)) = guard.as_mut() else { return };
-    gpu.frame += 1;
+    let first_of_pass = scene.pass > gpu.frame;
+    if first_of_pass {
+        gpu.forget_unused(gl);
+        DEFERRED.store(false, Ordering::Relaxed);
+        EASING.store(false, Ordering::Relaxed);
+        gpu.frame = scene.pass;
+        gpu.spent = Spent::default();
+    }
 
     gl.depth_mask(true);
     gl.clear_depth_f32(1.0);
@@ -711,10 +971,25 @@ pub unsafe fn paint(gl: &glow::Context, scene: &Scene) {
     gl.uniform_matrix_4_f32_slice(gpu.uniforms.mvp.as_ref(), false, &scene.mvp);
     gl.uniform_1_f32(gpu.uniforms.k.as_ref(), scene.k as f32);
     gl.uniform_1_i32(gpu.uniforms.tex.as_ref(), 0);
+    gl.uniform_1_i32(gpu.uniforms.tex2.as_ref(), 1);
+    gpu.now = Instant::now();
+    match scene.fog {
+        Some(f) => {
+            gl.uniform_3_f32(gpu.uniforms.eye.as_ref(), f.eye[0], f.eye[1], f.eye[2]);
+            gl.uniform_3_f32(gpu.uniforms.fog.as_ref(), f.start, f.end.max(f.start + 1.0), 1.0);
+            gl.uniform_3_f32(gpu.uniforms.fog_color.as_ref(), f.color[0], f.color[1], f.color[2]);
+        }
+        None => {
+            gl.uniform_3_f32(gpu.uniforms.eye.as_ref(), 0.0, 0.0, 0.0);
+            gl.uniform_3_f32(gpu.uniforms.fog.as_ref(), 0.0, 1.0, 0.0);
+        }
+    }
     gl.active_texture(glow::TEXTURE0);
 
     let mut budget = Budget {
-        started: Some(started),
+        textures: gpu.spent.textures,
+        upload_ms: gpu.spent.upload_ms,
+        meshes: gpu.spent.meshes,
         ..Budget::default()
     };
     gl.disable(glow::BLEND);
@@ -750,26 +1025,51 @@ pub unsafe fn paint(gl: &glow::Context, scene: &Scene) {
         }
         gl.enable(glow::POLYGON_OFFSET_FILL);
         gl.polygon_offset(-2.0, -2.0);
-        for item in scene.area_items.iter().filter(|i| !i.volume).chain(&scene.line_items) {
+        for item in scene.area_items.iter().filter(|i| !i.volume) {
             gpu.draw(gl, scene, item, &mut budget);
         }
+        // A line's casing and its colour lie in one plane: were the casing
+        // to write depth, it would hide the colour drawn on it in patches.
+        gl.depth_mask(false);
+        for item in &scene.line_items {
+            gpu.draw(gl, scene, item, &mut budget);
+        }
+        gl.depth_mask(true);
         gl.disable(glow::POLYGON_OFFSET_FILL);
         gl.disable(glow::BLEND);
     }
     gl.bind_vertex_array(None);
     gl.disable(glow::DEPTH_TEST);
-    gpu.forget_unused(gl);
-    DEFERRED.store(budget.deferred, Ordering::Relaxed);
+    gpu.free_scratch(gl);
+    if budget.deferred {
+        DEFERRED.store(true, Ordering::Relaxed);
+    }
+    if budget.easing {
+        EASING.store(true, Ordering::Relaxed);
+    }
+    gpu.spent = Spent {
+        textures: budget.textures,
+        meshes: budget.meshes,
+        upload_ms: budget.upload_ms,
+    };
+    // The numbers are those of the whole pass: every view drawn in it.
     let mut s = STATS.lock().unwrap_or_else(|e| e.into_inner());
-    s.draws = budget.draws;
-    s.textured = budget.textured;
+    if first_of_pass {
+        s.draws = 0;
+        s.textured = 0;
+        s.transient = 0;
+        s.deferred = false;
+        s.submit_ms = 0.0;
+    }
+    s.draws += budget.draws;
+    s.textured += budget.textured;
     s.meshes_uploaded = budget.meshes as u32;
     s.textures_uploaded = budget.textures as u32;
-    s.transient = budget.transient;
-    s.deferred = budget.deferred;
+    s.transient += budget.transient;
+    s.deferred |= budget.deferred;
     s.live_meshes = gpu.meshes.len();
     s.live_textures = gpu.textures.len();
-    s.submit_ms = started.elapsed().as_secs_f32() * 1000.0;
+    s.submit_ms += started.elapsed().as_secs_f32() * 1000.0;
 }
 
 static RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -789,10 +1089,30 @@ pub fn release_pending() -> bool {
 ///
 /// # Safety
 /// Must be called on egui_glow's context, from inside its paint.
-pub unsafe fn release_if_requested(gl: &glow::Context) {
-    if RELEASE.swap(false, Ordering::Relaxed) {
-        destroy(gl);
+pub unsafe fn release_if_requested(gl: &glow::Context, pass: u64) {
+    if !RELEASE.load(Ordering::Relaxed) || still_drawn(pass) {
+        return;
     }
+    RELEASE.store(false, Ordering::Relaxed);
+    destroy(gl);
+}
+
+/// Whether a 3D view drew in `pass` or the one before: the flat map is drawn
+/// before the small flight view over it, so a release asked for then waits
+/// until no view draws any more instead of taking the objects from one that
+/// still does.
+fn still_drawn(pass: u64) -> bool {
+    let guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(Ok(gpu)) => drawn_since(gpu.frame, pass),
+        _ => false,
+    }
+}
+
+/// Whether a view last drawn in pass `last` (0: never) drew in `pass` or the
+/// one before.
+fn drawn_since(last: u64, pass: u64) -> bool {
+    last > 0 && last.saturating_add(1) >= pass
 }
 
 /// Frees the GL objects. Called with the context on the way out.
@@ -828,6 +1148,88 @@ mod tests {
     fn a_mesh_has_whole_vertices() {
         let m = MeshData::new(vec![0.0; FLOATS * 3], vec![0, 1, 2]);
         assert_eq!(m.verts.len() / FLOATS, 3);
+    }
+
+    #[test]
+    fn a_rebuilt_mesh_waiting_for_upload_is_stood_in_for_by_the_one_it_replaced() {
+        let old = Arc::new(MeshData::new(vec![0.0; FLOATS * 3], vec![0, 1, 2]));
+        let new = Arc::new(MeshData::new(vec![0.0; FLOATS * 3], vec![0, 1, 2]));
+        let item = Item {
+            mesh: new.clone(),
+            origin: (0.0, 0.0),
+            texture: None,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            fallback: None,
+            previous: Some(old.clone()),
+            flat: false,
+            color: [1.0; 3],
+            alpha: 1.0,
+            transient: false,
+            volume: false,
+        };
+        let only_old = |id: u64| id == old.id;
+        assert_eq!(resident_mesh(&item, only_old, true), Resident::Upload);
+        assert_eq!(
+            resident_mesh(&item, only_old, false),
+            Resident::Stand(old.id),
+            "past the budget the ground keeps its old shape instead of a hole"
+        );
+        assert_eq!(resident_mesh(&item, |id| id == new.id, false), Resident::Here(new.id));
+        assert_eq!(resident_mesh(&item, |_| false, false), Resident::Wait);
+    }
+
+    #[test]
+    fn a_new_shape_eases_in_from_the_one_it_replaced() {
+        let born = Instant::now();
+        let at = |ms: u64| born + std::time::Duration::from_millis(ms);
+        let mut verts = vec![0.0; FLOATS * 2];
+        verts[2] = 100.0;
+        verts[FLOATS + 2] = 50.0;
+        let m = MeshData::new(verts, vec![0, 1, 1]).with_morph(vec![20.0, -10.0], born);
+        assert_eq!(m.height_now(0, born), Some(120.0), "it starts where the old one was");
+        assert_eq!(m.height_now(1, born), Some(40.0));
+        let half = m.height_now(0, at(MORPH_MS as u64 / 2)).unwrap_or(0.0);
+        assert!((half - 110.0).abs() < 0.5, "half way it is half way: {half}");
+        assert_eq!(m.height_now(0, at(MORPH_MS as u64 + 1)), Some(100.0));
+        assert_eq!(m.morph_progress(at(MORPH_MS as u64 + 1)), 1.0);
+        let mut last = f32::MAX;
+        for ms in (0..=MORPH_MS as u64).step_by(15) {
+            let h = m.height_now(0, at(ms)).unwrap_or(0.0);
+            assert!(h <= last + 1e-4, "the ease never turns back");
+            last = h;
+        }
+    }
+
+    #[test]
+    fn a_shape_too_close_or_of_another_mesh_does_not_ease() {
+        let born = Instant::now();
+        let same = MeshData::new(vec![0.0; FLOATS * 2], vec![0, 1, 1]).with_morph(vec![0.01, -0.02], born);
+        assert!(same.morph.is_none(), "nothing to see, nothing held");
+        let other = MeshData::new(vec![0.0; FLOATS * 2], vec![0, 1, 1]).with_morph(vec![5.0; 3], born);
+        assert!(
+            other.morph.is_none(),
+            "a delta of another mesh is never read past its end"
+        );
+        assert_eq!(other.morph_progress(born), 1.0);
+    }
+
+    #[test]
+    fn a_finer_image_fades_in_over_the_coarser_one_and_then_stands_alone() {
+        let born = Instant::now();
+        let at = |ms: u64| born + std::time::Duration::from_millis(ms);
+        assert_eq!(
+            fade(born, born, true),
+            Some(0.0),
+            "the first frame still shows the old image"
+        );
+        let mid = fade(born, at(FADE_MS as u64 / 2), true).unwrap_or(-1.0);
+        assert!(mid > 0.3 && mid < 0.7, "{mid}");
+        assert_eq!(
+            fade(born, at(FADE_MS as u64 + 1), true),
+            None,
+            "then only the new one is read"
+        );
+        assert_eq!(fade(born, born, false), None, "with nothing under it, it shows at once");
     }
 
     fn caps() -> Caps {
@@ -924,6 +1326,15 @@ mod tests {
         pool.sweep(500, 240, 100, |v| freed.push(v));
         assert_eq!(freed, vec![20]);
         assert!(pool.touch(3, 500).is_none());
+    }
+
+    #[test]
+    fn the_gpu_is_let_go_of_only_once_no_view_draws() {
+        assert!(!drawn_since(0, 5), "never drawn");
+        // The flat map asks in pass 42; the small window drew in 41 and will
+        // draw in 42 after it.
+        assert!(drawn_since(41, 42) && drawn_since(42, 42));
+        assert!(!drawn_since(41, 43));
     }
 
     #[test]

@@ -10,6 +10,13 @@
 
 /// The earth radius of web mercator.
 pub const R: f64 = 6_378_137.0;
+/// The vertical field of view of the flight view: wider than the map's, as a
+/// camera on an aircraft sees.
+pub const FLY_FOV_DEG: f64 = 50.0;
+/// How far the flight view may look up: 20 degrees above the horizon.
+pub const FLY_MAX_PITCH: f64 = 110.0;
+/// The nearest the flight view draws, in metres.
+pub const FLY_NEAR: f64 = 0.8;
 /// MapLibre's vertical field of view.
 pub const FOV_DEG: f64 = 36.87;
 /// `THREE_D_PITCH`: where the camera goes when 3D is switched on.
@@ -92,6 +99,18 @@ pub struct Camera {
     /// The height above sea level of the point looked at; `up` is measured
     /// from it.
     pub ground: f64,
+    /// Set while the camera flies with the aircraft instead of looking down
+    /// at the map: it then sees to the horizon and draws from close by.
+    pub fly: Option<Fly>,
+}
+
+/// What a flying camera needs beyond where it is and where it looks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fly {
+    /// How far it sees, in metres: the ground beyond is not drawn.
+    pub sight: f64,
+    /// The height above sea level of the ground under the camera.
+    pub floor: f64,
 }
 
 impl Camera {
@@ -99,9 +118,56 @@ impl Camera {
         self.lat.to_radians().cos()
     }
 
+    /// The vertical field of view in degrees.
+    pub fn fov(&self) -> f64 {
+        if self.fly.is_some() {
+            FLY_FOV_DEG
+        } else {
+            FOV_DEG
+        }
+    }
+
+    /// The steepest the camera may look: straight ahead and a little up
+    /// while flying, 60 degrees from straight down over the map.
+    pub fn max_pitch(&self) -> f64 {
+        if self.fly.is_some() {
+            FLY_MAX_PITCH
+        } else {
+            MAX_PITCH
+        }
+    }
+
+    /// Metres from the camera that are worth drawing ground out to.
+    pub fn reach(&self) -> f64 {
+        match self.fly {
+            Some(f) => f.sight,
+            None => self.distance() * 30.0,
+        }
+    }
+
     /// Focal length in pixels.
     pub fn focal(&self) -> f64 {
-        (self.size.1 / 2.0) / (FOV_DEG.to_radians() / 2.0).tan()
+        (self.size.1 / 2.0) / (self.fov().to_radians() / 2.0).tan()
+    }
+
+    /// Points the camera from `eye` at `target`, both east, north and up in
+    /// metres of the current frame: the centre moves to the target, which
+    /// is then what the camera looks at from the eye. The horizon stays level.
+    pub fn aim(&mut self, eye: V3, target: V3) {
+        let d = sub(target, eye);
+        let flat = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        let dist = (flat * flat + d[2] * d[2]).sqrt().max(0.5);
+        let (lng, lat) = self.geo_of(target[0], target[1]);
+        let ground = self.ground + target[2];
+        if flat > 1e-6 {
+            self.bearing = d[0].atan2(d[1]).to_degrees().rem_euclid(360.0);
+        }
+        self.pitch = 90.0 + d[2].atan2(flat.max(1e-9)).to_degrees();
+        self.set_centre((lng, lat));
+        self.ground = ground;
+        let mpp = dist / self.focal();
+        let world = 2.0 * std::f64::consts::PI * R * self.lat.to_radians().cos();
+        self.zoom = (world / (256.0 * mpp)).log2();
     }
 
     /// Metres between the camera and the point it looks at.
@@ -112,7 +178,19 @@ impl Camera {
     /// How far along the view the nearest thing drawn is, in metres: nothing
     /// nearer is on the screen.
     pub fn near(&self) -> f64 {
-        self.distance() * 0.02
+        if self.fly.is_some() {
+            FLY_NEAR
+        } else {
+            self.distance() * 0.02
+        }
+    }
+
+    /// How far along the view the farthest thing drawn is, in metres.
+    pub fn far(&self) -> f64 {
+        match self.fly {
+            Some(f) => f.sight * 1.25 + self.distance(),
+            None => self.distance() * 60.0,
+        }
     }
 
     /// Where the camera is and which way it faces, in local metres.
@@ -141,7 +219,7 @@ impl Camera {
         let (w, h) = self.size;
         let focal = self.focal();
         let near = self.near();
-        let far = self.distance() * 60.0;
+        let far = self.far();
         let a = (far + near) / (far - near);
         let b = -2.0 * far * near / (far - near);
         let row = |v: V3, s: f64| [v[0] * s, v[1] * s, v[2] * s, -dot(v, pos) * s];
@@ -227,20 +305,45 @@ impl Camera {
     /// the plane `up` metres above the centre's ground; `None` when the ray
     /// does not go down to it (above the horizon).
     pub fn ground_at(&self, x: f64, y: f64, up: f64) -> Option<(f64, f64)> {
-        let (pos, r, u, f) = self.basis();
-        let k = 1.0 / self.focal();
-        let dx = (x - self.size.0 / 2.0) * k;
-        let dy = -(y - self.size.1 / 2.0) * k;
-        let ray = [
-            f[0] + r[0] * dx + u[0] * dy,
-            f[1] + r[1] * dx + u[1] * dy,
-            f[2] + r[2] * dx + u[2] * dy,
-        ];
+        let (pos, ray) = self.ray(x, y);
         if ray[2] >= -1e-9 {
             return None;
         }
         let t = (up - pos[2]) / ray[2];
         (t > 0.0).then(|| (pos[0] + ray[0] * t, pos[1] + ray[1] * t))
+    }
+
+    /// Where the ray through pixel `(x, y)` starts, and which way it goes
+    /// (not of unit length).
+    pub fn ray(&self, x: f64, y: f64) -> (V3, V3) {
+        let (pos, r, u, f) = self.basis();
+        let k = 1.0 / self.focal();
+        let dx = (x - self.size.0 / 2.0) * k;
+        let dy = -(y - self.size.1 / 2.0) * k;
+        (
+            pos,
+            [
+                f[0] + r[0] * dx + u[0] * dy,
+                f[1] + r[1] * dx + u[1] * dy,
+                f[2] + r[2] * dx + u[2] * dy,
+            ],
+        )
+    }
+
+    /// The east and north where the ray through pixel `(x, y)` meets the
+    /// plane `up` metres above the centre's ground, or, for a ray that does
+    /// not go down to it, the point `reach` metres out along it on the level.
+    pub fn ground_or_reach(&self, x: f64, y: f64, up: f64, reach: f64) -> (f64, f64) {
+        if let Some(hit) = self.ground_at(x, y, up) {
+            return hit;
+        }
+        let (pos, ray) = self.ray(x, y);
+        let flat = (ray[0] * ray[0] + ray[1] * ray[1]).sqrt();
+        if flat < 1e-9 {
+            let b = self.bearing.to_radians();
+            return (pos[0] + b.sin() * reach, pos[1] + b.cos() * reach);
+        }
+        (pos[0] + ray[0] / flat * reach, pos[1] + ray[1] / flat * reach)
     }
 
     /// Moves the centre so the ground that was under pixel `from` is under
@@ -271,6 +374,9 @@ impl Camera {
     /// metres above the ground under it. `ground` answers the height above
     /// sea level at a longitude and latitude, `None` where it is not known.
     pub fn keep_above(&mut self, ground: impl Fn(f64, f64) -> Option<f64>, margin: f64) {
+        if self.fly.is_some() {
+            return;
+        }
         for _ in 0..=MAX_PITCH as usize {
             let (pos, ..) = self.basis();
             let (lng, lat) = self.geo_of(pos[0], pos[1]);
@@ -299,7 +405,7 @@ impl Camera {
         .iter()
         .all(|v| v.is_finite())
             && (MIN_ZOOM - 1.0..=30.0).contains(&self.zoom)
-            && (0.0..=MAX_PITCH).contains(&self.pitch)
+            && (0.0..=self.max_pitch()).contains(&self.pitch)
             && self.lat.abs() <= MAX_LAT
             && self.lng.abs() <= 180.0
             && (-12_000.0..=12_000.0).contains(&self.ground)
@@ -311,7 +417,7 @@ impl Camera {
     /// the zoom, the latitude, the longitude and the ground. What is not
     /// finite stays so, for `is_sane` to see.
     pub fn clamp(&mut self) {
-        self.pitch = self.pitch.clamp(0.0, MAX_PITCH);
+        self.pitch = self.pitch.clamp(0.0, self.max_pitch());
         self.zoom = self.zoom.clamp(MIN_ZOOM - 1.0, 30.0);
         self.lat = self.lat.clamp(-MAX_LAT, MAX_LAT);
         if self.lng.is_finite() {
@@ -324,7 +430,7 @@ impl Camera {
     /// Turns by `dx` px and tilts by `dy` px of a right drag.
     pub fn turn(&mut self, dx: f64, dy: f64) {
         self.bearing = (self.bearing + dx * 0.4).rem_euclid(360.0);
-        self.pitch = (self.pitch - dy * 0.25).clamp(0.0, MAX_PITCH);
+        self.pitch = (self.pitch - dy * 0.25).clamp(0.0, self.max_pitch());
     }
 }
 
@@ -341,6 +447,7 @@ mod tests {
             bearing,
             size: (800.0, 600.0),
             ground: 500.0,
+            fly: None,
         }
     }
 

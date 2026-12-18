@@ -5,6 +5,7 @@
 
 pub mod buildings;
 pub mod camera;
+pub mod fly;
 pub mod gpu;
 mod overlays;
 pub mod panel;
@@ -14,8 +15,8 @@ pub mod tile_cache;
 mod trail;
 pub mod trees;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use eframe::egui::{self, Color32, Mesh, Pos2, Rect, Stroke, Vec2};
 use eframe::egui_glow;
@@ -67,6 +68,8 @@ const CELL_MESHES_PER_FRAME: usize = 2;
 /// `BUILDING_REACH_MIN` metres.
 const BUILDING_REACH: f64 = 6.0;
 const BUILDING_REACH_MIN: f64 = 800.0;
+/// Metres out the flight view draws buildings and trees at most.
+const FLY_BUILDING_REACH: f64 = 2500.0;
 const TEXTURES: usize = 320;
 const IMAGE_CACHE: usize = 400;
 /// Decoded imagery held at most, in bytes: tiles are 256 pixels at four bytes,
@@ -78,6 +81,9 @@ const FEATURE_CELL_CAP: usize = 64;
 /// `HILLSHADE_EXAGGERATION` of the web map, 0.35, to the letter; the shade is
 /// painted into vertex colours here and not drawn as a layer.
 const SHADE: f32 = 0.35;
+/// Metres around a building outline where a surface model is taken down to
+/// the street too: the model blurs a roof a pixel or two past its walls.
+const FOOTING_MARGIN_M: f64 = 1.5;
 /// `GROUND_COLOR`: what the ground is where its imagery has not come.
 const GROUND_COLOR: [u8; 3] = [0x8B, 0x90, 0x81];
 /// The light of MapLibre's hillshade: from 335 degrees, 45 above the ground.
@@ -99,10 +105,19 @@ pub struct Layers3d<'a> {
     pub track_color: Color32,
     /// One colour per earlier flight, oldest first.
     pub past_colors: Vec<Color32>,
-    /// A thin line at the height flown, above the track on the ground.
+    /// A line at the height flown, above the track on the ground.
     pub in_air: bool,
+    /// How wide the flown track is drawn, 1 the normal width.
+    pub track_width: f64,
     /// False while a marker drag owns the primary pointer so the camera does not pan underneath it.
     pub allow_pan: bool,
+    /// The aircraft the flight view follows: the flown one, or a previewed plan.
+    pub pose: Option<fly::Pose>,
+    /// The units the flight view reads out in.
+    pub units: crate::data::units::Units,
+    /// Room the page's own controls keep at the top and the bottom of the
+    /// view, in points: the readouts of the flight view stay between.
+    pub room: (f32, f32),
 }
 
 /// What the pointer did to the camera this frame.
@@ -165,14 +180,16 @@ pub struct Map3d {
     pub cam: Camera,
     source: String,
     max_zoom: u8,
-    imagery: TileCache<egui::ColorImage>,
+    /// The caches are shared with a second view of the same map (the small
+    /// flight view), which then fetches, holds and uploads nothing twice.
+    imagery: Arc<TileCache<egui::ColorImage>>,
     server: Server,
     ctx: egui::Context,
     /// The elevation in use and the base layer it was chosen for.
-    terrain: Option<Terrain>,
+    terrain: Option<Arc<Terrain>>,
     /// The default model, drawn where the chosen one has no tile (an own
     /// model covers only its survey).
-    fallback: Option<Terrain>,
+    fallback: Option<Arc<Terrain>>,
     terrain_for: String,
     /// The operator's pick, `auto` or an elevation model id.
     pub choice: String,
@@ -184,12 +201,13 @@ pub struct Map3d {
     user_set_choice: bool,
     user_set_full: bool,
     user_set_trees: bool,
-    buildings: Option<TileCache<Vec<Building>>>,
-    trees: Option<TileCache<Vec<Tree>>>,
+    buildings: Option<Arc<TileCache<Vec<Building>>>>,
+    trees: Option<Arc<TileCache<Vec<Tree>>>>,
     /// The id the GPU knows each tile's image by; a weak reference lets
     /// `imagery.trim()` free evicted tile pixels without keeping them pinned.
-    tex_ids: HashMap<Key, (Weak<egui::ColorImage>, u64)>,
-    used: Vec<Key>,
+    tex_ids: TexIds,
+    /// The egui pass being drawn.
+    pass: u64,
     leaf_meshes: HashMap<(u8, u32, u32), LeafMesh>,
     cell_meshes: HashMap<(u32, u32), CellMesh<Building>>,
     tree_meshes: HashMap<(u32, u32), CellMesh<Tree>>,
@@ -211,21 +229,120 @@ pub struct Map3d {
     /// The last camera every number of which was one to draw from: a frame
     /// that leaves the camera broken goes back to it.
     sane: Option<Camera>,
+    /// The flight view: where its camera sits and what it sees.
+    pub flight: fly::Flight,
+    /// What the flight view read out last frame.
+    pub hud: Option<fly::Hud>,
+    user_set_flight: bool,
 }
 
 /// An elevation tile and the part `(u0, v0, size)` of it a leaf covers.
+/// Whether a two finger gesture centred at `at` belongs to the view of `resp`:
+/// over it, and no widget on top of it there.
+fn own_touch(ui: &egui::Ui, resp: &egui::Response, at: Pos2) -> bool {
+    resp.rect.contains(at)
+        && ui.ctx().layer_id_at(at).is_none_or(|l| l == resp.layer_id)
+        && (resp.hovered() || resp.dragged() || !ui.input(|i| i.pointer.has_pointer()))
+}
+
+/// Whether two views read the same cache, or neither has one.
+fn same<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Per tile: its image, the id the GPU knows it by, and the pass it was
+/// last drawn in by any view.
+type IdTable = HashMap<Key, (Weak<egui::ColorImage>, u64, u64)>;
+type TexIds = Arc<Mutex<IdTable>>;
+
 type Dem = (Arc<DemTile>, (f64, f64, f64));
 
+/// A leaf's images: its own, then its fallback, each with the part it covers.
+type Imagery = [Option<(gpu::Texture, Rect)>; 2];
+
+/// Leaves by zoom, column, row and copy of the world.
+type LeafSet = HashSet<(u8, u32, u32, i32)>;
+
 /// A leaf's images (its own, then its fallback) and its elevation.
-type Wanted = ([Option<(gpu::Texture, Rect)>; 2], Option<Dem>);
+type Wanted = (Imagery, Option<Dem>);
 
 /// The mesh of one leaf, and the elevation it was made from.
 struct LeafMesh {
     dem: Option<Dem>,
-    tree_mask_gen: u64,
+    /// What its surface model was flattened under (`carve_key`), 0 for nothing.
+    carve: u64,
     mesh: Arc<MeshData>,
+    /// The mesh this one replaced, drawn while this one waits for the GPU,
+    /// and the frame after which it is let go.
+    previous: Option<(Arc<MeshData>, u64)>,
     used: u64,
 }
+
+/// What `carve_key` reads of one cell: its trees and its buildings' footings.
+type CarveCell = (Option<Arc<Vec<Tree>>>, Option<Arc<Vec<buildings::Footing>>>);
+/// The cells read in one frame, each once.
+type CarveCells = HashMap<(u32, u32), CarveCell>;
+
+/// A leaf's mesh to draw, the one it replaced, and whether it has no elevation.
+type LeafDraw = (Arc<MeshData>, Option<Arc<MeshData>>, bool);
+
+impl LeafMesh {
+    fn draw(&self) -> LeafDraw {
+        (
+            self.mesh.clone(),
+            self.previous.as_ref().map(|p| p.0.clone()),
+            self.dem.is_none(),
+        )
+    }
+}
+
+/// What a leaf of a surface model is flattened under (`Map3d::carve_inputs`):
+/// trees as web mercator centre and radius with the bare relief they stand
+/// on, and building footings.
+#[derive(Default)]
+struct Carve {
+    trees: Vec<(f64, f64, f64)>,
+    bare: Option<Dem>,
+    footings: Vec<buildings::Footing>,
+}
+
+/// Leaf meshes kept at most: those in view and, for a while, those just
+/// left, which stand in when the level of detail changes back.
+const LEAF_MESHES_HELD: usize = MAX_LEAVES * 3 / 2;
+
+/// Lets go of the leaf meshes not drawn for a while once more than `cap`
+/// are held, then of the longest unused until `cap` are left; what `frame`
+/// drew stays.
+fn trim_leaf_meshes(meshes: &mut HashMap<(u8, u32, u32), LeafMesh>, frame: u64, cap: usize) {
+    if meshes.len() <= cap {
+        return;
+    }
+    meshes.retain(|_, m| m.used + 30 >= frame);
+    if meshes.len() > cap {
+        let mut by_age: Vec<(u64, (u8, u32, u32))> = meshes
+            .iter()
+            .filter(|(_, m)| m.used < frame)
+            .map(|(k, m)| (m.used, *k))
+            .collect();
+        by_age.sort_unstable();
+        let over = meshes.len() - cap;
+        for (_, k) in by_age.into_iter().take(over) {
+            meshes.remove(&k);
+        }
+    }
+}
+
+/// Whether a strict ancestor of `l` is in `parents`.
+fn covered_by(parents: &LeafSet, l: Leaf) -> bool {
+    !parents.is_empty() && (1..=l.z).any(|d| parents.contains(&(l.z - d, l.x >> d, l.y >> d, l.wrap)))
+}
+
+/// Frames a replaced mesh is kept to stand in for its successor.
+const PREVIOUS_FRAMES: u64 = 4;
 
 /// Builder turning a decoded cell slice into a 3D mesh anchored at an origin.
 type CellMeshBuilder<T> =
@@ -233,11 +350,20 @@ type CellMeshBuilder<T> =
 /// One decoded cell keyed by its grid `(x, y)` coordinates.
 type DecodedCell<T> = ((u32, u32), Arc<Vec<T>>);
 
-/// The mesh of one cell of buildings or trees, the answer and terrain generation it was made from.
+/// Footings of a cell of buildings, from its answer and the ground.
+type FootingBuilder<T> = fn(&[T], &dyn Fn(f64, f64) -> Option<f64>) -> Vec<buildings::Footing>;
+
+/// The mesh of one cell of buildings or trees, the answer and the ground it
+/// was made from: the terrain generation it was last checked at, and the
+/// signature of the elevation tiles under it (`Terrain::signature`).
 struct CellMesh<T> {
     cell: Arc<Vec<T>>,
     terrain_gen: u64,
+    terrain_sig: u64,
     mesh: Option<Arc<MeshData>>,
+    previous: Option<(Arc<MeshData>, u64)>,
+    /// Where a surface model is flattened for the cell's buildings.
+    footings: Option<Arc<Vec<buildings::Footing>>>,
     used: u64,
 }
 
@@ -250,6 +376,37 @@ fn tile_mercator(z: u8, x: f64, y: f64) -> (f64, f64) {
 
 impl Map3d {
     pub fn new(ctx: &egui::Context, server: &Server, source: &str, max_zoom: u8) -> Map3d {
+        let imagery = TileCache::weighed(ctx, server, IMAGE_CACHE, image_bytes, IMAGE_BYTES, decode_image);
+        let mut m = Map3d::reading(ctx, server, source, max_zoom, Arc::new(imagery));
+        m.saved = Some({
+            let s = server.clone();
+            Pending::spawn(ctx, move || http::get_json(&s, "/api/config"))
+        });
+        m
+    }
+
+    /// A second view of the map `main` shows, reading the world from its
+    /// caches. It starts no fetching of its own and asks for no settings:
+    /// those are `main`'s.
+    pub fn sharing(main: &Map3d) -> Map3d {
+        let mut m = Map3d::reading(
+            &main.ctx,
+            &main.server,
+            &main.source,
+            main.max_zoom,
+            main.imagery.clone(),
+        );
+        m.share_feeds(main);
+        m
+    }
+
+    fn reading(
+        ctx: &egui::Context,
+        server: &Server,
+        source: &str,
+        max_zoom: u8,
+        imagery: Arc<TileCache<egui::ColorImage>>,
+    ) -> Map3d {
         Map3d {
             cam: Camera {
                 lng: 0.0,
@@ -259,10 +416,11 @@ impl Map3d {
                 bearing: 0.0,
                 size: (800.0, 600.0),
                 ground: 0.0,
+                fly: None,
             },
             source: source.to_string(),
             max_zoom,
-            imagery: TileCache::weighed(ctx, server, IMAGE_CACHE, image_bytes, IMAGE_BYTES, decode_image),
+            imagery,
             server: server.clone(),
             ctx: ctx.clone(),
             terrain: None,
@@ -276,12 +434,9 @@ impl Map3d {
             user_set_trees: false,
             buildings: None,
             trees: None,
-            saved: Some({
-                let s = server.clone();
-                Pending::spawn(ctx, move || http::get_json(&s, "/api/config"))
-            }),
-            tex_ids: HashMap::new(),
-            used: Vec::new(),
+            saved: None,
+            tex_ids: Arc::new(Mutex::new(HashMap::new())),
+            pass: 0,
             leaf_meshes: HashMap::new(),
             cell_meshes: HashMap::new(),
             tree_meshes: HashMap::new(),
@@ -294,6 +449,9 @@ impl Map3d {
             zoom_goal: None,
             blank_since: None,
             sane: None,
+            flight: fly::Flight::default(),
+            hud: None,
+            user_set_flight: false,
         }
     }
 
@@ -371,33 +529,131 @@ impl Map3d {
         if self.source != id {
             self.source = id.to_string();
             self.imagery.clear();
-            self.tex_ids.clear();
+            self.ids().clear();
         }
         self.max_zoom = max_zoom;
     }
 
     /// Lets go of everything the view holds for drawing, for when it is left:
-    /// tiles, meshes and (through the GPU's own release) the textures. What
-    /// the operator chose stays.
+    /// its meshes, and the tiles too unless another view still reads them.
+    /// The GPU's objects go with `gpu::request_release`, which the owner of
+    /// the views asks for once none of them draws. What the operator chose
+    /// stays.
     pub fn release(&mut self) {
-        self.imagery.clear();
-        for t in self.terrain.iter().chain(self.fallback.iter()) {
-            t.clear();
+        if self.reads_alone() {
+            self.imagery.clear();
+            for t in self.terrain.iter().chain(self.fallback.iter()) {
+                t.clear();
+            }
+            if let Some(b) = &self.buildings {
+                b.clear();
+            }
+            if let Some(t) = &self.trees {
+                t.clear();
+            }
+            self.ids().clear();
         }
-        if let Some(b) = &self.buildings {
-            b.clear();
-        }
-        if let Some(t) = &self.trees {
-            t.clear();
-        }
-        self.tex_ids.clear();
-        self.used.clear();
         self.leaf_meshes.clear();
         self.cell_meshes.clear();
         self.tree_meshes.clear();
         self.draped.clear();
         self.trails.clear();
-        gpu::request_release();
+    }
+
+    /// Holds the texture ids to their bound. What any view drew in this pass
+    /// or the last stays, so trimming never takes the id of a tile the other
+    /// view just drew: it would be uploaded again under a new one.
+    fn trim_texture_ids(&self) {
+        let pass = self.pass;
+        let mut ids = self.ids();
+        if ids.len() > TEXTURES {
+            ids.retain(|_, (held, _, used)| held.strong_count() > 0 || used.saturating_add(1) >= pass);
+            if ids.len() > TEXTURES {
+                ids.retain(|_, (_, _, used)| used.saturating_add(1) >= pass);
+            }
+        }
+    }
+
+    /// Puts a tile in the imagery cache, for the tests of the views' owner.
+    #[cfg(test)]
+    pub(crate) fn hold_tile_for_test(&self) {
+        self.imagery
+            .insert_ready((self.source.clone(), 1, 0, 0), egui::ColorImage::example());
+    }
+
+    /// How many imagery tiles are held.
+    #[cfg(test)]
+    pub(crate) fn held_tiles(&self) -> usize {
+        self.imagery.held()
+    }
+
+    /// Whether no other view reads this one's caches.
+    fn reads_alone(&self) -> bool {
+        Arc::strong_count(&self.imagery) == 1 && Arc::strong_count(&self.tex_ids) == 1
+    }
+
+    /// The texture ids, whatever a panic elsewhere left in the lock.
+    fn ids(&self) -> MutexGuard<'_, IdTable> {
+        self.tex_ids.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reads the world from `main`'s caches from now on: its base layer,
+    /// elevation, buildings, trees and texture ids, and the operator's
+    /// choices on them. A cache only this view has made so far (buildings
+    /// the main view never drew) stays, for `main` to take with
+    /// `adopt_features`.
+    pub fn share_feeds(&mut self, main: &Map3d) {
+        if !Arc::ptr_eq(&self.imagery, &main.imagery) {
+            self.imagery = main.imagery.clone();
+            self.leaf_meshes.clear();
+        }
+        if !Arc::ptr_eq(&self.tex_ids, &main.tex_ids) {
+            self.tex_ids = main.tex_ids.clone();
+        }
+        if !same(&self.terrain, &main.terrain) || !same(&self.fallback, &main.fallback) {
+            self.terrain = main.terrain.clone();
+            self.fallback = main.fallback.clone();
+            self.leaf_meshes.clear();
+            self.cell_meshes.clear();
+            self.tree_meshes.clear();
+        }
+        if main.buildings.is_some() && !same(&self.buildings, &main.buildings) {
+            self.buildings = main.buildings.clone();
+            self.cell_meshes.clear();
+        }
+        if main.trees.is_some() && !same(&self.trees, &main.trees) {
+            self.trees = main.trees.clone();
+            self.tree_meshes.clear();
+        }
+        if self.source != main.source {
+            self.source = main.source.clone();
+        }
+        self.max_zoom = main.max_zoom;
+        if self.choice != main.choice {
+            self.choice = main.choice.clone();
+        }
+        if self.terrain_for != main.terrain_for {
+            self.terrain_for = main.terrain_for.clone();
+        }
+        if self.full != main.full {
+            self.full = main.full;
+            self.cell_meshes.clear();
+        }
+        if self.trees_on != main.trees_on {
+            self.trees_on = main.trees_on;
+            self.tree_meshes.clear();
+        }
+    }
+
+    /// Takes the building and tree caches `other` made while this view drew
+    /// none, so both read one and closing `other` stops no fetching.
+    pub fn adopt_features(&mut self, other: &Map3d) {
+        if self.buildings.is_none() {
+            self.buildings = other.buildings.clone();
+        }
+        if self.trees.is_none() {
+            self.trees = other.trees.clone();
+        }
     }
 
     /// The map service of the base layer, which pairs it with a model.
@@ -436,6 +692,22 @@ impl Map3d {
                     self.trees_on = d == "on";
                 }
             }
+            if !self.user_set_flight {
+                let read = |key: &str| {
+                    r.as_ref()
+                        .ok()
+                        .and_then(|c| c.pointer(&format!("/config/map/{key}")))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|v| v.trim().parse::<f64>().ok())
+                        .filter(|v| v.is_finite())
+                };
+                if let Some(v) = read("fly_sight") {
+                    self.flight.sight = v.clamp(fly::SIGHTS[0], fly::SIGHTS[fly::SIGHTS.len() - 1]);
+                }
+                if let Some(v) = read("fly_warning") {
+                    self.flight.warn = v.clamp(0.0, fly::WARNINGS[fly::WARNINGS.len() - 1]);
+                }
+            }
             if !self.user_set_choice {
                 if let Some(c) = r.ok().and_then(|c| {
                     c.pointer("/config/map/terrain_source")
@@ -462,8 +734,8 @@ impl Map3d {
                 self.fallback = (spec.id != default)
                     .then(|| terrain::catalogue(sources).into_iter().find(|d| d.id == default))
                     .flatten()
-                    .map(|d| Terrain::new(&self.ctx, &self.server, d));
-                self.terrain = Some(Terrain::new(&self.ctx, &self.server, spec));
+                    .map(|d| Arc::new(Terrain::new(&self.ctx, &self.server, d)));
+                self.terrain = Some(Arc::new(Terrain::new(&self.ctx, &self.server, spec)));
                 self.cell_meshes.clear();
                 self.tree_meshes.clear();
             }
@@ -541,6 +813,11 @@ impl Map3d {
         self.known_ground(lng, lat).unwrap_or(self.cam.ground)
     }
 
+    /// The height above sea level of the ground at a place, once loaded.
+    pub fn ground_height(&self, lng: f64, lat: f64) -> Option<f64> {
+        self.known_ground(lng, lat)
+    }
+
     /// The ground height at a position from the elevation loaded, `None`
     /// while none is.
     fn known_ground(&self, lng: f64, lat: f64) -> Option<f64> {
@@ -565,27 +842,7 @@ impl Map3d {
     /// the screen corners met with the ground, and past the horizon the
     /// farthest that is worth drawing.
     fn ground_box(&self) -> ((f64, f64), (f64, f64)) {
-        let c = &self.cam;
-        let reach = c.distance() * 30.0;
-        let mut min = (f64::MAX, f64::MAX);
-        let mut max = (f64::MIN, f64::MIN);
-        let (w, h) = c.size;
-        for (sx, sy) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h), (w / 2.0, 0.0), (w / 2.0, h)] {
-            let flat = c.ground_at(sx, sy, 0.0).unwrap_or_else(|| {
-                let b = c.bearing.to_radians();
-                (b.sin() * reach, b.cos() * reach)
-            });
-            // The ground is not a plane: a ridge near the bottom of the view
-            // meets the ray sooner than the plane does, a valley later.
-            let mut hits = vec![flat];
-            hits.extend(RELIEF.iter().filter_map(|up| c.ground_at(sx, sy, *up)));
-            for (e, n) in hits {
-                let (e, n) = (e.clamp(-reach, reach), n.clamp(-reach, reach));
-                min = (min.0.min(e), min.1.min(n));
-                max = (max.0.max(e), max.1.max(n));
-            }
-        }
-        (min, max)
+        view_box(&self.cam, self.cam.reach())
     }
 
     /// The tiles that make the ground: split by how big they look.
@@ -594,7 +851,15 @@ impl Map3d {
         let k = c.lat.to_radians().cos();
         let (cx, cy) = crate::map3d::camera::mercator(c.lng, c.lat);
         let (min, max) = self.ground_box();
-        let z0 = (c.zoom.floor() as i32 - 4).clamp(0, self.deepest_leaf() as i32) as u8;
+        let z0 = match c.fly {
+            // Roots about half the sight across: a handful reach the horizon.
+            Some(f) => {
+                let world = 2.0 * std::f64::consts::PI * crate::map3d::camera::R * c.lat.to_radians().cos();
+                (world / (f.sight / 2.0).max(1.0)).log2().floor() as i32
+            }
+            None => c.zoom.floor() as i32 - 4,
+        }
+        .clamp(0, self.deepest_leaf() as i32) as u8;
         let n_tiles = 2f64.powi(z0 as i32);
         let world = 2.0 * std::f64::consts::PI * crate::map3d::camera::R;
         let to_tile = |mx: f64, my: f64| {
@@ -670,11 +935,27 @@ impl Map3d {
         // How far along the view the tile is, nearest corner, but never
         // nearer than a third of the camera's distance: a tile under the
         // camera is split as far as one just in front of it, not endlessly.
-        let depth = pts
-            .iter()
-            .map(|p| c.clip(*p)[2])
-            .fold(f64::MAX, f64::min)
-            .max(c.distance() * 0.3);
+        let depth = match c.fly {
+            // Flying, the ground under the camera is as far as the camera
+            // is high, whatever the direction it looks in.
+            Some(f) => {
+                let eye = c.view().pos;
+                let (lo, hi) = pts
+                    .iter()
+                    .fold(((f64::MAX, f64::MAX), (f64::MIN, f64::MIN)), |(lo, hi), p| {
+                        ((lo.0.min(p[0]), lo.1.min(p[1])), (hi.0.max(p[0]), hi.1.max(p[1])))
+                    });
+                let dx = eye[0].clamp(lo.0, hi.0) - eye[0];
+                let dy = eye[1].clamp(lo.1, hi.1) - eye[1];
+                let up = (c.ground + eye[2] - f.floor).max(0.0);
+                (dx * dx + dy * dy + up * up).sqrt().max(2.0)
+            }
+            None => pts
+                .iter()
+                .map(|p| c.clip(*p)[2])
+                .fold(f64::MAX, f64::min)
+                .max(c.distance() * 0.3),
+        };
         let px = metres / depth * c.focal();
         if px > SPLIT_PX && l.z < deepest && out.len() < MAX_LEAVES {
             for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
@@ -695,22 +976,26 @@ impl Map3d {
 
     /// The id the GPU knows a tile's image by.
     fn texture_of(&mut self, key: &Key, image: Arc<egui::ColorImage>) -> gpu::Texture {
-        let id = match self.tex_ids.get(key) {
-            Some((held, id)) if held.upgrade().as_ref().is_some_and(|h| Arc::ptr_eq(h, &image)) => *id,
+        let pass = self.pass;
+        let mut ids = self.ids();
+        let id = match ids.get_mut(key) {
+            Some((held, id, used)) if held.upgrade().as_ref().is_some_and(|h| Arc::ptr_eq(h, &image)) => {
+                *used = pass;
+                *id
+            }
             _ => {
                 let id = gpu::next_id();
-                self.tex_ids.insert(key.clone(), (Arc::downgrade(&image), id));
+                ids.insert(key.clone(), (Arc::downgrade(&image), id, pass));
                 id
             }
         };
-        self.used.push(key.clone());
         gpu::Texture { id, image }
     }
 
     /// The imagery of a leaf or its nearest ancestor that is here, and the
     /// part of it the leaf covers; then the next ancestor that is here, which
     /// the GPU draws until the first is uploaded.
-    fn imagery_for(&mut self, l: Leaf) -> [Option<(gpu::Texture, Rect)>; 2] {
+    fn imagery_for(&mut self, l: Leaf) -> Imagery {
         let top = l.z.min(self.max_zoom);
         let mut want = true;
         // A coarse ancestor is asked for too, so there is always something to
@@ -752,28 +1037,36 @@ impl Map3d {
             .or_else(|| self.fallback.as_ref().and_then(|t| t.tile_for_leaf(l.z, l.x, l.y)))
     }
 
-    /// The mesh of a leaf: made once, again only when its elevation changes.
-    /// Past this frame's build budget a leaf keeps the mesh it had, or waits.
+    /// The mesh of a leaf: made once, again only when its elevation or what
+    /// its surface model is flattened under changes. Past this frame's build
+    /// budget a leaf keeps the mesh it had, or waits. The answer is the mesh,
+    /// the one it replaced while that may still stand in for it on the GPU,
+    /// and whether it has no elevation yet.
     fn leaf_mesh(
         &mut self,
         l: Leaf,
         dem: Option<Dem>,
-        carve_gen: u64,
-        tree_cells: &mut HashMap<(u32, u32), Option<Arc<Vec<Tree>>>>,
+        carve: u64,
+        cells: &mut CarveCells,
         builds: &mut usize,
         started: std::time::Instant,
-    ) -> Option<(Arc<MeshData>, bool)> {
-        let want_gen = if l.z >= buildings::CELL_Z { carve_gen } else { 0 };
+    ) -> Option<LeafDraw> {
         let key = (l.z, l.x, l.y);
+        let frame = self.frame;
+        let mut was_shown = false;
         if let Some(m) = self.leaf_meshes.get_mut(&key) {
             let same = match (&m.dem, &dem) {
                 (None, None) => true,
                 (Some((a, ra)), Some((b, rb))) => Arc::ptr_eq(a, b) && ra == rb,
                 _ => false,
-            } && m.tree_mask_gen == want_gen;
-            m.used = self.frame;
+            } && m.carve == carve;
+            was_shown = m.used + 1 >= frame;
+            m.used = frame;
+            if m.previous.as_ref().is_some_and(|p| p.1 < frame) {
+                m.previous = None;
+            }
             if same || over_budget(*builds, started) {
-                return Some((m.mesh.clone(), m.dem.is_none()));
+                return Some(m.draw());
             }
         }
         if over_budget(*builds, started) {
@@ -781,86 +1074,223 @@ impl Map3d {
         }
         *builds += 1;
         let k = self.cam.lat.to_radians().cos();
-        let (carve_trees, bare_dem) = if want_gen != 0 {
-            self.leaf_tree_carve(l, k, tree_cells)
+        let flatten = if carve != 0 {
+            self.carve_inputs(l, k, cells)
         } else {
-            (Vec::new(), None)
+            Carve::default()
         };
-        let mesh = Arc::new(build_leaf(l, dem.as_ref(), bare_dem.as_ref(), &carve_trees, k));
-        self.leaf_meshes.insert(
-            key,
-            LeafMesh {
-                dem: dem.clone(),
-                tree_mask_gen: want_gen,
-                mesh: mesh.clone(),
-                used: self.frame,
-            },
-        );
-        Some((mesh, dem.is_none()))
+        let now = std::time::Instant::now();
+        let mut mesh = build_leaf(l, dem.as_ref(), &flatten, k);
+        if dem.is_some() {
+            if let Some(from) = self.shape_shown(l, was_shown, now) {
+                let delta = leaf_delta(&mesh, &from);
+                mesh = mesh.with_morph(delta, now);
+            }
+        }
+        let mesh = Arc::new(mesh);
+        let previous = self
+            .leaf_meshes
+            .remove(&key)
+            .map(|old| (old.mesh, frame + PREVIOUS_FRAMES));
+        let entry = LeafMesh {
+            dem,
+            carve,
+            mesh,
+            previous,
+            used: frame,
+        };
+        let draw = entry.draw();
+        self.leaf_meshes.insert(key, entry);
+        Some(draw)
     }
 
-    /// Cached trees near `l` and the bare relief tile under them when a custom DOM sits on top.
-    fn leaf_tree_carve(
-        &self,
-        l: Leaf,
-        k: f64,
-        tree_cells: &mut HashMap<(u32, u32), Option<Arc<Vec<Tree>>>>,
-    ) -> (Vec<(f64, f64, f64)>, Option<Dem>) {
-        let Some(tree_cache) = &self.trees else {
-            return (Vec::new(), None);
+    /// The heights the screen showed last frame on the grid of leaf `l`
+    /// (`GRID + 1` squared, row by row), for a new mesh of it to ease in
+    /// from: its own mesh when `own` (it was drawn last frame), else an
+    /// ancestor up to three levels up, else its four children. Only a mesh
+    /// with elevation that was drawn last frame counts: easing in from one
+    /// not on screen would itself be a jump.
+    fn shape_shown(&self, l: Leaf, own: bool, now: std::time::Instant) -> Option<Vec<f32>> {
+        let shown = |z: u8, x: u32, y: u32| {
+            self.leaf_meshes
+                .get(&(z, x, y))
+                .filter(|m| m.dem.is_some() && m.used + 1 >= self.frame)
         };
+        if own {
+            if let Some(m) = shown(l.z, l.x, l.y) {
+                return Some(grid_now(&m.mesh, now));
+            }
+        }
+        for d in 1..=3u8.min(l.z) {
+            if let Some(m) = shown(l.z - d, l.x >> d, l.y >> d) {
+                let grid = grid_now(&m.mesh, now);
+                let n = 1u32 << d;
+                let (fx, fy) = ((l.x & (n - 1)) as f32, (l.y & (n - 1)) as f32);
+                let scale = n as f32;
+                let side = GRID + 1;
+                let mut out = Vec::with_capacity(side * side);
+                for j in 0..side {
+                    for i in 0..side {
+                        let gx = (fx * GRID as f32 + i as f32) / scale;
+                        let gy = (fy * GRID as f32 + j as f32) / scale;
+                        out.push(sample_grid(&grid, gx, gy));
+                    }
+                }
+                return Some(out);
+            }
+        }
+        if l.z >= DEEPEST_LEAF {
+            return None;
+        }
+        let kids: Vec<Vec<f32>> = (0..4u32)
+            .map(|q| shown(l.z + 1, l.x * 2 + (q & 1), l.y * 2 + (q >> 1)).map(|m| grid_now(&m.mesh, now)))
+            .collect::<Option<_>>()?;
+        let side = GRID + 1;
+        let mut out = Vec::with_capacity(side * side);
+        for j in 0..side {
+            for i in 0..side {
+                let (x2, y2) = (2 * i, 2 * j);
+                let (qx, qy) = (usize::from(x2 > GRID), usize::from(y2 > GRID));
+                let (ci, cj) = (x2 - qx * GRID, y2 - qy * GRID);
+                out.push(kids[qy * 2 + qx].get(cj * side + ci).copied().unwrap_or(0.0));
+            }
+        }
+        Some(out)
+    }
+
+    /// The cells of trees and buildings that can reach into leaf `l`: its
+    /// own and the eight around it.
+    fn carve_cells(l: Leaf) -> impl Iterator<Item = (u32, u32)> {
+        let shift = l.z - buildings::CELL_Z;
+        let (cx, cy) = (i64::from(l.x >> shift), i64::from(l.y >> shift));
+        let last = (1i64 << buildings::CELL_Z) - 1;
+        (-1i64..=1)
+            .flat_map(move |dy| (-1i64..=1).map(move |dx| (cx + dx, cy + dy)))
+            .filter(move |(x, y)| (0..=last).contains(x) && (0..=last).contains(y))
+            .map(|(x, y)| (x as u32, y as u32))
+    }
+
+    /// The trees and the footings of one cell, as far as they flatten a
+    /// surface model: trees only when they are shown, footings only when
+    /// the buildings are.
+    fn carve_cell(&self, x: u32, y: u32) -> CarveCell {
+        let trees = if self.trees_on {
+            self.trees
+                .as_ref()
+                .and_then(|c| c.probe(&("t".to_string(), buildings::CELL_Z, x, y)))
+        } else {
+            None
+        };
+        let footings = if self.full {
+            self.cell_meshes.get(&(x, y)).and_then(|m| m.footings.clone())
+        } else {
+            None
+        };
+        (trees, footings)
+    }
+
+    /// What the surface model of leaf `l` is flattened under, as one number:
+    /// the trees and buildings around it and the bare relief under the
+    /// trees. 0 when there is nothing to flatten: not a surface model, a
+    /// leaf coarser than the cells, nothing shown that stands on it. A leaf
+    /// is made again when this moves, and only then.
+    fn carve_key(&self, l: Leaf, cells: &mut CarveCells) -> u64 {
+        use std::hash::{Hash, Hasher};
+        if l.z < buildings::CELL_Z
+            || !(self.trees_on || self.full)
+            || !self.terrain.as_ref().is_some_and(|t| t.spec.surface)
+        {
+            return 0;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let (mut any, mut trees) = (false, false);
+        for (x, y) in Self::carve_cells(l) {
+            let (t, f) = cells.entry((x, y)).or_insert_with(|| self.carve_cell(x, y)).clone();
+            if let Some(t) = t.filter(|t| !t.is_empty()) {
+                (0u8, x, y, Arc::as_ptr(&t) as usize, t.len()).hash(&mut h);
+                any = true;
+                trees = true;
+            }
+            if let Some(f) = f.filter(|f| !f.is_empty()) {
+                let grounds: u64 = f
+                    .iter()
+                    .map(|g| u64::from(g.ground.to_bits()))
+                    .fold(0, u64::wrapping_add);
+                (1u8, x, y, Arc::as_ptr(&f) as usize, f.len(), grounds).hash(&mut h);
+                any = true;
+            }
+        }
+        if !any {
+            return 0;
+        }
+        if trees {
+            if let Some((tile, rect)) = self.fallback.as_ref().and_then(|f| f.tile_for_leaf(l.z, l.x, l.y)) {
+                (
+                    Arc::as_ptr(&tile) as usize,
+                    rect.0.to_bits(),
+                    rect.1.to_bits(),
+                    rect.2.to_bits(),
+                )
+                    .hash(&mut h);
+            }
+        }
+        h.finish() | 1
+    }
+
+    /// What leaf `l` flattens its surface model under: the trees near it
+    /// with the bare relief they are fused onto, and the footings of the
+    /// buildings near it.
+    fn carve_inputs(&self, l: Leaf, k: f64, cells: &mut CarveCells) -> Carve {
         let side = 2.0 * std::f64::consts::PI * crate::map3d::camera::R / 2f64.powi(i32::from(l.z));
         let (ox, oy) = tile_mercator(l.z, l.x_world(), f64::from(l.y));
         let pad = 25.0;
-        let shift = l.z - buildings::CELL_Z;
-        let cx = l.x >> shift;
-        let cy = l.y >> shift;
-        let max_c = (1u32 << buildings::CELL_Z) - 1;
-        let mut carve = Vec::new();
-        for dx in -1i32..=1 {
-            for dy in -1i32..=1 {
-                let (nx, ny) = (cx as i32 + dx, cy as i32 + dy);
-                if nx < 0 || ny < 0 || nx > max_c as i32 || ny > max_c as i32 {
-                    continue;
+        let near = |x: f64, y: f64| x >= ox - pad && x <= ox + side + pad && y <= oy + pad && y >= oy - side - pad;
+        // The leaf in the main copy of the world, where the cells' positions are.
+        let (mx0, my0) = tile_mercator(l.z, f64::from(l.x), f64::from(l.y));
+        let shift = (ox - mx0, oy - my0);
+        let mut out = Carve::default();
+        for (x, y) in Self::carve_cells(l) {
+            let (t, f) = cells.entry((x, y)).or_insert_with(|| self.carve_cell(x, y)).clone();
+            for tree in t.iter().flat_map(|c| c.iter().take(trees::MAX_DRAWN)) {
+                let (tx, ty) = crate::map3d::camera::mercator(tree.lng, tree.lat);
+                let (tx, ty) = (tx + shift.0, ty + shift.1);
+                if near(tx, ty) {
+                    out.trees.push((tx, ty, tree.crown.max(7.5) / k));
                 }
-                let cell_key = (nx as u32, ny as u32);
-                let cell = tree_cells.entry(cell_key).or_insert_with(|| {
-                    let key = ("t".to_string(), buildings::CELL_Z, cell_key.0, cell_key.1);
-                    tree_cache.peek(&key)
-                });
-                let Some(cell) = cell.as_ref() else { continue };
-                for t in cell.iter().take(trees::MAX_DRAWN) {
-                    let (tmx, tmy) = crate::map3d::camera::mercator(t.lng, t.lat);
-                    if tmx >= ox - pad && tmx <= ox + side + pad && tmy <= oy + pad && tmy >= oy - side - pad {
-                        carve.push((tmx, tmy, t.crown.max(7.5) / k));
-                    }
+            }
+            for footing in f.iter().flat_map(|c| c.iter()) {
+                let (min, max) = (
+                    (footing.min.0 + shift.0, footing.min.1 + shift.1),
+                    (footing.max.0 + shift.0, footing.max.1 + shift.1),
+                );
+                if max.0 >= ox - pad && min.0 <= ox + side + pad && max.1 >= oy - side - pad && min.1 <= oy + pad {
+                    let mut f = footing.clone();
+                    f.ring.iter_mut().for_each(|p| *p = (p.0 + shift.0, p.1 + shift.1));
+                    f.min = min;
+                    f.max = max;
+                    out.footings.push(f);
                 }
             }
         }
-        if carve.is_empty() {
-            return (Vec::new(), None);
+        if !out.trees.is_empty() {
+            out.bare = self.fallback.as_ref().and_then(|f| f.tile_for_leaf(l.z, l.x, l.y));
         }
-        let bare = self.fallback.as_ref().and_then(|f| f.tile_for_leaf(l.z, l.x, l.y));
-        (carve, bare)
+        out
     }
 
     /// The items of the ground in view, and how many meshes were built for
     /// them. Leaves nearest the view centre come first, so what is built late
-    /// is what is far away.
+    /// is what is far away; and leaves with no mesh at all before those
+    /// whose mesh is only out of date, since a hole is worse than an old
+    /// shape. A leaf still without one is stood in for by its four children
+    /// or by its parent, whichever is here, so a change of the level of
+    /// detail never opens the ground.
     fn ground_items(&mut self, leaves: &[Leaf]) -> (Vec<gpu::Item>, usize, usize) {
-        self.used.clear();
         let mut items = Vec::with_capacity(leaves.len());
         let mut builds = 0;
         let started = std::time::Instant::now();
         let mut blank = 0;
-        let carve_gen = if self.trees_on && self.terrain.is_some() && self.fallback.is_some() {
-            let tg = self.trees.as_ref().map_or(0, TileCache::generation);
-            let fg = self.fallback.as_ref().map_or(0, Terrain::generation);
-            ((tg << 16) ^ (fg << 1)) | 1
-        } else {
-            0
-        };
-        let mut tree_cells: HashMap<(u32, u32), Option<Arc<Vec<Tree>>>> = HashMap::new();
+        let mut cells = CarveCells::new();
         let (cx, cy) = crate::map3d::camera::mercator(self.cam.lng, self.cam.lat);
         let world = 2.0 * std::f64::consts::PI * crate::map3d::camera::R;
         let mut order: Vec<(f64, Leaf)> = leaves
@@ -880,16 +1310,45 @@ impl Map3d {
             let imagery = self.imagery_for(*l);
             wanted.insert((l.z, l.x, l.y, l.wrap), (imagery, self.dem_for(*l)));
         }
-        for (_, l) in order {
+        let carves: Vec<u64> = order.iter().map(|(_, l)| self.carve_key(*l, &mut cells)).collect();
+        for ((_, l), carve) in order.iter().zip(&carves) {
+            if !self.leaf_meshes.contains_key(&(l.z, l.x, l.y)) {
+                let dem = wanted.get(&(l.z, l.x, l.y, l.wrap)).and_then(|w| w.1.clone());
+                self.leaf_mesh(*l, dem, *carve, &mut cells, &mut builds, started);
+            }
+        }
+        let mut drawn: Vec<(Leaf, LeafDraw, Imagery)> = Vec::with_capacity(order.len());
+        let mut missing: Vec<Leaf> = Vec::new();
+        for ((_, l), carve) in order.into_iter().zip(carves) {
             let Some(([first, second], dem)) = wanted.remove(&(l.z, l.x, l.y, l.wrap)) else {
                 continue;
             };
             blank += usize::from(first.is_none() && second.is_none());
-            let Some((mesh, flat)) = self.leaf_mesh(l, dem, carve_gen, &mut tree_cells, &mut builds, started) else {
+            match self.leaf_mesh(l, dem, carve, &mut cells, &mut builds, started) {
+                Some(draw) => drawn.push((l, draw, [first, second])),
+                None => missing.push(l),
+            }
+        }
+        let (stand_ins, covered) = self.stand_ins(&missing);
+        drawn.retain(|(l, ..)| !covered_by(&covered, *l));
+        for l in stand_ins.into_iter().filter(|l| !covered_by(&covered, *l)) {
+            let Some(draw) = self.leaf_meshes.get_mut(&(l.z, l.x, l.y)).map(|m| {
+                m.used = self.frame;
+                m.draw()
+            }) else {
                 continue;
             };
+            let imagery = self.imagery_for(l);
+            drawn.push((l, draw, imagery));
+        }
+        let color = [
+            f32::from(GROUND_COLOR[0]) / 255.0,
+            f32::from(GROUND_COLOR[1]) / 255.0,
+            f32::from(GROUND_COLOR[2]) / 255.0,
+        ];
+        let rect_uv = |r: &Rect| [r.min.x, r.min.y, r.width(), r.height()];
+        for (l, (mesh, previous, flat), [first, second]) in drawn {
             let (mx, my) = tile_mercator(l.z, l.x_world(), f64::from(l.y));
-            let rect_uv = |r: &Rect| [r.min.x, r.min.y, r.width(), r.height()];
             let (texture, uv) = match &first {
                 Some((t, r)) => (Some(t.clone()), rect_uv(r)),
                 None => (None, [0.0, 0.0, 1.0, 1.0]),
@@ -901,34 +1360,70 @@ impl Map3d {
                 texture,
                 uv,
                 fallback,
+                previous,
                 flat,
-                color: [
-                    f32::from(GROUND_COLOR[0]) / 255.0,
-                    f32::from(GROUND_COLOR[1]) / 255.0,
-                    f32::from(GROUND_COLOR[2]) / 255.0,
-                ],
+                color,
                 alpha: 1.0,
                 transient: false,
                 volume: false,
             });
         }
-        if self.tex_ids.len() > TEXTURES {
-            let keep: std::collections::HashSet<&Key> = self.used.iter().collect();
-            self.tex_ids
-                .retain(|k, (held, _)| held.strong_count() > 0 || keep.contains(k));
-            if self.tex_ids.len() > TEXTURES {
-                self.tex_ids.retain(|k, _| keep.contains(k));
+        self.trim_texture_ids();
+        trim_leaf_meshes(&mut self.leaf_meshes, self.frame, LEAF_MESHES_HELD);
+        (items, builds, blank)
+    }
+
+    /// What stands in for leaves that have no mesh yet: each one's four
+    /// children when all of them have a mesh, else its parent when that has
+    /// one. Leaves under a parent that stands in are then not drawn (the
+    /// second answer), so no ground is drawn twice.
+    fn stand_ins(&self, missing: &[Leaf]) -> (Vec<Leaf>, LeafSet) {
+        let mut out = Vec::new();
+        let mut parents = HashSet::new();
+        for l in missing {
+            let kids: Vec<Leaf> = (0..4u32)
+                .map(|i| Leaf {
+                    z: l.z + 1,
+                    x: l.x * 2 + (i & 1),
+                    y: l.y * 2 + (i >> 1),
+                    wrap: l.wrap,
+                })
+                .collect();
+            if l.z < DEEPEST_LEAF && kids.iter().all(|k| self.leaf_meshes.contains_key(&(k.z, k.x, k.y))) {
+                out.extend(kids);
+                continue;
+            }
+            if l.z == 0 {
+                continue;
+            }
+            let parent = Leaf {
+                z: l.z - 1,
+                x: l.x / 2,
+                y: l.y / 2,
+                wrap: l.wrap,
+            };
+            if self.leaf_meshes.contains_key(&(parent.z, parent.x, parent.y))
+                && parents.insert((parent.z, parent.x, parent.y, parent.wrap))
+            {
+                out.push(parent);
             }
         }
-        if self.leaf_meshes.len() > MAX_LEAVES * 2 {
-            let frame = self.frame;
-            self.leaf_meshes.retain(|_, m| m.used + 30 >= frame);
-        }
-        (items, builds, blank)
+        (out, parents)
     }
 
     /// Draws the view into `rect`.
     pub fn show(&mut self, ui: &mut egui::Ui, rect: Rect, layers: &Layers3d<'_>) -> Input {
+        self.pass = ui.ctx().cumulative_pass_nr();
+        self.imagery.begin_pass(self.pass);
+        for t in self.terrain.iter().chain(self.fallback.iter()) {
+            t.begin_pass(self.pass);
+        }
+        for c in self.buildings.iter() {
+            c.begin_pass(self.pass);
+        }
+        for c in self.trees.iter() {
+            c.begin_pass(self.pass);
+        }
         self.cam.size = (rect.width() as f64, rect.height() as f64);
         let resp = ui.interact(rect, ui.scope_id().with("map3d"), egui::Sense::click_and_drag());
         if resp.hovered() && ui.input(|i| i.key_pressed(egui::Key::F3)) {
@@ -936,9 +1431,147 @@ impl Map3d {
         }
         self.ease(ui.ctx());
         let origin = rect.min;
+        let flying = self.flight.flies() && layers.pose.is_some();
+        let dragged = if flying {
+            self.fly_input(ui, &resp)
+        } else {
+            self.map_input(ui, &resp, layers, origin)
+        };
+        let planning = std::time::Instant::now();
+        match layers.pose.filter(|_| flying) {
+            Some(raw) => {
+                let now = ui.input(|i| i.time);
+                let dt = f64::from(ui.input(|i| i.stable_dt));
+                let Map3d {
+                    flight,
+                    cam,
+                    terrain,
+                    fallback,
+                    ..
+                } = self;
+                let ground = |lng: f64, lat: f64| height_in(terrain.as_deref(), fallback.as_deref(), lng, lat);
+                flight.place(cam, raw, now, dt, &ground);
+                if flight.moving() {
+                    ui.ctx().request_repaint();
+                }
+            }
+            None if self.cam.fly.is_some() && !self.flight.flies() => self.land_camera(),
+            None if self.cam.fly.is_some() => {}
+            None => self.follow_ground(),
+        }
+        self.keep_sane();
+        self.frame += 1;
+        let painter = ui.painter_at(rect);
+        // Past the sight of the flight view the fog's colour goes on, so the
+        // end of the ground drawn is not seen.
+        let backdrop = if self.cam.fly.is_some() {
+            crate::ui::style::surface_1()
+        } else {
+            Color32::from_rgb(GROUND_COLOR[0], GROUND_COLOR[1], GROUND_COLOR[2])
+        };
+        painter.rect_filled(rect, 0, backdrop);
+        let horizon = self.paint_sky(&painter, rect);
+        let leaves = self.leaves();
+        let (ground_items, built, blank) = self.ground_items(&leaves);
+        self.watch_blank(ui, rect, leaves.len(), blank);
+        let mut building_items = self.tree_items();
+        building_items.extend(self.building_items());
+        if flying && self.flight.mode == fly::Mode::Chase {
+            if let Some(p) = self.flight.pose {
+                building_items.extend(model_items(&p, layers.vehicle_color));
+            }
+        }
+        self.imagery.trim();
+        for t in self.terrain.iter().chain(self.fallback.iter()) {
+            t.trim();
+        }
+        let area_items = self.shape_items(layers.shapes);
+        let line_items = self.line_items(layers);
+        gpu::note_plan(leaves.len(), built, planning.elapsed().as_secs_f32() * 1000.0);
+        if built > 0 || gpu::deferred() || gpu::easing() {
+            ui.ctx().request_repaint();
+        }
+        let scene = Scene {
+            mvp: self.cam.view_projection(),
+            centre: crate::map3d::camera::mercator(self.cam.lng, self.cam.lat),
+            k: self.cam.lat.to_radians().cos(),
+            ground: self.cam.ground,
+            ground_items,
+            building_items,
+            area_items,
+            line_items,
+            pass: ui.ctx().cumulative_pass_nr(),
+            fog: self.cam.fly.map(|f| {
+                let eye = self.cam.view().pos;
+                let c = crate::ui::style::surface_1();
+                gpu::Fog {
+                    eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32],
+                    start: (f.sight * 0.3) as f32,
+                    end: f.sight as f32,
+                    color: [
+                        f32::from(c.r()) / 255.0,
+                        f32::from(c.g()) / 255.0,
+                        f32::from(c.b()) / 255.0,
+                    ],
+                }
+            }),
+        };
+        painter.add(egui::PaintCallback {
+            rect,
+            callback: Arc::new(egui_glow::CallbackFn::new(move |_, p| {
+                // SAFETY: egui_glow calls this on its own context, inside its paint.
+                unsafe { gpu::paint(p.gl(), &scene) }
+            })),
+        });
+        if let Some(y) = horizon {
+            haze(&painter, rect, y);
+        }
+        if let Some(why) = gpu::failure() {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                failure_text(&why),
+                egui::FontId::proportional(13.0),
+                crate::ui::style::text_2(),
+            );
+        }
+        self.paint_layers(&painter, rect.min, layers, flying);
+        self.hud = None;
+        if flying {
+            self.read_out(ui, rect, layers);
+        } else if self.flight.flies() {
+            waiting(ui, rect);
+        }
+        if self.debug {
+            self.paint_debug(ui, &painter, rect);
+        }
+        let secondary = resp.secondary_clicked();
+        let click = (resp.clicked() || secondary)
+            .then(|| resp.interact_pointer_pos())
+            .flatten()
+            .and_then(|p| self.pick(rect, p))
+            .map(|g| (g, secondary));
+        let press = resp.clicked().then(|| resp.interact_pointer_pos()).flatten();
+        Input {
+            dragged,
+            click,
+            press,
+            secondary,
+            hover: resp.hover_pos(),
+            over: resp.hovered(),
+        }
+    }
+
+    /// The map's own pointer: drag pans (with Ctrl or Alt it turns), the
+    /// right or middle button turns and tilts, the wheel zooms, two fingers
+    /// pinch, twist and tilt. True when the view moved.
+    fn map_input(&mut self, ui: &egui::Ui, resp: &egui::Response, layers: &Layers3d<'_>, origin: Pos2) -> bool {
         let local = |p: Pos2| ((p.x - origin.x) as f64, (p.y - origin.y) as f64);
         let mut dragged = false;
-        let touch = ui.input(|i| i.multi_touch());
+        // Two fingers over another view on top (the small flight view) are its.
+        let touch = ui
+            .input(|i| i.multi_touch())
+            .filter(|t| own_touch(ui, resp, t.center_pos));
         if let Some(t) = touch {
             // Two fingers (tablet mode): pinch zooms to the fingers, twisting
             // turns the bearing, sliding up and down tilts.
@@ -981,6 +1614,41 @@ impl Map3d {
             }
         }
 
+        dragged
+    }
+
+    /// The flight view's pointer: a drag looks around and lets go back, the
+    /// wheel and a pinch bring the chase camera nearer or farther.
+    fn fly_input(&mut self, ui: &egui::Ui, resp: &egui::Response) -> bool {
+        self.zoom_goal = None;
+        self.pitch_goal = None;
+        let mut moved = false;
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            self.flight.drag(f64::from(d.x), f64::from(d.y));
+            moved = true;
+        } else {
+            self.flight.release();
+        }
+        if let Some(t) = ui
+            .input(|i| i.multi_touch())
+            .filter(|t| own_touch(ui, resp, t.center_pos))
+        {
+            if (t.zoom_delta - 1.0).abs() > 1e-4 {
+                self.flight.zoom(f64::from(t.zoom_delta).ln());
+            }
+        } else if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                self.flight.zoom(f64::from(scroll) * 0.003);
+            }
+        }
+        moved
+    }
+
+    /// The map camera's height: the ground under the centre, and never
+    /// under the ground itself.
+    fn follow_ground(&mut self) {
         if let Some(h) = self
             .terrain
             .as_ref()
@@ -993,7 +1661,6 @@ impl Map3d {
         {
             self.cam.ground = h;
         }
-        let planning = std::time::Instant::now();
         {
             let (terrain, fallback) = (&self.terrain, &self.fallback);
             self.cam.keep_above(
@@ -1006,78 +1673,28 @@ impl Map3d {
                 KEEP_ABOVE_GROUND,
             );
         }
-        self.keep_sane();
-        self.frame += 1;
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(
-            rect,
-            0,
-            Color32::from_rgb(GROUND_COLOR[0], GROUND_COLOR[1], GROUND_COLOR[2]),
-        );
-        let horizon = self.paint_sky(&painter, rect);
-        let leaves = self.leaves();
-        let (ground_items, built, blank) = self.ground_items(&leaves);
-        self.watch_blank(ui, rect, leaves.len(), blank);
-        let mut building_items = self.tree_items();
-        building_items.extend(self.building_items());
-        self.imagery.trim();
-        for t in self.terrain.iter().chain(self.fallback.iter()) {
-            t.trim();
+    }
+
+    /// Back from the flight view to the map: looking down at where the
+    /// aircraft was, as the 3D map does.
+    fn land_camera(&mut self) {
+        self.cam.fly = None;
+        self.cam.pitch = crate::map3d::camera::THREE_D_PITCH;
+        self.cam.zoom = 17.0f64.min(self.closest_zoom());
+        if let Some(h) = self.known_ground(self.cam.lng, self.cam.lat) {
+            self.cam.ground = h;
         }
-        let area_items = self.shape_items(layers.shapes);
-        let line_items = self.line_items(layers);
-        gpu::note_plan(leaves.len(), built, planning.elapsed().as_secs_f32() * 1000.0);
-        if built > 0 || gpu::deferred() {
-            ui.ctx().request_repaint();
+        self.pitch_goal = None;
+        self.zoom_goal = None;
+    }
+
+    /// Switches the flight view's camera; leaving it brings the map's back.
+    pub fn set_flight_mode(&mut self, mode: fly::Mode) {
+        self.flight.set_mode(mode);
+        if !mode.flies() && self.cam.fly.is_some() {
+            self.land_camera();
         }
-        let scene = Scene {
-            mvp: self.cam.view_projection(),
-            centre: crate::map3d::camera::mercator(self.cam.lng, self.cam.lat),
-            k: self.cam.lat.to_radians().cos(),
-            ground: self.cam.ground,
-            ground_items,
-            building_items,
-            area_items,
-            line_items,
-        };
-        painter.add(egui::PaintCallback {
-            rect,
-            callback: Arc::new(egui_glow::CallbackFn::new(move |_, p| {
-                // SAFETY: egui_glow calls this on its own context, inside its paint.
-                unsafe { gpu::paint(p.gl(), &scene) }
-            })),
-        });
-        if let Some(y) = horizon {
-            haze(&painter, rect, y);
-        }
-        if let Some(why) = gpu::failure() {
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                failure_text(&why),
-                egui::FontId::proportional(13.0),
-                crate::ui::style::text_2(),
-            );
-        }
-        self.paint_layers(&painter, rect.min, layers);
-        if self.debug {
-            self.paint_debug(ui, &painter, rect);
-        }
-        let secondary = resp.secondary_clicked();
-        let click = (resp.clicked() || secondary)
-            .then(|| resp.interact_pointer_pos())
-            .flatten()
-            .and_then(|p| self.pick(rect, p))
-            .map(|g| (g, secondary));
-        let press = resp.clicked().then(|| resp.interact_pointer_pos()).flatten();
-        Input {
-            dragged,
-            click,
-            press,
-            secondary,
-            hover: resp.hover_pos(),
-            over: resp.hovered(),
-        }
+        self.ctx.request_repaint();
     }
 
     /// Brings what is out of range back into it, and puts the camera back to
@@ -1101,6 +1718,7 @@ impl Map3d {
             bearing: 0.0,
             size: (800.0, 600.0),
             ground: 0.0,
+            fly: None,
         });
         if size.0.is_finite() && size.1.is_finite() && size.0 > 0.0 && size.1 > 0.0 {
             self.cam.size = size;
@@ -1208,6 +1826,12 @@ impl Map3d {
     }
 
     /// Extrudes cached GeoJSON cells in view for buildings or trees.
+    ///
+    /// A cell is made again only when its answer changed or the elevation
+    /// under it did (`Terrain::signature`), not whenever elevation arrives
+    /// somewhere in view: each remake moves what stands there by the
+    /// difference between two tiles, and a pan brings tiles every frame.
+    /// While a remake waits for the GPU the mesh it replaced is drawn.
     #[allow(clippy::too_many_arguments)]
     fn feature_items<T: Send + Sync + 'static>(
         cam: &Camera,
@@ -1223,41 +1847,24 @@ impl Map3d {
         weigh: fn(&Vec<T>) -> usize,
         decode: fn(&[u8]) -> Option<Vec<T>>,
         build_mesh: CellMeshBuilder<T>,
+        footings_of: Option<FootingBuilder<T>>,
         color: [f32; 3],
         alpha: f32,
-        cache_slot: &mut Option<TileCache<Vec<T>>>,
+        cache_slot: &mut Option<Arc<TileCache<Vec<T>>>>,
         meshes: &mut HashMap<(u32, u32), CellMesh<T>>,
     ) -> Vec<gpu::Item> {
-        if cam.zoom < min_zoom {
+        if cam.zoom < min_zoom && cam.fly.is_none() {
             return Vec::new();
         }
-        let reach = (cam.distance() * BUILDING_REACH).max(BUILDING_REACH_MIN);
-        let mut min = (f64::MAX, f64::MAX);
-        let mut max = (f64::MIN, f64::MIN);
-        let (cw, ch) = cam.size;
-        let box_reach = cam.distance() * 30.0;
-        for (sx, sy) in [
-            (0.0, 0.0),
-            (cw, 0.0),
-            (0.0, ch),
-            (cw, ch),
-            (cw / 2.0, 0.0),
-            (cw / 2.0, ch),
-        ] {
-            let flat = cam.ground_at(sx, sy, 0.0).unwrap_or_else(|| {
-                let b = cam.bearing.to_radians();
-                (b.sin() * box_reach, b.cos() * box_reach)
-            });
-            for (e, n) in std::iter::once(flat).chain(RELIEF.iter().filter_map(|up| cam.ground_at(sx, sy, *up))) {
-                let (e, n) = (e.clamp(-reach, reach), n.clamp(-reach, reach));
-                min = (min.0.min(e), min.1.min(n));
-                max = (max.0.max(e), max.1.max(n));
-            }
-        }
+        let reach = match cam.fly {
+            Some(f) => f.sight.min(FLY_BUILDING_REACH),
+            None => (cam.distance() * BUILDING_REACH).max(BUILDING_REACH_MIN),
+        };
+        let (min, max) = view_box(cam, reach);
         let (w, s) = cam.geo_of(min.0, min.1);
         let (e, n) = cam.geo_of(max.0, max.1);
         let cache = cache_slot.get_or_insert_with(|| {
-            TileCache::weighed_with_path(
+            Arc::new(TileCache::weighed_with_path(
                 ctx,
                 server,
                 FEATURE_CELL_CAP,
@@ -1266,7 +1873,7 @@ impl Map3d {
                 move |k| format!("{route_prefix}/{}/{}/{}.json", k.1, k.2, k.3),
                 std::time::Duration::from_secs(buildings::RETRY_SECS),
                 decode,
-            )
+            ))
         });
         let mut cells: Vec<DecodedCell<T>> = Vec::new();
         let mut retry_in: Option<std::time::Duration> = None;
@@ -1288,45 +1895,73 @@ impl Map3d {
                 .and_then(|t| t.finest_height_at(lng, lat, z))
                 .or_else(|| fallback.and_then(|t| t.finest_height_at(lng, lat, z)))
         };
+        // The bare relief under a surface model, which trees are fused onto.
+        let surface = terrain.filter(|t| t.spec.surface);
         let bare_at = |lng: f64, lat: f64| -> Option<f64> {
-            terrain.and(fallback).and_then(|f| f.height_at(lng, lat, GROUND_ZOOM))
+            surface.and(fallback).and_then(|f| f.height_at(lng, lat, GROUND_ZOOM))
         };
+        let sig_of = |x: u32, y: u32| -> u64 {
+            if terrain.is_none() && fallback.is_none() {
+                return terrain_gen;
+            }
+            let a = terrain.map_or(0, |t| t.signature(buildings::CELL_Z, x, y));
+            let b = fallback.map_or(0, |t| t.signature(buildings::CELL_Z, x, y));
+            a ^ b.rotate_left(29)
+        };
+        let footings_of = footings_of.filter(|_| surface.is_some());
         let mut items = Vec::new();
         let mut made = 0;
-        let item_of = |x: u32, y: u32, mesh: &Arc<MeshData>| gpu::Item {
-            mesh: mesh.clone(),
-            origin: tile_mercator(buildings::CELL_Z, f64::from(x), f64::from(y)),
-            texture: None,
-            uv: [0.0, 0.0, 1.0, 1.0],
-            fallback: None,
-            flat: false,
-            color,
-            alpha,
-            transient: false,
-            volume: false,
+        let item_of = |x: u32, y: u32, entry: &CellMesh<T>| {
+            entry.mesh.as_ref().map(|mesh| gpu::Item {
+                mesh: mesh.clone(),
+                origin: tile_mercator(buildings::CELL_Z, f64::from(x), f64::from(y)),
+                texture: None,
+                uv: [0.0, 0.0, 1.0, 1.0],
+                fallback: None,
+                previous: entry.previous.as_ref().map(|p| p.0.clone()),
+                flat: false,
+                color,
+                alpha,
+                transient: false,
+                volume: false,
+            })
         };
         for ((x, y), cell) in cells {
+            let origin = tile_mercator(buildings::CELL_Z, f64::from(x), f64::from(y));
             if let Some(entry) = meshes.get_mut(&(x, y)) {
                 entry.used = frame;
+                if entry.previous.as_ref().is_some_and(|p| p.1 < frame) {
+                    entry.previous = None;
+                }
                 let same_cell = Arc::ptr_eq(&entry.cell, &cell);
+                let mut sig = None;
+                if same_cell && entry.terrain_gen != terrain_gen && entry.mesh.is_some() {
+                    let now = sig_of(x, y);
+                    sig = Some(now);
+                    if now == entry.terrain_sig {
+                        entry.terrain_gen = terrain_gen;
+                    }
+                }
                 let fresh = same_cell && entry.terrain_gen == terrain_gen && (entry.mesh.is_some() || cell.is_empty());
                 if !fresh {
                     if made < CELL_MESHES_PER_FRAME {
                         made += 1;
-                        let origin = tile_mercator(buildings::CELL_Z, f64::from(x), f64::from(y));
-                        let rebuilt = build_mesh(&cell, origin, &ground_at, &bare_at).map(Arc::new);
-                        entry.cell = cell;
+                        let old = entry.mesh.as_deref().filter(|_| same_cell);
+                        let rebuilt = build_mesh(&cell, origin, &ground_at, &bare_at)
+                            .map(|m| Arc::new(eased_from(m, old, std::time::Instant::now())));
+                        entry.terrain_sig = sig.unwrap_or_else(|| sig_of(x, y));
                         entry.terrain_gen = terrain_gen;
+                        entry.footings = footings_of.map(|f| Arc::new(f(&cell, &ground_at)));
+                        entry.cell = cell;
                         if rebuilt.is_some() || !same_cell {
+                            entry.previous = entry.mesh.take().map(|m| (m, frame + PREVIOUS_FRAMES));
                             entry.mesh = rebuilt;
                         }
                     } else {
                         ctx.request_repaint();
                     }
                 }
-                if let Some(mesh) = &entry.mesh {
-                    items.push(item_of(x, y, mesh));
-                }
+                items.extend(item_of(x, y, entry));
                 continue;
             }
             if made >= CELL_MESHES_PER_FRAME {
@@ -1334,20 +1969,17 @@ impl Map3d {
                 continue;
             }
             made += 1;
-            let origin = tile_mercator(buildings::CELL_Z, f64::from(x), f64::from(y));
-            let mesh = build_mesh(&cell, origin, &ground_at, &bare_at).map(Arc::new);
-            if let Some(mesh_ref) = &mesh {
-                items.push(item_of(x, y, mesh_ref));
-            }
-            meshes.insert(
-                (x, y),
-                CellMesh {
-                    cell,
-                    terrain_gen,
-                    mesh,
-                    used: frame,
-                },
-            );
+            let entry = CellMesh {
+                mesh: build_mesh(&cell, origin, &ground_at, &bare_at).map(Arc::new),
+                footings: footings_of.map(|f| Arc::new(f(&cell, &ground_at))),
+                cell,
+                terrain_gen,
+                terrain_sig: sig_of(x, y),
+                previous: None,
+                used: frame,
+            };
+            items.extend(item_of(x, y, &entry));
+            meshes.insert((x, y), entry);
         }
         if meshes.len() > buildings::MAX_CELLS * 2 {
             meshes.retain(|_, m| m.used + 15 >= frame);
@@ -1366,8 +1998,8 @@ impl Map3d {
             &self.cam,
             &self.ctx,
             &self.server,
-            self.terrain.as_ref(),
-            self.fallback.as_ref(),
+            self.terrain.as_deref(),
+            self.fallback.as_deref(),
             terrain_gen,
             self.frame,
             buildings::MIN_ZOOM,
@@ -1376,6 +2008,7 @@ impl Map3d {
             |list: &Vec<Building>| buildings::bytes_of(list),
             buildings::decode,
             buildings::cell_mesh,
+            Some(buildings::footings),
             buildings::color(),
             buildings::opacity(),
             &mut self.buildings,
@@ -1393,8 +2026,8 @@ impl Map3d {
             &self.cam,
             &self.ctx,
             &self.server,
-            self.terrain.as_ref(),
-            self.fallback.as_ref(),
+            self.terrain.as_deref(),
+            self.fallback.as_deref(),
             terrain_gen,
             self.frame,
             trees::MIN_ZOOM,
@@ -1403,6 +2036,7 @@ impl Map3d {
             |list: &Vec<Tree>| trees::bytes_of(list),
             trees::decode,
             trees::cell_mesh,
+            None,
             trees::color(),
             trees::opacity(),
             &mut self.trees,
@@ -1499,12 +2133,9 @@ impl Map3d {
                         self.cam.local_of(p.lng, p.lat, ground + up)
                     })
                     .collect();
-                let (casing, casing_a, core, core_a) = match (past, air) {
-                    (_, true) => (2.4, 0.4, 1.2, 0.8),
-                    (true, false) => (4.6, 0.45, 2.2, 0.85),
-                    (false, false) => (5.5, 0.55, 2.6, 0.95),
-                };
-                for (width, color, alpha) in [(casing, [0.0, 0.0, 0.0], casing_a), (core, rgb(color), core_a)] {
+                let strokes = trail_strokes(past, air, layers.in_air, rgb(color));
+                for (width, color, alpha) in strokes {
+                    let width = width * layers.track_width;
                     if let Some((verts, indices)) = ribbon::build(&local, width, &self.cam, self.cam.ground) {
                         items.push(gpu::Item {
                             mesh: Arc::new(gpu::MeshData::new(verts, indices)),
@@ -1512,6 +2143,7 @@ impl Map3d {
                             texture: None,
                             uv: [0.0, 0.0, 1.0, 1.0],
                             fallback: None,
+                            previous: None,
                             flat: false,
                             color,
                             alpha,
@@ -1528,7 +2160,93 @@ impl Map3d {
         items
     }
 
-    fn paint_layers(&self, painter: &egui::Painter, origin: Pos2, layers: &Layers3d<'_>) {
+    /// The highest thing at a place, above sea level: the ground (with
+    /// what a surface model holds), and the buildings and trees shown.
+    fn surface_at(&self, lng: f64, lat: f64) -> Option<f64> {
+        let ground = self.known_ground(lng, lat)?;
+        // A building stands on the bare ground, which an own surface model is not.
+        let bare = self
+            .terrain
+            .as_ref()
+            .and(self.fallback.as_ref())
+            .and_then(|f| f.height_at(lng, lat, GROUND_ZOOM))
+            .unwrap_or(ground);
+        let mut top = ground;
+        let cell = buildings::cells_in((lng, lat, lng, lat), (lng, lat)).into_iter().next();
+        if let (true, Some(cache), Some((x, y))) = (self.full, self.buildings.as_ref(), cell) {
+            if let Some(list) = cache.peek(&("b".to_string(), buildings::CELL_Z, x, y)) {
+                for b in list.iter() {
+                    if bare + b.height > top && fly::inside(&b.ring, lng, lat) {
+                        top = bare + b.height;
+                    }
+                }
+            }
+        }
+        if let (true, Some(cache), Some((x, y))) = (self.trees_on, self.trees.as_ref(), cell) {
+            if let Some(list) = cache.peek(&("t".to_string(), buildings::CELL_Z, x, y)) {
+                let k = lat.to_radians().cos();
+                for t in list.iter() {
+                    let east = (t.lng - lng) * 111_320.0 * k;
+                    let north = (t.lat - lat) * 111_320.0;
+                    if bare + t.height > top && east * east + north * north <= t.crown * t.crown {
+                        top = bare + t.height;
+                    }
+                }
+            }
+        }
+        Some(top)
+    }
+
+    /// The readouts of the flight view and the warning of an obstacle ahead.
+    fn read_out(&mut self, ui: &egui::Ui, rect: Rect, layers: &Layers3d<'_>) {
+        let Some(pose) = self.flight.pose else { return };
+        let course = self.flight.course().unwrap_or(pose.heading);
+        let surface = |lng: f64, lat: f64| self.surface_at(lng, lat);
+        let obstacle = fly::obstacle_ahead(&pose, course, self.flight.warn, &surface);
+        let hud = fly::Hud {
+            agl: self.known_ground(pose.lng, pose.lat).map(|g| pose.amsl - g),
+            amsl: pose.amsl,
+            groundspeed: pose.groundspeed,
+            heading: pose.heading,
+            obstacle,
+        };
+        let (top, bottom) = layers.room;
+        let free = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + top.clamp(0.0, rect.height() * 0.4)),
+            Pos2::new(rect.right(), rect.bottom() - bottom.clamp(0.0, rect.height() * 0.4)),
+        );
+        let compact = rect.width() < 520.0;
+        fly::paint_hud(ui, free, &hud, &layers.units, compact, if compact { 0.0 } else { 62.0 });
+        self.hud = Some(hud);
+    }
+
+    /// Sets how far the flight view sees, and keeps it.
+    pub fn set_sight(&mut self, metres: f64) {
+        self.user_set_flight = true;
+        self.flight.sight = metres;
+        self.save_flight();
+    }
+
+    /// Sets how near an obstacle ahead brings up the warning, and keeps it.
+    pub fn set_warning(&mut self, metres: f64) {
+        self.user_set_flight = true;
+        self.flight.warn = metres;
+        self.save_flight();
+    }
+
+    fn save_flight(&self) {
+        self.ctx.request_repaint();
+        let s = self.server.clone();
+        let body = serde_json::json!({"map": {
+            "fly_sight": format!("{}", self.flight.sight),
+            "fly_warning": format!("{}", self.flight.warn),
+        }});
+        std::thread::spawn(move || {
+            let _ = http::post_json(&s, "/api/config", &body);
+        });
+    }
+
+    fn paint_layers(&self, painter: &egui::Painter, origin: Pos2, layers: &Layers3d<'_>, flying: bool) {
         let cam = &self.cam;
         if let Some((lng, lat)) = layers.home {
             let at = cam.local_of(lng, lat, self.ground_at(lng, lat));
@@ -1536,7 +2254,8 @@ impl Map3d {
                 crate::map::paint_home(painter, p);
             }
         }
-        if let Some((lng, lat)) = layers.vehicle {
+        // Flying, the aircraft is the model behind the camera or the camera itself.
+        if let Some((lng, lat)) = layers.vehicle.filter(|_| !flying) {
             let base = self.ground_at(lng, lat);
             let ground = cam.local_of(lng, lat, base);
             let air = cam.local_of(lng, lat, base + layers.height);
@@ -1561,10 +2280,75 @@ impl Map3d {
     }
 }
 
+/// The height above sea level of the ground at a place, from the chosen
+/// model and then the default one, as finely as either has loaded.
+fn height_in(terrain: Option<&Terrain>, fallback: Option<&Terrain>, lng: f64, lat: f64) -> Option<f64> {
+    let z = GROUND_ZOOM as u8;
+    terrain
+        .and_then(|t| t.finest_height_at(lng, lat, z))
+        .or_else(|| fallback.and_then(|t| t.finest_height_at(lng, lat, z)))
+}
+
+/// The aircraft's model for the chase camera, lit, in its colour.
+fn model_items(pose: &fly::Pose, color: Color32) -> Vec<gpu::Item> {
+    let (body, dark, origin) = fly::model(pose);
+    let rgb = [
+        f32::from(color.r()) / 255.0,
+        f32::from(color.g()) / 255.0,
+        f32::from(color.b()) / 255.0,
+    ];
+    [(body, rgb), (dark, [0.16, 0.17, 0.19])]
+        .into_iter()
+        .map(|(mesh, color)| gpu::Item {
+            mesh: Arc::new(mesh),
+            origin,
+            texture: None,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            fallback: None,
+            previous: None,
+            flat: false,
+            color,
+            alpha: 1.0,
+            transient: true,
+            volume: false,
+        })
+        .collect()
+}
+
+/// The flight view has no aircraft to fly with: it says so in the middle.
+fn waiting(ui: &egui::Ui, rect: Rect) {
+    let painter = ui.painter_at(rect);
+    let g = crate::ui::style::galley(
+        ui,
+        "Waiting for the aircraft's position",
+        13.0,
+        crate::ui::style::Weight::W500,
+        crate::ui::style::text_2(),
+        0.0,
+    );
+    let pill = Rect::from_center_size(rect.center(), g.size() + Vec2::new(32.0, 18.0));
+    crate::ui::style::glass_panel(&painter, "fly-waiting", pill, egui::CornerRadius::same(255), 0.5);
+    painter.galley(pill.center() - g.size() / 2.0, g, crate::ui::style::text_2());
+}
+
 /// Whether the ground, as `ground` gives its height above sea level at a
 /// longitude and latitude, rises above the straight line from the camera to
 /// `target` (local metres). The last 3 percent of the line is not tested, so
 /// the ground a marker stands on does not hide it.
+/// The ribbons of a flown track, casing first, each as (width on the screen
+/// at the normal track width, colour, opacity). With the line in the air
+/// shown, the track on the ground is only its soft shadow; without it, the
+/// track on the ground is the line.
+fn trail_strokes(past: bool, air: bool, air_shown: bool, color: [f32; 3]) -> Vec<(f64, [f32; 3], f32)> {
+    const DARK: [f32; 3] = [0.0, 0.0, 0.0];
+    match (air, air_shown, past) {
+        (false, true, false) => vec![(4.0, DARK, 0.3)],
+        (false, true, true) => vec![(3.5, DARK, 0.2)],
+        (_, _, false) => vec![(7.0, DARK, 0.5), (4.0, color, 1.0)],
+        (_, _, true) => vec![(6.0, DARK, 0.4), (3.2, color, 0.85)],
+    }
+}
+
 fn line_blocked(cam: &Camera, target: V3, ground: &dyn Fn(f64, f64) -> f64) -> bool {
     let view = cam.view();
     const STEPS: usize = 48;
@@ -1584,6 +2368,33 @@ fn line_blocked(cam: &Camera, target: V3, ground: &dyn Fn(f64, f64) -> f64) -> b
         }
     }
     false
+}
+
+/// The ground a camera sees, as east and north metres around its centre,
+/// no farther than `reach`: the screen's corners and edges met with the
+/// ground, with relief above and below it, and past the horizon the level
+/// out to `reach`. A flying camera adds the ground under itself.
+fn view_box(c: &Camera, reach: f64) -> ((f64, f64), (f64, f64)) {
+    let mut min = (f64::MAX, f64::MAX);
+    let mut max = (f64::MIN, f64::MIN);
+    let (w, h) = c.size;
+    let mut hits = Vec::with_capacity(24);
+    for (sx, sy) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h), (w / 2.0, 0.0), (w / 2.0, h)] {
+        hits.push(c.ground_or_reach(sx, sy, 0.0, reach));
+        // The ground is not a plane: a ridge near the bottom of the view
+        // meets the ray sooner than the plane does, a valley later.
+        hits.extend(RELIEF.iter().filter_map(|up| c.ground_at(sx, sy, *up)));
+    }
+    if c.fly.is_some() {
+        let eye = c.view().pos;
+        hits.push((eye[0], eye[1]));
+    }
+    for (e, n) in hits {
+        let (e, n) = (e.clamp(-reach, reach), n.clamp(-reach, reach));
+        min = (min.0.min(e), min.1.min(n));
+        max = (max.0.max(e), max.1.max(n));
+    }
+    (min, max)
 }
 
 /// The fog over the far ground at the horizon (`fog-ground-blend`): a band
@@ -1614,7 +2425,7 @@ fn over_budget(builds: usize, started: std::time::Instant) -> bool {
 /// The mesh of a leaf: a `GRID` by `GRID` height field with a skirt hanging
 /// from each edge, around the leaf's north-west corner. Texture coordinates
 /// run 0 to 1 over the leaf; the shade bakes the hillshade in.
-fn build_leaf(l: Leaf, dem: Option<&Dem>, bare: Option<&Dem>, carve_trees: &[(f64, f64, f64)], k: f64) -> MeshData {
+fn build_leaf(l: Leaf, dem: Option<&Dem>, carve: &Carve, k: f64) -> MeshData {
     let n = GRID + 1;
     // One more row and column of heights all round, so the shade of an edge
     // vertex is read across the edge and matches the leaf next to it.
@@ -1629,14 +2440,15 @@ fn build_leaf(l: Leaf, dem: Option<&Dem>, bare: Option<&Dem>, carve_trees: &[(f6
         }
     }
     let side = 2.0 * std::f64::consts::PI * crate::map3d::camera::R / 2f64.powi(i32::from(l.z));
-    if let (Some(_), Some((bare_tile, (bu0, bv0, bsize))), true) = (dem, bare, !carve_trees.is_empty()) {
+    let carve_trees = &carve.trees;
+    if let (Some(_), Some((bare_tile, (bu0, bv0, bsize))), true) = (dem, &carve.bare, !carve_trees.is_empty()) {
         let (ox, oy) = tile_mercator(l.z, l.x_world(), f64::from(l.y));
         for j in 0..m {
             for i in 0..m {
                 let (u, v) = ((i as f64 - 1.0) / GRID as f64, (j as f64 - 1.0) / GRID as f64);
                 let (vx, vy) = (ox + u * side, oy - v * side);
                 let mut w_max = 0.0f64;
-                for &(tmx, tmy, tr) in carve_trees {
+                for &(tmx, tmy, tr) in carve_trees.iter() {
                     let dist = (vx - tmx).hypot(vy - tmy);
                     let inner = tr * 1.05;
                     let outer = tr * 1.75;
@@ -1659,6 +2471,30 @@ fn build_leaf(l: Leaf, dem: Option<&Dem>, bare: Option<&Dem>, carve_trees: &[(f6
                     let dom_h = padded[idx];
                     if dom_h > bare_h + 1.5 {
                         padded[idx] = dom_h + (bare_h - dom_h) * (w_max as f32);
+                    }
+                }
+            }
+        }
+    }
+    if dem.is_some() && !carve.footings.is_empty() {
+        // Under a building the surface model holds its roof: the ground is
+        // taken down to the street it stands on, so the walls drawn there
+        // neither show the model's copy through them nor fight its roof.
+        let (ox, oy) = tile_mercator(l.z, l.x_world(), f64::from(l.y));
+        let margin = FOOTING_MARGIN_M / k;
+        for j in 0..m {
+            for i in 0..m {
+                let (u, v) = ((i as f64 - 1.0) / GRID as f64, (j as f64 - 1.0) / GRID as f64);
+                let p = (ox + u * side, oy - v * side);
+                for f in &carve.footings {
+                    if p.0 >= f.min.0 - margin
+                        && p.0 <= f.max.0 + margin
+                        && p.1 >= f.min.1 - margin
+                        && p.1 <= f.max.1 + margin
+                        && buildings::covers(&f.ring, p, margin)
+                    {
+                        let h = &mut padded[j * m + i];
+                        *h = h.min(f.ground);
                     }
                 }
             }
@@ -1690,17 +2526,9 @@ fn build_leaf(l: Leaf, dem: Option<&Dem>, bare: Option<&Dem>, carve_trees: &[(f6
         ]
     };
     let mut verts: Vec<f32> = Vec::with_capacity(n * n * FLOATS * 2);
-    let mut indices: Vec<u32> = Vec::with_capacity(GRID * GRID * 6 + GRID * 24);
     for j in 0..n {
         for i in 0..n {
             verts.extend_from_slice(&vertex(i, j, 0.0, shade_at(i, j)));
-        }
-    }
-    for j in 0..GRID {
-        for i in 0..GRID {
-            let a = (j * n + i) as u32;
-            let (b, c, d) = (a + 1, a + n as u32 + 1, a + n as u32);
-            indices.extend_from_slice(&[a, b, c, a, c, d]);
         }
     }
     // Skirts: the edges of a leaf hang down, so a neighbour from another
@@ -1714,13 +2542,115 @@ fn build_leaf(l: Leaf, dem: Option<&Dem>, bare: Option<&Dem>, carve_trees: &[(f6
         edges.push(((GRID, t), (GRID, t + 1)));
     }
     for ((ai, aj), (bi, bj)) in edges {
-        let base = (verts.len() / FLOATS) as u32;
         for (i, j, dr) in [(ai, aj, 0.0), (bi, bj, 0.0), (bi, bj, drop), (ai, aj, drop)] {
             verts.extend_from_slice(&vertex(i, j, dr, shade_at(i, j) * 0.75));
         }
-        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
-    MeshData::new(verts, indices)
+    MeshData::new(verts, leaf_indices())
+}
+
+/// The triangles of every leaf: the grid, then a quad a skirt segment, in
+/// the order `build_leaf` lays the vertices. One list for all of them.
+fn leaf_indices() -> Arc<[u32]> {
+    static INDICES: std::sync::OnceLock<Arc<[u32]>> = std::sync::OnceLock::new();
+    INDICES
+        .get_or_init(|| {
+            let n = GRID + 1;
+            let mut indices: Vec<u32> = Vec::with_capacity(GRID * GRID * 6 + GRID * 24);
+            for j in 0..GRID {
+                for i in 0..GRID {
+                    let a = (j * n + i) as u32;
+                    let (b, c, d) = (a + 1, a + n as u32 + 1, a + n as u32);
+                    indices.extend_from_slice(&[a, b, c, a, c, d]);
+                }
+            }
+            for s in 0..GRID * 4 {
+                let base = (n * n + s * 4) as u32;
+                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+            indices.into()
+        })
+        .clone()
+}
+
+/// For every vertex `build_leaf` lays, the grid point (row by row) whose
+/// height it carries: itself on the grid, the edge point a skirt hangs from.
+fn leaf_vertex_grid() -> &'static [u32] {
+    static GRID_OF: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    GRID_OF.get_or_init(|| {
+        let n = GRID + 1;
+        let at = |i: usize, j: usize| (j * n + i) as u32;
+        let mut out: Vec<u32> = (0..(n * n) as u32).collect();
+        for t in 0..GRID {
+            for ((ai, aj), (bi, bj)) in [
+                ((t, 0), (t + 1, 0)),
+                ((t, GRID), (t + 1, GRID)),
+                ((0, t), (0, t + 1)),
+                ((GRID, t), (GRID, t + 1)),
+            ] {
+                out.extend_from_slice(&[at(ai, aj), at(bi, bj), at(bi, bj), at(ai, aj)]);
+            }
+        }
+        out
+    })
+}
+
+/// A mesh of the same buildings or trees made again on new ground, easing
+/// in from where `old` stands at `now`, so it moves with the ground under it
+/// instead of jumping ahead of it. One of another shape comes in as it is.
+fn eased_from(new: MeshData, old: Option<&MeshData>, now: std::time::Instant) -> MeshData {
+    let Some(old) = old.filter(|o| o.verts.len() == new.verts.len()) else {
+        return new;
+    };
+    let same_place = old
+        .verts
+        .as_chunks::<FLOATS>()
+        .0
+        .iter()
+        .zip(new.verts.as_chunks::<FLOATS>().0)
+        .all(|(a, b)| a[0] == b[0] && a[1] == b[1]);
+    if !same_place {
+        return new;
+    }
+    let delta = (0..new.verts.len() / FLOATS)
+        .map(|v| old.height_now(v, now).unwrap_or(0.0) - new.verts[v * FLOATS + 2])
+        .collect();
+    new.with_morph(delta, now)
+}
+
+/// The heights a leaf mesh shows at `now` on its grid, row by row.
+fn grid_now(mesh: &MeshData, now: std::time::Instant) -> Vec<f32> {
+    let n = GRID + 1;
+    (0..n * n).map(|v| mesh.height_now(v, now).unwrap_or(0.0)).collect()
+}
+
+/// The height of a leaf's surface at grid position `(gx, gy)` (0 to `GRID`),
+/// on the triangles `leaf_indices` draws, from its grid heights.
+fn sample_grid(grid: &[f32], gx: f32, gy: f32) -> f32 {
+    let n = GRID + 1;
+    let (gx, gy) = (gx.clamp(0.0, GRID as f32), gy.clamp(0.0, GRID as f32));
+    let (i, j) = ((gx.floor() as usize).min(GRID - 1), (gy.floor() as usize).min(GRID - 1));
+    let (s, t) = (gx - i as f32, gy - j as f32);
+    let h = |i: usize, j: usize| grid.get(j * n + i).copied().unwrap_or(0.0);
+    let (a, b, c, d) = (h(i, j), h(i + 1, j), h(i + 1, j + 1), h(i, j + 1));
+    if s >= t {
+        a + s * (b - a) + t * (c - b)
+    } else {
+        a + t * (d - a) + s * (c - d)
+    }
+}
+
+/// Per vertex of a new leaf mesh, how far the shape shown before (`from`,
+/// its grid heights) lay above it.
+fn leaf_delta(mesh: &MeshData, from: &[f32]) -> Vec<f32> {
+    leaf_vertex_grid()
+        .iter()
+        .map(|&g| {
+            let g = g as usize;
+            let own = mesh.verts.get(g * FLOATS + 2).copied().unwrap_or(0.0);
+            from.get(g).map_or(0.0, |f| f - own)
+        })
+        .collect()
 }
 
 /// The part of ancestor tile at zoom `z` that leaf `l` covers, in texture
@@ -1737,6 +2667,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_track_on_the_ground_is_a_shadow_when_the_line_in_the_air_is_shown() {
+        let red = [1.0, 0.0, 0.0];
+        for past in [false, true] {
+            let shadow = trail_strokes(past, false, true, red);
+            assert!(shadow.iter().all(|s| s.1 == [0.0; 3] && s.2 < 0.5), "{shadow:?}");
+            for (air, shown) in [(true, true), (false, false)] {
+                let line = trail_strokes(past, air, shown, red);
+                assert_eq!(line.len(), 2, "a casing and the colour on it");
+                assert!(line[0].0 > line[1].0 && line[1].1 == red);
+                assert!(line[1].0 >= 3.0, "{} px is too thin to see", line[1].0);
+            }
+        }
+    }
+
+    #[test]
     fn a_leaf_mesh_is_a_height_field_with_skirts_and_sound_indices() {
         let size = 8;
         // A ramp rising to the east: 0 m at the west edge, 700 m at the east.
@@ -1748,7 +2693,7 @@ mod tests {
             y: 355,
             wrap: 0,
         };
-        let m = build_leaf(leaf, Some(&dem), None, &[], 0.67);
+        let m = build_leaf(leaf, Some(&dem), &Carve::default(), 0.67);
         let n = GRID + 1;
         let verts = m.verts.len() / FLOATS;
         assert_eq!(verts, n * n + GRID * 4 * 4, "the grid and four vertices a skirt quad");
@@ -1761,7 +2706,7 @@ mod tests {
         assert!(z(first_skirt + 2) < z(first_skirt), "a skirt hangs below its edge");
         let shade = |i: usize| m.verts[i * FLOATS + 5];
         assert!(shade(n + 3) <= 1.0 && shade(n + 3) > 0.0);
-        let flat = build_leaf(leaf, None, None, &[], 0.67);
+        let flat = build_leaf(leaf, None, &Carve::default(), 0.67);
         assert!(
             (0..n * n).all(|i| flat.verts[i * FLOATS + 5] == 1.0),
             "no elevation, no shading"
@@ -1780,8 +2725,11 @@ mod tests {
         let carved = build_leaf(
             leaf18,
             Some(&dom_dem),
-            Some(&bare_dem),
-            &[(ox + side * 0.5, oy - side * 0.5, 10.0)],
+            &Carve {
+                trees: vec![(ox + side * 0.5, oy - side * 0.5, 10.0)],
+                bare: Some(bare_dem),
+                footings: Vec::new(),
+            },
             0.67,
         );
         let cz = |i: usize, j: usize| carved.verts[(j * n + i) * FLOATS + 2];
@@ -1816,8 +2764,7 @@ mod tests {
                     wrap: 0,
                 },
                 Some(&west),
-                None,
-                &[],
+                &Carve::default(),
                 0.68,
             ),
             build_leaf(
@@ -1828,8 +2775,7 @@ mod tests {
                     wrap: 0,
                 },
                 Some(&east),
-                None,
-                &[],
+                &Carve::default(),
                 0.68,
             ),
         );
@@ -1850,6 +2796,271 @@ mod tests {
         m.cam.zoom = zoom;
         m.cam.pitch = pitch;
         m
+    }
+
+    fn leaf_mesh_entry(used: u64) -> LeafMesh {
+        LeafMesh {
+            dem: None,
+            carve: 0,
+            mesh: Arc::new(build_leaf(
+                Leaf {
+                    z: 3,
+                    x: 1,
+                    y: 1,
+                    wrap: 0,
+                },
+                None,
+                &Carve::default(),
+                1.0,
+            )),
+            previous: None,
+            used,
+        }
+    }
+
+    #[test]
+    fn leaf_meshes_held_stay_under_their_bound_and_keep_what_was_drawn() {
+        let mut held: HashMap<(u8, u32, u32), LeafMesh> = HashMap::new();
+        for i in 0..2000u32 {
+            held.insert((10, i, 0), leaf_mesh_entry(u64::from(i % 50) + 100));
+        }
+        trim_leaf_meshes(&mut held, 149, 300);
+        assert!(held.len() <= 300, "{} held", held.len());
+        assert!(
+            held.values().filter(|m| m.used == 149).count() == 40,
+            "every mesh drawn in this frame stays"
+        );
+        let mut few: HashMap<(u8, u32, u32), LeafMesh> = HashMap::new();
+        few.insert((1, 0, 0), leaf_mesh_entry(0));
+        trim_leaf_meshes(&mut few, 10_000, 300);
+        assert_eq!(few.len(), 1, "under the bound nothing goes");
+    }
+
+    #[test]
+    fn every_leaf_shares_one_list_of_triangles() {
+        let a = leaf_mesh_entry(0).mesh;
+        let b = leaf_mesh_entry(0).mesh;
+        assert!(Arc::ptr_eq(&a.indices, &b.indices), "held once, not once a leaf");
+        assert_ne!(a.id, b.id);
+    }
+
+    #[test]
+    fn a_leaf_without_a_mesh_is_stood_in_for_by_its_children_or_its_parent() {
+        let mut m = view_at(11.64, 48.08, 14.0, 0.0);
+        let leaf = |z: u8, x: u32, y: u32| Leaf { z, x, y, wrap: 0 };
+        // Zoomed in: the parent's four children are here from before.
+        for (x, y) in [(20, 30), (21, 30), (20, 31), (21, 31)] {
+            m.leaf_meshes.insert((13, x, y), leaf_mesh_entry(0));
+        }
+        let (subs, covered) = m.stand_ins(&[leaf(12, 10, 15)]);
+        assert_eq!(subs.len(), 4, "the four children");
+        assert!(covered.is_empty());
+        // Zoomed in: the parent is here, two of its children are missing.
+        m.leaf_meshes.insert((11, 5, 7), leaf_mesh_entry(0));
+        let (subs, covered) = m.stand_ins(&[leaf(12, 10, 14), leaf(12, 11, 14)]);
+        assert_eq!(subs, vec![leaf(11, 5, 7)], "the parent once, for both");
+        assert!(
+            covered_by(&covered, leaf(12, 11, 15)),
+            "its other children give way to it"
+        );
+        assert!(covered_by(&covered, leaf(13, 22, 30)), "and what is split under them");
+        assert!(!covered_by(&covered, leaf(12, 12, 14)), "a neighbour is not under it");
+        assert!(!covered_by(&covered, leaf(11, 5, 7)), "nor is the parent itself");
+        let (none, _) = m.stand_ins(&[leaf(16, 1000, 1000)]);
+        assert!(none.is_empty(), "nothing to stand in: the leaf waits");
+    }
+
+    fn flat_dem(h: f32) -> Dem {
+        (Arc::new(DemTile::from_heights(8, vec![h; 64])), (0.0, 0.0, 1.0))
+    }
+
+    fn ramp_dem() -> Dem {
+        let heights: Vec<f32> = (0..64).map(|i| (i % 8) as f32 * 40.0 + (i / 8) as f32 * 7.0).collect();
+        (Arc::new(DemTile::from_heights(8, heights)), (0.0, 0.0, 1.0))
+    }
+
+    fn shown_entry(l: Leaf, dem: Dem, used: u64) -> LeafMesh {
+        LeafMesh {
+            mesh: Arc::new(build_leaf(l, Some(&dem), &Carve::default(), 0.67)),
+            dem: Some(dem),
+            carve: 0,
+            previous: None,
+            used,
+        }
+    }
+
+    fn build_now(m: &mut Map3d, l: Leaf, dem: Dem) -> Arc<MeshData> {
+        let (mut cells, mut builds) = (CarveCells::new(), 0);
+        let draw = m.leaf_mesh(l, Some(dem), 0, &mut cells, &mut builds, std::time::Instant::now());
+        draw.map(|d| d.0).expect("a mesh within the budget")
+    }
+
+    #[test]
+    fn buildings_made_again_on_new_ground_move_with_it_instead_of_jumping() {
+        let box_at = |z: f32| {
+            let mut v = vec![0.0; FLOATS * 3];
+            for (i, p) in v.as_chunks_mut::<FLOATS>().0.iter_mut().enumerate() {
+                p[0] = i as f32 * 4.0;
+                p[2] = z + i as f32;
+            }
+            MeshData::new(v, vec![0, 1, 2])
+        };
+        let born = std::time::Instant::now();
+        let eased = eased_from(box_at(530.0), Some(&box_at(512.0)), born);
+        assert_eq!(eased.height_now(2, born), Some(514.0), "it starts where it stood");
+        let end = born + std::time::Duration::from_millis(gpu::MORPH_MS as u64 + 1);
+        assert_eq!(eased.height_now(2, end), Some(532.0), "and ends on the new ground");
+        let mut moved = box_at(512.0);
+        moved.verts[0] = 99.0;
+        assert!(
+            eased_from(box_at(530.0), Some(&moved), born).morph.is_none(),
+            "other buildings are not eased from"
+        );
+        assert!(eased_from(box_at(530.0), None, born).morph.is_none());
+    }
+
+    #[test]
+    fn every_vertex_of_a_leaf_carries_the_height_of_its_grid_point() {
+        let leaf = Leaf {
+            z: 12,
+            x: 2180,
+            y: 1420,
+            wrap: 0,
+        };
+        let m = build_leaf(leaf, Some(&ramp_dem()), &Carve::default(), 0.67);
+        let map = leaf_vertex_grid();
+        assert_eq!(map.len() * FLOATS, m.verts.len());
+        let z = |v: usize| m.verts[v * FLOATS + 2];
+        for (v, &g) in map.iter().enumerate() {
+            let below = z(g as usize) - z(v);
+            assert!(
+                below == 0.0 || below >= 25.0,
+                "a vertex is its grid point or the skirt under it"
+            );
+        }
+    }
+
+    #[test]
+    fn new_elevation_eases_in_from_the_shape_on_screen_and_ends_on_its_own() {
+        let mut m = view_at(11.64, 48.08, 13.0, 0.0);
+        m.frame = 10;
+        let l = Leaf {
+            z: 12,
+            x: 2180,
+            y: 1420,
+            wrap: 0,
+        };
+        m.leaf_meshes
+            .insert((l.z, l.x, l.y), shown_entry(l, flat_dem(500.0), 9));
+        let mesh = build_now(&mut m, l, flat_dem(520.0));
+        let born = mesh.morph.as_ref().map(|g| g.born).expect("the new heights ease in");
+        let end = born + std::time::Duration::from_millis(gpu::MORPH_MS as u64 + 1);
+        for (v, &g) in leaf_vertex_grid().iter().enumerate() {
+            let drop = 520.0 - mesh.verts[v * FLOATS + 2];
+            let start = mesh.height_now(v, born).unwrap_or(0.0);
+            assert!(
+                (start + drop - 500.0).abs() < 1e-3,
+                "vertex {v} (grid {g}) starts where it was"
+            );
+            assert_eq!(mesh.height_now(v, end), Some(mesh.verts[v * FLOATS + 2]));
+        }
+        // A mesh not drawn last frame is not on screen: easing from it would jump.
+        m.frame = 40;
+        m.leaf_meshes
+            .insert((l.z, l.x, l.y), shown_entry(l, flat_dem(500.0), 20));
+        assert!(build_now(&mut m, l, flat_dem(520.0)).morph.is_none());
+    }
+
+    #[test]
+    fn a_split_leaf_starts_in_its_parents_shape_and_a_merged_one_in_its_childrens() {
+        let mut m = view_at(11.64, 48.08, 13.0, 0.0);
+        m.frame = 10;
+        let parent = Leaf {
+            z: 12,
+            x: 2180,
+            y: 1420,
+            wrap: 0,
+        };
+        m.leaf_meshes
+            .insert((12, 2180, 1420), shown_entry(parent, ramp_dem(), 9));
+        let pgrid = grid_now(&m.leaf_meshes[&(12, 2180, 1420)].mesh, std::time::Instant::now());
+        // The north east child, from a model with nothing like the ramp.
+        let child = Leaf {
+            z: 13,
+            x: 4361,
+            y: 2840,
+            wrap: 0,
+        };
+        let mesh = build_now(&mut m, child, flat_dem(900.0));
+        let born = mesh.morph.as_ref().map(|g| g.born).expect("the split eases in");
+        let n = GRID + 1;
+        let start = |i: usize, j: usize| mesh.height_now(j * n + i, born).unwrap_or(0.0);
+        let p = |i: usize, j: usize| pgrid[j * n + i];
+        assert!(
+            (start(0, 0) - p(GRID / 2, 0)).abs() < 1e-3,
+            "a shared corner starts on the parent"
+        );
+        assert!((start(GRID, GRID) - p(GRID, GRID / 2)).abs() < 1e-3);
+        let between = (p(GRID / 2, 0) + p(GRID / 2 + 1, 0)) / 2.0;
+        assert!(
+            (start(1, 0) - between).abs() < 1e-3,
+            "between two of the parent's points, on its edge"
+        );
+
+        // Zoomed out again: the parent is built anew while its four children are on screen.
+        m.frame = 30;
+        m.leaf_meshes.remove(&(12, 2180, 1420));
+        let kids: Vec<(u32, u32)> = vec![(4360, 2840), (4361, 2840), (4360, 2841), (4361, 2841)];
+        for (q, (x, y)) in kids.iter().enumerate() {
+            let k = Leaf {
+                z: 13,
+                x: *x,
+                y: *y,
+                wrap: 0,
+            };
+            m.leaf_meshes
+                .insert((13, *x, *y), shown_entry(k, flat_dem(600.0 + q as f32 * 10.0), 29));
+        }
+        let mesh = build_now(&mut m, parent, flat_dem(650.0));
+        let born = mesh.morph.as_ref().map(|g| g.born).expect("the merge eases in");
+        let start = |i: usize, j: usize| mesh.height_now(j * n + i, born).unwrap_or(0.0);
+        assert!((start(0, 0) - 600.0).abs() < 1e-3, "the north west child");
+        assert!((start(GRID, 0) - 610.0).abs() < 1e-3, "the north east child");
+        assert!((start(0, GRID) - 620.0).abs() < 1e-3, "the south west child");
+        assert!((start(GRID, GRID) - 630.0).abs() < 1e-3, "the south east child");
+    }
+
+    #[test]
+    fn a_surface_model_is_taken_down_to_the_street_under_a_building() {
+        let leaf = Leaf {
+            z: 18,
+            x: 139_544,
+            y: 91_032,
+            wrap: 0,
+        };
+        let roofs: Dem = (Arc::new(DemTile::from_heights(8, vec![512.0; 64])), (0.0, 0.0, 1.0));
+        let (ox, oy) = tile_mercator(leaf.z, leaf.x_world(), f64::from(leaf.y));
+        let side = 2.0 * std::f64::consts::PI * crate::map3d::camera::R / 2f64.powi(i32::from(leaf.z));
+        // A house over the middle third of the leaf, standing on 500 m.
+        let (a, b) = (side / 3.0, side * 2.0 / 3.0);
+        let ring = vec![(ox + a, oy - b), (ox + b, oy - b), (ox + b, oy - a), (ox + a, oy - a)];
+        let footing = buildings::Footing {
+            min: (ox + a, oy - b),
+            max: (ox + b, oy - a),
+            ring,
+            ground: 500.0,
+        };
+        let carve = Carve {
+            footings: vec![footing],
+            ..Carve::default()
+        };
+        let m = build_leaf(leaf, Some(&roofs), &carve, 0.67);
+        let n = GRID + 1;
+        let z = |i: usize, j: usize| m.verts[(j * n + i) * FLOATS + 2];
+        assert_eq!(z(GRID / 2, GRID / 2), 500.0, "under the house: the street");
+        assert_eq!(z(1, 1), 512.0, "away from it: the model as it is");
+        let plain = build_leaf(leaf, Some(&roofs), &Carve::default(), 0.67);
+        assert_eq!(plain.verts[(GRID / 2 * n + GRID / 2) * FLOATS + 2], 512.0);
     }
 
     #[test]
@@ -1900,12 +3111,18 @@ mod tests {
             assert!(leaves.len() <= MAX_LEAVES + 8, "{} leaves", leaves.len());
             let (items, built, _) = m.ground_items(&leaves);
             assert!(built <= MESH_BUILDS_PER_FRAME);
-            assert!(items.len() <= leaves.len());
+            // A leaf without a mesh may be stood in for by its four children.
+            assert!(
+                items.len() <= leaves.len() * 4,
+                "{} items for {} leaves",
+                items.len(),
+                leaves.len()
+            );
             m.imagery.trim();
             most_meshes = most_meshes.max(m.leaf_meshes.len());
-            most_textures = most_textures.max(m.tex_ids.len());
+            most_textures = most_textures.max(m.ids().len());
         }
-        assert!(most_meshes <= MAX_LEAVES * 3, "{most_meshes} leaf meshes held");
+        assert!(most_meshes <= LEAF_MESHES_HELD, "{most_meshes} leaf meshes held");
         assert!(
             most_textures <= TEXTURES + MAX_LEAVES * 2,
             "{most_textures} texture ids held"
@@ -1935,6 +3152,162 @@ mod tests {
         let m = view_at(11.62, 48.1, 14.0, 60.0);
         let n = m.leaves().len();
         assert!((4..=300).contains(&n), "{n} leaves for one screen");
+    }
+
+    fn flying(mode: fly::Mode, heading: f64) -> Map3d {
+        let mut m = view_at(11.62, 48.1, 14.0, 60.0);
+        m.cam.size = (1200.0, 700.0);
+        m.set_flight_mode(mode);
+        let pose = fly::Pose {
+            lng: 11.62,
+            lat: 48.1,
+            amsl: 80.0,
+            heading,
+            roll: 0.0,
+            pitch: 0.0,
+            groundspeed: 8.0,
+            climb: 0.0,
+            in_air: true,
+            craft: fly::Craft::Multirotor,
+        };
+        let Map3d { flight, cam, .. } = &mut m;
+        flight.place(cam, pose, 0.0, 0.016, &|_, _| Some(0.0));
+        m
+    }
+
+    #[test]
+    fn the_flight_view_sees_to_the_horizon_with_a_bounded_number_of_leaves() {
+        for mode in [fly::Mode::Cockpit, fly::Mode::Chase] {
+            for heading in [0.0, 90.0, 225.0] {
+                let m = flying(mode, heading);
+                assert!(m.cam.is_sane(), "{:?}", m.cam);
+                let (min, max) = m.ground_box();
+                let reach = m.flight.sight * 0.9;
+                let b = f64::to_radians(heading);
+                let ahead = (b.sin() * reach, b.cos() * reach);
+                let eye = m.cam.view().pos;
+                let far = (eye[0] + ahead.0, eye[1] + ahead.1);
+                assert!(
+                    (min.0..=max.0).contains(&far.0) && (min.1..=max.1).contains(&far.1),
+                    "{mode:?} {heading}: {far:?} outside {min:?} {max:?}"
+                );
+                let leaves = m.leaves();
+                assert!(
+                    (8..MAX_LEAVES).contains(&leaves.len()),
+                    "{mode:?} {heading}: {} leaves",
+                    leaves.len()
+                );
+                // The ground under the camera is fine, the horizon coarse.
+                let deepest = leaves.iter().map(|l| l.z).max().unwrap_or(0);
+                let shallowest = leaves.iter().map(|l| l.z).min().unwrap_or(0);
+                assert!(deepest >= 17 && shallowest <= 15, "{deepest} {shallowest}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_view_reads_the_first_ones_caches_and_closing_it_frees_nothing_the_first_needs() {
+        let mut main = view_at(11.62, 48.1, 14.0, 60.0);
+        let key: Key = (main.source.clone(), 14, 8700, 5680);
+        main.imagery.insert_ready(key.clone(), egui::ColorImage::example());
+        let mut pip = Map3d::sharing(&main);
+        assert!(Arc::ptr_eq(&main.imagery, &pip.imagery));
+        assert!(Arc::ptr_eq(&main.tex_ids, &pip.tex_ids));
+        assert!(pip.saved.is_none(), "the second view asks for no settings of its own");
+        let image = pip.imagery.peek(&key).unwrap();
+        let a = main.texture_of(&key, image.clone()).id;
+        let b = pip.texture_of(&key, image).id;
+        assert_eq!(a, b, "one tile, one texture on the GPU");
+        pip.release();
+        assert_eq!(
+            main.imagery.held(),
+            1,
+            "closing the small window keeps the main view's tiles"
+        );
+        assert_eq!(main.ids().len(), 1);
+        drop(pip);
+        main.release();
+        assert_eq!(main.imagery.held(), 0, "alone again, the main view lets go of them");
+        assert!(main.ids().is_empty());
+    }
+
+    #[test]
+    fn trimming_the_texture_ids_keeps_what_either_view_just_drew() {
+        let mut main = view_at(11.62, 48.1, 14.0, 60.0);
+        let pip = Map3d::sharing(&main);
+        {
+            // Tiles the cache has let go of: only when they were drawn decides.
+            let mut ids = pip.ids();
+            for i in 0..(TEXTURES as u32 + 50) {
+                let gone = Arc::downgrade(&Arc::new(egui::ColorImage::example()));
+                let pass = if i < 40 { 9 } else { 3 };
+                ids.insert(("s".into(), 18, i, 0), (gone, u64::from(i) + 1, pass));
+            }
+        }
+        main.pass = 10;
+        main.trim_texture_ids();
+        assert_eq!(
+            pip.ids().len(),
+            40,
+            "what the small window drew in the last pass keeps its id"
+        );
+    }
+
+    #[test]
+    fn buildings_the_second_view_fetched_pass_to_the_first() {
+        let mut main = view_at(11.62, 48.1, 14.0, 60.0);
+        let mut pip = Map3d::sharing(&main);
+        assert!(main.buildings.is_none());
+        let cache: TileCache<Vec<Building>> =
+            TileCache::weighed(&main.ctx, &main.server, 4, |v: &Vec<Building>| v.len(), 1024, |_| None);
+        pip.buildings = Some(Arc::new(cache));
+        main.adopt_features(&pip);
+        assert!(main.buildings.is_some() && same(&main.buildings, &pip.buildings));
+        pip.share_feeds(&main);
+        assert!(same(&main.buildings, &pip.buildings));
+        drop(pip);
+        assert_eq!(
+            main.buildings.as_ref().map(Arc::strong_count),
+            Some(1),
+            "closing it stops no fetching"
+        );
+    }
+
+    #[test]
+    fn a_new_elevation_model_reaches_the_second_view() {
+        let mut main = view_at(11.62, 48.1, 14.0, 60.0);
+        let mut pip = Map3d::sharing(&main);
+        pip.cell_meshes.insert(
+            (1, 1),
+            CellMesh {
+                cell: Arc::new(Vec::new()),
+                terrain_gen: 0,
+                terrain_sig: 0,
+                previous: None,
+                footings: None,
+                mesh: None,
+                used: 0,
+            },
+        );
+        main.terrain = Some(Arc::new(Terrain::new(&main.ctx, &main.server, own_model(15))));
+        main.choice = "dem_0123456789".into();
+        pip.share_feeds(&main);
+        assert!(same(&main.terrain, &pip.terrain));
+        assert_eq!(pip.choice, "dem_0123456789");
+        assert!(
+            pip.cell_meshes.is_empty(),
+            "buildings set on the old ground are made again"
+        );
+    }
+
+    #[test]
+    fn leaving_the_flight_view_looks_down_at_the_map_again() {
+        let mut m = flying(fly::Mode::Chase, 90.0);
+        assert!(m.cam.fly.is_some() && m.cam.pitch > crate::map3d::camera::MAX_PITCH);
+        m.set_flight_mode(fly::Mode::Map);
+        assert!(m.cam.fly.is_none());
+        assert!(m.cam.is_sane(), "{:?}", m.cam);
+        assert_eq!(m.cam.pitch, crate::map3d::camera::THREE_D_PITCH);
     }
 
     #[test]
@@ -1989,8 +3362,9 @@ mod tests {
         let texture = 256 * 256 * 4 * 4 / 3;
         let (mesh_verts, mesh_indices) = ((GRID + 1) * (GRID + 1) + 4 * GRID * 4, GRID * GRID * 6 + GRID * 24);
         let mesh = mesh_verts * gpu::FLOATS * 4 + mesh_indices * 4;
-        let cpu = IMAGE_BYTES
-            + terrain::DEM_BYTES
+        // Tiles the views draw now stay up to twice the caches' bounds.
+        let cpu = IMAGE_BYTES * 2
+            + terrain::DEM_BYTES * 2
             + TEXTURES.max(MAX_LEAVES * 2) * std::mem::size_of::<usize>()
             + MAX_LEAVES * 2 * mesh;
         let gpu = gpu::MAX_TEXTURES * texture * 2 + gpu::MAX_MESHES * mesh * 2;
@@ -2012,6 +3386,7 @@ mod tests {
             maxzoom,
             usable: true,
             attribution: String::new(),
+            surface: true,
         }
     }
 
@@ -2025,11 +3400,11 @@ mod tests {
         let deepest = |m: &Map3d| m.leaves().iter().map(|l| l.z).max().unwrap();
         assert_eq!(deepest(&m), 19, "no elevation: the base layer's last zoom");
         let server = Server::local(9);
-        m.terrain = Some(Terrain::new(&m.ctx, &server, own_model(15)));
+        m.terrain = Some(Arc::new(Terrain::new(&m.ctx, &server, own_model(15))));
         assert_eq!(deepest(&m), 19, "a model to zoom 15 needs nothing deeper");
         let mut model_b = own_model(18);
         model_b.id = "dem_9876543210".into();
-        m.terrain = Some(Terrain::new(&m.ctx, &server, model_b));
+        m.terrain = Some(Arc::new(Terrain::new(&m.ctx, &server, model_b)));
         let leaves = m.leaves();
         let fine = 18 + terrain::LEAF_LEVELS;
         assert_eq!(deepest(&m), fine, "zoom 18 tiles, one pixel a cell");
@@ -2040,7 +3415,7 @@ mod tests {
         let side =
             2.0 * std::f64::consts::PI * crate::map3d::camera::R * 48.08f64.to_radians().cos() / 2f64.powi(fine.into());
         assert!(side / GRID as f64 <= 0.45, "{} m a cell", side / GRID as f64);
-        m.terrain = Some(Terrain::new(&m.ctx, &server, own_model(24)));
+        m.terrain = Some(Arc::new(Terrain::new(&m.ctx, &server, own_model(24))));
         assert_eq!(deepest(&m), DEEPEST_LEAF, "and never deeper than the limit");
         m.cam.zoom = 15.0;
         assert!(deepest(&m) < 20, "far out the leaves stay coarse whatever the model");
@@ -2096,7 +3471,7 @@ mod tests {
         m.cam.size = (1200.0, 800.0);
         m.full = true;
         let server = Server::local(9);
-        m.terrain = Some(Terrain::new(&m.ctx, &server, own_model(15)));
+        m.terrain = Some(Arc::new(Terrain::new(&m.ctx, &server, own_model(15))));
         let gen_a = m.terrain_generation();
         let (cx, cy) = (17443u32, 11379u32);
         let cell = Arc::new(vec![Building {
@@ -2109,13 +3484,16 @@ mod tests {
             CellMesh {
                 cell: cell.clone(),
                 terrain_gen: gen_a,
+                terrain_sig: 0,
+                previous: None,
+                footings: None,
                 mesh: None,
                 used: 0,
             },
         );
         let mut model_b = own_model(18);
         model_b.id = "dem_9876543210".into();
-        m.terrain = Some(Terrain::new(&m.ctx, &server, model_b));
+        m.terrain = Some(Arc::new(Terrain::new(&m.ctx, &server, model_b)));
         let gen_b = m.terrain_generation();
         assert_ne!(gen_a, gen_b);
         let entry = m.cell_meshes.get(&(cx, cy)).unwrap();
@@ -2149,12 +3527,15 @@ mod tests {
                 CellMesh {
                     cell: held,
                     terrain_gen: gen_a,
+                    terrain_sig: 0,
+                    previous: None,
+                    footings: None,
                     mesh: Some(dummy()),
                     used: 1,
                 },
             );
         }
-        let mut cache_opt = Some(cache);
+        let mut cache_opt = Some(Arc::new(cache));
         let items = Map3d::feature_items(
             &m.cam,
             &m.ctx,
@@ -2169,6 +3550,7 @@ mod tests {
             |list: &Vec<Building>| buildings::bytes_of(list),
             buildings::decode,
             |_, _, _, _| Some(MeshData::new(vec![0.0; gpu::FLOATS], vec![0, 0, 0])),
+            None,
             buildings::color(),
             buildings::opacity(),
             &mut cache_opt,
@@ -2198,6 +3580,9 @@ mod tests {
             CellMesh {
                 cell: Arc::new(Vec::new()),
                 terrain_gen: 0,
+                terrain_sig: 0,
+                previous: None,
+                footings: None,
                 mesh: None,
                 used: 0,
             },
@@ -2207,6 +3592,9 @@ mod tests {
             CellMesh {
                 cell: Arc::new(Vec::new()),
                 terrain_gen: 0,
+                terrain_sig: 0,
+                previous: None,
+                footings: None,
                 mesh: None,
                 used: 0,
             },
@@ -2219,12 +3607,12 @@ mod tests {
         assert!(!m.trees_on && m.user_set_trees);
 
         let img = Arc::new(egui::ColorImage::example());
-        m.tex_ids.insert(("s".into(), 12, 0, 0), (Arc::downgrade(&img), 1));
-        assert!(m.tex_ids.get(&("s".into(), 12, 0, 0)).unwrap().0.strong_count() == 1);
+        m.ids().insert(("s".into(), 12, 0, 0), (Arc::downgrade(&img), 1, 0));
+        assert!(m.ids().get(&("s".into(), 12, 0, 0)).unwrap().0.strong_count() == 1);
         drop(img);
-        assert_eq!(m.tex_ids.get(&("s".into(), 12, 0, 0)).unwrap().0.strong_count(), 0);
+        assert_eq!(m.ids().get(&("s".into(), 12, 0, 0)).unwrap().0.strong_count(), 0);
         m.release();
-        assert!(m.tex_ids.is_empty());
+        assert!(m.ids().is_empty());
         assert!(m.leaf_meshes.is_empty());
     }
 }

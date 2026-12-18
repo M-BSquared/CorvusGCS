@@ -241,6 +241,25 @@ pub fn altitude_ref(cfg: &Value) -> &'static str {
     }
 }
 
+/// The widths the 3D track can be drawn at, as the config names them, and
+/// the factor on the normal width each is.
+pub const TRACK_WIDTHS: [(&str, f64); 3] = [("thin", 0.6), ("normal", 1.0), ("wide", 1.6)];
+
+/// The name of the 3D track width the config asks for: `normal` unless it names another.
+pub fn track_width(cfg: &Value) -> &'static str {
+    let asked = get(cfg, "ui", "track_width").and_then(Value::as_str);
+    TRACK_WIDTHS
+        .iter()
+        .find(|(name, _)| Some(*name) == asked)
+        .map_or("normal", |(name, _)| name)
+}
+
+/// The factor on the normal width the 3D track is drawn at.
+pub fn track_width_factor(cfg: &Value) -> f64 {
+    let name = track_width(cfg);
+    TRACK_WIDTHS.iter().find(|(n, _)| *n == name).map_or(1.0, |(_, f)| *f)
+}
+
 /// The map animation rate (`Corvus.anim.setMapRate`): 30 or 60.
 pub fn map_rate(cfg: &Value) -> u32 {
     match get(cfg, "ui", "map_animation_rate").and_then(Value::as_f64) {
@@ -918,6 +937,11 @@ mod tests {
         assert_eq!(altitude_ref(&json!({})), "amsl");
         assert_eq!(map_rate(&json!({"ui": {"map_animation_rate": 30}})), 30);
         assert_eq!(map_rate(&json!({"ui": {"map_animation_rate": 45}})), 60);
+        assert_eq!(track_width(&json!({"ui": {"track_width": "wide"}})), "wide");
+        assert_eq!(track_width(&json!({"ui": {"track_width": "huge"}})), "normal");
+        assert_eq!(track_width_factor(&json!({})), 1.0);
+        assert!(track_width_factor(&json!({"ui": {"track_width": "thin"}})) < 1.0);
+        assert!(track_width_factor(&json!({"ui": {"track_width": "wide"}})) > 1.0);
         assert!(flag(&json!({}), "ui", "flight_hud", true));
         assert!(!flag(&json!({"ui": {"flight_hud": false}}), "ui", "flight_hud", true));
         assert_eq!(patch("ui", "scale", json!(1.25)), json!({"ui": {"scale": 1.25}}));

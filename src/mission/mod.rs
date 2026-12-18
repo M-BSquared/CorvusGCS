@@ -124,6 +124,8 @@ pub struct MissionPage {
     fit_pending: bool,
     last_plan: Option<String>,
     first: bool,
+    /// How far down the map the toolbar and the line under it reach.
+    top_room: f32,
     /// The plan to begin with was asked for.
     begun: bool,
     open_first: Option<String>,
@@ -202,6 +204,7 @@ impl MissionPage {
             fit_pending: false,
             last_plan: None,
             first: true,
+            top_room: 0.0,
             begun: false,
             ai: ai::AiPlan::default(),
             check_view: false,
@@ -633,6 +636,7 @@ impl MissionPage {
         let ctx = ui.ctx().clone();
         let now = ui.input(|i| i.time);
         map.bottom_lift = lift;
+        map.top_lift = self.top_room;
         let mut out = Out::default();
         {
             let mut map_ui = ui.new_child(egui::UiBuilder::new().max_rect(map_rect));
@@ -652,6 +656,17 @@ impl MissionPage {
                 && crate::map::rail::clear_disc(&mut map_ui, map_rect, lift, "Delete the planned route")
             {
                 self.confirm_clear();
+            }
+            if map.preview.is_none()
+                && self.plan.items.iter().any(|i| i.kind.position())
+                && crate::map::flight::preview_button(&mut map_ui, map_rect, lift)
+            {
+                match crate::map3d::fly::Preview::of_plan(&self.plan) {
+                    Some(p) => map.start_preview(&ctx, p),
+                    None => self
+                        .notices
+                        .push(("warning", "The plan has no route to fly yet.".to_string())),
+                }
             }
             self.show_toolbar(&mut map_ui, map_rect, now, narrow);
             self.show_ai(&ctx, map_rect);
@@ -758,7 +773,9 @@ impl MissionPage {
         }
         map.planner = true;
         rail.planner = true;
-        map.set_three_d(false);
+        if map.preview.is_none() {
+            map.set_three_d(false);
+        }
         if stacked {
             self.show_stacked(ui, main, state, map, rail, narrow);
         } else {

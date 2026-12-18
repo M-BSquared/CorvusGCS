@@ -144,6 +144,98 @@ pub const fn opacity() -> f32 {
     OPACITY
 }
 
+/// Metres outside an outline where the ground under a building is also
+/// read: on a surface model the outline itself can be on the roof.
+const OUTSET: f64 = 2.5;
+
+/// Where the ground of a surface model is flattened for a building, so the
+/// model's own copy of it does not show through the walls or fight its roof.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Footing {
+    /// The outline in web mercator metres.
+    pub ring: Vec<(f64, f64)>,
+    /// Its bounds in web mercator metres, west south and east north.
+    pub min: (f64, f64),
+    pub max: (f64, f64),
+    /// The ground it stands on, metres above sea level.
+    pub ground: f32,
+}
+
+/// The ground a building stands on: the lowest of the ground at its middle
+/// and its outline; on a surface model (`surface`) the lowest at its
+/// outline and a few metres outside each corner instead, so it is the street
+/// and not the roof the model holds there.
+pub fn footing_height(b: &Building, ground: &dyn Fn(f64, f64) -> Option<f64>, surface: bool) -> Option<f64> {
+    let (cx, cy) = centroid(&b.ring);
+    if !surface {
+        return std::iter::once((cx, cy))
+            .chain(b.ring.iter().copied())
+            .filter_map(|(x, y)| ground(x, y))
+            .fold(None, |m: Option<f64>, h| Some(m.map_or(h, |m| m.min(h))));
+    }
+    let k = cy.to_radians().cos().max(0.1);
+    let outside = b.ring.iter().map(|&(x, y)| {
+        let (east, north) = ((x - cx) * 111_320.0 * k, (y - cy) * 110_540.0);
+        let len = east.hypot(north).max(0.01);
+        (
+            x + east / len * OUTSET / (111_320.0 * k),
+            y + north / len * OUTSET / 110_540.0,
+        )
+    });
+    b.ring
+        .iter()
+        .copied()
+        .chain(outside)
+        .filter_map(|(x, y)| ground(x, y))
+        .fold(None, |m: Option<f64>, h| Some(m.map_or(h, |m| m.min(h))))
+}
+
+/// The footings of a cell's buildings, those that the ground is known under.
+pub fn footings(list: &[Building], ground: &dyn Fn(f64, f64) -> Option<f64>) -> Vec<Footing> {
+    list.iter()
+        .take(MAX_DRAWN)
+        .filter_map(|b| {
+            let g = footing_height(b, ground, true)?;
+            let ring: Vec<(f64, f64)> = b.ring.iter().map(|(x, y)| mercator(*x, *y)).collect();
+            let min = ring
+                .iter()
+                .fold((f64::MAX, f64::MAX), |m, p| (m.0.min(p.0), m.1.min(p.1)));
+            let max = ring
+                .iter()
+                .fold((f64::MIN, f64::MIN), |m, p| (m.0.max(p.0), m.1.max(p.1)));
+            Some(Footing {
+                ring,
+                min,
+                max,
+                ground: g as f32,
+            })
+        })
+        .collect()
+}
+
+/// Whether `p` lies inside `ring`, or within `margin` of its outline (all
+/// in the same metres).
+pub fn covers(ring: &[(f64, f64)], p: (f64, f64), margin: f64) -> bool {
+    let n = ring.len();
+    let mut inside = false;
+    let mut near = false;
+    for i in 0..n {
+        let (a, b) = (ring[i], ring[(i + 1) % n]);
+        if (a.1 > p.1) != (b.1 > p.1) && p.0 < a.0 + (p.1 - a.1) / (b.1 - a.1) * (b.0 - a.0) {
+            inside = !inside;
+        }
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 0.0 {
+            (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        near |= (a.0 + t * dx - p.0).hypot(a.1 + t * dy - p.1) <= margin;
+    }
+    inside || near
+}
+
 fn centroid(ring: &[(f64, f64)]) -> (f64, f64) {
     let n = ring.len() as f64;
     (
@@ -156,7 +248,8 @@ fn centroid(ring: &[(f64, f64)]) -> (f64, f64) {
 /// metres). `ground` gives the terrain height at a position; the mesh is
 /// only worth building once it knows it for the first building, which
 /// `None` here reports. A building stands on the lowest ground under its
-/// outline and its walls reach `FOUNDATION` below that, so on a slope it is
+/// outline, on a surface model on the street next to it (`footing_height`),
+/// and its walls reach `FOUNDATION` below that, so on a slope it is
 /// set into the hill and does not float over the low side. Each wall darkens toward its foot, which is the only
 /// cue that these are volumes (`fill-extrusion-vertical-gradient`), and
 /// walls facing north-west are lit a little more.
@@ -164,8 +257,13 @@ pub fn cell_mesh(
     list: &[Building],
     origin: (f64, f64),
     ground: &dyn Fn(f64, f64) -> Option<f64>,
-    _bare: &dyn Fn(f64, f64) -> Option<f64>,
+    bare: &dyn Fn(f64, f64) -> Option<f64>,
 ) -> Option<MeshData> {
+    // `bare` answers under a surface model only.
+    let surface = list
+        .first()
+        .and_then(|b| b.ring.first())
+        .is_some_and(|p| bare(p.0, p.1).is_some());
     let mut verts: Vec<f32> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let push = |verts: &mut Vec<f32>, x: f64, y: f64, z: f64, shade: f32| {
@@ -174,12 +272,7 @@ pub fn cell_mesh(
     };
     let mut resolved = false;
     for b in list.iter().take(MAX_DRAWN) {
-        let (lng, lat) = centroid(&b.ring);
-        let low = std::iter::once((lng, lat))
-            .chain(b.ring.iter().copied())
-            .filter_map(|(x, y)| ground(x, y))
-            .fold(None, |m: Option<f64>, h| Some(m.map_or(h, |m| m.min(h))));
-        let g = match low {
+        let g = match footing_height(b, ground, surface) {
             Some(g) => {
                 resolved = true;
                 g
@@ -299,6 +392,54 @@ mod tests {
         assert_eq!(m.indices.len(), 30);
         let tops = m.verts.chunks(FLOATS).map(|v| v[2]).fold(0.0f32, f32::max);
         assert!((tops - 510.0).abs() < 1e-3, "the roof is 10 m over the ground: {tops}");
+    }
+
+    #[test]
+    fn on_a_surface_model_a_house_stands_on_the_street_and_not_on_its_own_roof() {
+        let ring = vec![(11.0, 48.0), (11.0002, 48.0), (11.0002, 48.0002), (11.0, 48.0002)];
+        let b = Building {
+            ring: ring.clone(),
+            height: 10.0,
+            min_height: 0.0,
+        };
+        // The model is 510 m over the house and its outline, 500 m around it.
+        let surface = |x: f64, y: f64| {
+            let on = (11.0 - 1e-6..=11.0002 + 1e-6).contains(&x) && (48.0 - 1e-6..=48.0002 + 1e-6).contains(&y);
+            Some(if on { 510.0 } else { 500.0 })
+        };
+        assert_eq!(footing_height(&b, &surface, true), Some(500.0));
+        assert_eq!(
+            footing_height(&b, &surface, false),
+            Some(510.0),
+            "plain relief has no roof in it"
+        );
+        let m = cell_mesh(std::slice::from_ref(&b), mercator(11.0, 48.0), &surface, &|_, _| {
+            Some(495.0)
+        })
+        .unwrap();
+        let top = m.verts.chunks(FLOATS).map(|v| v[2]).fold(0.0f32, f32::max);
+        assert!((top - 510.0).abs() < 1e-3, "the roof is where the model has it: {top}");
+        let f = footings(&[b], &surface);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].ground, 500.0);
+        let mid = mercator(11.0001, 48.0001);
+        assert!(covers(&f[0].ring, mid, 0.0), "the middle of the house");
+        let out = mercator(11.0004, 48.0001);
+        assert!(!covers(&f[0].ring, out, 1.0), "15 m off is not under it");
+        let wall = mercator(11.0002, 48.0001);
+        assert!(
+            covers(&f[0].ring, (wall.0 + 1.0, wall.1), 1.5),
+            "a step outside the wall is"
+        );
+        assert!(footings(
+            &[Building {
+                ring,
+                height: 5.0,
+                min_height: 0.0
+            }],
+            &|_, _| None
+        )
+        .is_empty());
     }
 
     /// What the backend serves for a cell whose Overpass answer was stubbed
