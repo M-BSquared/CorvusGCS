@@ -53,7 +53,7 @@ fn main() -> ExitCode {
             let missing = if *how == "bundle" {
                 let index = appimage::ldconfig_index();
                 let find = |name: &str| appimage::find_host_library(name, &index, appimage::LIB_DIRS);
-                match appimage::bundle(&appdir, &appdir.join("usr/lib"), &find, &appimage::elf_deps, &mut |l| {
+                match appimage::bundle(&appdir, &appdir.join("usr/lib"), &find, &appimage::app_deps, &mut |l| {
                     println!("{l}")
                 }) {
                     Ok((copied, missing)) => {
@@ -63,7 +63,7 @@ fn main() -> ExitCode {
                     Err(e) => return fail(e),
                 }
             } else {
-                appimage::unresolved(&appdir, &appimage::elf_deps)
+                appimage::unresolved(&appdir, &appimage::app_deps)
             };
             match appimage::missing_message(&missing) {
                 Some(m) => fail(m),

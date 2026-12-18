@@ -77,6 +77,15 @@ pub const HOST_PROVIDED: &[&str] = &[
     "libgpg-error.so.*",
 ];
 
+/// The interface's file name inside the AppDir (`usr/bin`).
+pub const INTERFACE: &str = "corvus-gcs-ui";
+
+/// Libraries the interface opens with `dlopen` instead of linking them, so
+/// `DT_NEEDED` does not name them, and that a desktop may lack. winit panics
+/// on an X11 session without libxkbcommon-x11 (Ubuntu ships it apart from
+/// libxkbcommon), and the two must come from the same release.
+pub const OPENED_AT_RUN_TIME: &[&str] = &["libxkbcommon.so.0", "libxkbcommon-x11.so.0"];
+
 /// Where a Linux build host keeps its libraries, after `ldconfig -p`.
 pub const LIB_DIRS: &[&str] = &[
     "/lib/x86_64-linux-gnu",
@@ -240,6 +249,15 @@ pub fn elf_deps(path: &Path) -> Vec<String> {
     elf::needed(path).unwrap_or_default()
 }
 
+/// `elf_deps`, and for the interface also what it opens at run time.
+pub fn app_deps(path: &Path) -> Vec<String> {
+    let mut deps = elf_deps(path);
+    if path.file_name().is_some_and(|n| n == INTERFACE) {
+        deps.extend(OPENED_AT_RUN_TIME.iter().map(|s| s.to_string()));
+    }
+    deps
+}
+
 /// The message for libraries still missing, or `None` when there are none.
 pub fn missing_message(missing: &BTreeMap<String, Vec<String>>) -> Option<String> {
     if missing.is_empty() {
@@ -345,6 +363,35 @@ mod tests {
             .unwrap()
             .contains("libgone.so.9  (linked by usr/lib/libxkb.so.1)"));
         assert_eq!(log.len(), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn what_the_interface_opens_at_run_time_is_bundled() {
+        let root = std::env::temp_dir().join(format!("corvus-appdir-dlopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (appdir, host) = (root.join("AppDir"), root.join("host"));
+        std::fs::create_dir_all(appdir.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(&host).unwrap();
+        let elf = |p: &Path| std::fs::write(p, b"\x7fELF-fake").unwrap();
+        elf(&appdir.join("usr/bin").join(INTERFACE));
+        for lib in OPENED_AT_RUN_TIME {
+            assert!(!host_provided(lib), "{lib} would be left to the host");
+            elf(&host.join(lib));
+        }
+        let find = |name: &str| Some(host.join(name)).filter(|p| p.is_file());
+        let (copied, missing) = bundle(&appdir, &appdir.join("usr/lib"), &find, &app_deps, &mut |_| {}).unwrap();
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(
+            copied.keys().collect::<Vec<_>>(),
+            ["libxkbcommon-x11.so.0", "libxkbcommon.so.0"]
+        );
+        assert!(appdir.join("usr/lib/libxkbcommon-x11.so.0").is_file());
+        // Without the host's copy the build stops instead of shipping a window that cannot open.
+        std::fs::remove_dir_all(appdir.join("usr/lib")).unwrap();
+        let none = |_: &str| None;
+        let (_, missing) = bundle(&appdir, &appdir.join("usr/lib"), &none, &app_deps, &mut |_| {}).unwrap();
+        assert!(missing.contains_key("libxkbcommon-x11.so.0"));
         let _ = std::fs::remove_dir_all(root);
     }
 

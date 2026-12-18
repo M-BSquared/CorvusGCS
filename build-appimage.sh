@@ -183,6 +183,12 @@ if [ -z "${HOME:-}" ] || [ ! -w "${HOME:-}" ]; then
     mkdir -p "$HOME" 2>/dev/null || true
 fi
 
+# The libraries the interface opens at run time (dlopen) and a desktop may
+# lack, such as libxkbcommon-x11, are bundled in usr/lib; the host's own come after.
+if [ -d "$APPDIR/usr/lib" ]; then
+    export LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
 # exec replaces the shell so SIGINT/SIGTERM reach the interface directly. The
 # backend runs inside it, so there is no child to leave behind: the core is
 # stopped and its threads joined on every way out (no zombies, no leaked
