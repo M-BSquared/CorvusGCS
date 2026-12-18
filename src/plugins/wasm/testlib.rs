@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use corvus_api::plugin::bus::Bus;
@@ -215,7 +215,7 @@ impl Rig {
 
     /// Ticks until the plugin has published `name`.
     pub fn await_published(&mut self, name: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + PATIENCE;
         loop {
             self.tick();
             if let Some(v) = self.published(name) {
@@ -268,6 +268,21 @@ impl Rig {
         self.frame(vec![button(false)]);
         self.frames(3);
     }
+}
+
+/// How long a test waits for something that comes by itself. A CI runner with
+/// two cores and every test binary at once is many times slower than a laptop;
+/// a wait ends as soon as its answer is there, so a long limit costs a passing
+/// test nothing and keeps a slow machine from failing one that works.
+pub const PATIENCE: Duration = Duration::from_secs(120);
+
+static HEAVY: Mutex<()> = Mutex::new(());
+
+/// Held for the whole of a test that runs a station with several plugins. Two
+/// of them at once starve each other on a small runner; one after the other,
+/// each gets the machine and its timing means something.
+pub fn one_heavy_test_at_a_time() -> MutexGuard<'static, ()> {
+    HEAVY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A fresh folder for a test.

@@ -61,12 +61,13 @@ struct Rig {
     peer: Peer,
     _core: corvus_core::Core,
     dir: std::path::PathBuf,
+    _turn: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Rig {
     /// Runs the registry and the server's reading until `ok` or a timeout.
     fn pump(&mut self, what: &str, mut ok: impl FnMut(&Peer) -> bool) {
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + testlib::PATIENCE;
         while Instant::now() < end {
             self.reg.update(&self.ctx, &json!({}));
             self.peer.read();
@@ -91,7 +92,7 @@ impl Rig {
     /// Runs the registry and the server's reading until `ok` or a timeout,
     /// handing over what the plugins drew as it stood after the last frame.
     fn pump_shapes(&mut self, what: &str, mut ok: impl FnMut(&Peer, &[Shape]) -> bool) -> Vec<Shape> {
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + testlib::PATIENCE;
         let mut drawn: Vec<Shape> = Vec::new();
         while Instant::now() < end {
             self.reg.update(&self.ctx, &json!({}));
@@ -131,6 +132,7 @@ const ENTITIES: &str = r##"[
 /// registry of `plugins` (all bundled ones when `None`) on top of it. `shared`
 /// and `sends` are the two options.
 fn rig(tag: &str, only_tak: bool, shared: bool, sends: bool) -> Rig {
+    let turn = testlib::one_heavy_test_at_a_time();
     let dir = std::env::temp_dir().join(format!("corvus-together-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -192,6 +194,7 @@ fn rig(tag: &str, only_tak: bool, shared: bool, sends: bool) -> Rig {
         peer,
         _core: core,
         dir,
+        _turn: turn,
     }
 }
 

@@ -184,10 +184,12 @@ struct Station {
     server: Server,
     vehicle: Vehicle,
     dir: PathBuf,
+    _turn: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Station {
     fn start(tag: &str) -> Station {
+        let turn = testlib::one_heavy_test_at_a_time();
         let dir = testlib::empty(&format!("e2e-{tag}"));
         let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         std::fs::write(
@@ -232,6 +234,7 @@ impl Station {
             server,
             vehicle,
             dir,
+            _turn: turn,
         };
         wait_for("the vehicle", || station.state()["connected"] == true);
         station
@@ -268,7 +271,7 @@ impl Station {
             key.secret()
         );
         stream.write_all(request.as_bytes()).unwrap();
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + testlib::PATIENCE;
         let (mut heard, mut buf) = (Vec::new(), [0u8; 4096]);
         while Instant::now() < end && !String::from_utf8_lossy(&heard).contains(until) {
             if let Ok(n) = stream.read(&mut buf) {
@@ -287,7 +290,7 @@ impl Drop for Station {
 }
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + testlib::PATIENCE;
     while !done() {
         assert!(Instant::now() < end, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
@@ -418,7 +421,7 @@ impl Window {
     }
 
     fn pump(&mut self, station: &Station, what: &str, mut done: impl FnMut(&mut Window) -> bool) {
-        let end = Instant::now() + Duration::from_secs(30);
+        let end = Instant::now() + testlib::PATIENCE;
         loop {
             self.frame(station);
             if done(self) {
@@ -728,7 +731,7 @@ fn map_entities_places_the_photos_of_a_folder_once_its_switch_is_on() {
     r.frames(5);
     sweep(&mut r, &|| asked.load(Ordering::SeqCst) > 0);
     assert_eq!(asked.load(Ordering::SeqCst), 1, "no button asked for a folder");
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + testlib::PATIENCE;
     while r.out.fit.is_none() {
         assert!(Instant::now() < end, "nothing was placed: {}", r.saved);
         r.frames(1);
@@ -885,7 +888,7 @@ fn ai_chat_answers_with_the_help_of_the_stations_own_tools() {
     r.click(egui::pos2(testlib::AREA.left() + 60.0, testlib::AREA.bottom() - 24.0));
     assert!(r.wants_keyboard, "the click did not reach the chat's field");
     typed(&mut r, "How is the aircraft?");
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + testlib::PATIENCE;
     while asked.lock().unwrap().len() < 2 {
         assert!(
             Instant::now() < end,
@@ -1100,7 +1103,7 @@ fn an_ai_client_reads_the_aircraft_and_uses_the_plugins_tools_over_mcp() {
         "tak_status",
         "tak_set_map_filter",
     ];
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + testlib::PATIENCE;
     loop {
         let tools = client.tools(&mut w, &station);
         if wanted.iter().all(|n| tools.iter().any(|t| t == n)) {

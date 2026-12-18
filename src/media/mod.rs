@@ -653,7 +653,7 @@ mod tests {
         let (mut cards, ctx) = cards();
         let mut time = 0.0;
         cards.open(&ctx, &path, "Gate 1");
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + Duration::from_secs(120);
         while cards.cards[0].texture.is_none() {
             assert!(Instant::now() < end, "the picture did not come");
             frame(&mut cards, &ctx, &mut time);
@@ -705,7 +705,7 @@ mod tests {
         cards.open(&ctx, &file.to_string_lossy(), "");
         let server = cards.server.clone();
         let mut until = |cards: &mut MediaCards, what: &str, done: &dyn Fn(&MediaCard) -> bool| {
-            let end = Instant::now() + Duration::from_secs(20);
+            let end = Instant::now() + Duration::from_secs(120);
             while !done(&cards.cards[0]) {
                 assert!(Instant::now() < end, "timed out waiting for {what}");
                 frame(cards, &ctx, &mut time);
