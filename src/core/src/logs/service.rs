@@ -830,6 +830,10 @@ impl LogService {
         }
         let payload = std::mem::take(&mut lock(&asm).buffer);
 
+        let path = match free_place(&path, &payload) {
+            Place::Held(path) => return (true, path_text(&path)),
+            Place::Free(path) => path,
+        };
         let tmp = {
             let mut s = path.clone().into_os_string();
             s.push(".part");
@@ -972,5 +976,56 @@ impl LogService {
         for f in listeners {
             f(&entry);
         }
+    }
+}
+
+enum Place {
+    /// This very log is there already.
+    Held(std::path::PathBuf),
+    Free(std::path::PathBuf),
+}
+
+/// Where a log goes when its name may be taken: a vehicle without a clock
+/// numbers from the start again once its card was erased, and an older flight
+/// of the same number is not to be written over.
+fn free_place(path: &Path, payload: &[u8]) -> Place {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let suffix = path
+        .extension()
+        .map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
+    let mut place = path.to_path_buf();
+    for n in 2..1000 {
+        match std::fs::metadata(&place) {
+            Err(_) => break,
+            Ok(m) if m.len() == payload.len() as u64 && std::fs::read(&place).is_ok_and(|held| held == payload) => {
+                return Place::Held(place);
+            }
+            Ok(_) => place = path.with_file_name(format!("{stem}_{n}{suffix}")),
+        }
+    }
+    Place::Free(place)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_never_takes_the_place_of_another_flight() {
+        let dir = std::env::temp_dir().join(format!("corvus-log-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log_003.ulg");
+        let place = |bytes: &[u8]| match free_place(&path, bytes) {
+            Place::Held(p) => (true, p),
+            Place::Free(p) => (false, p),
+        };
+        assert_eq!(place(b"one"), (false, path.clone()));
+        std::fs::write(&path, b"one").unwrap();
+        assert_eq!(place(b"one"), (true, path.clone()), "the same log again");
+        assert_eq!(place(b"two"), (false, dir.join("log_003_2.ulg")));
+        std::fs::write(dir.join("log_003_2.ulg"), b"two").unwrap();
+        assert_eq!(place(b"two"), (true, dir.join("log_003_2.ulg")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

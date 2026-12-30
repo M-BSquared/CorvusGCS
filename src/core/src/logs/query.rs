@@ -669,7 +669,7 @@ fn overview(core: &Core, p: &Payload) -> Answer {
     let log = asked(core, p)?;
     let (review, doc) = (&log.review, &log.doc);
     let s = &review["summary"];
-    let findings: Vec<Value> = ["critical", "warning", "info"]
+    let findings: Vec<Value> = ["critical", "warning", "note", "info"]
         .iter()
         .flat_map(|l| serious(review, l))
         .map(|f| json!({"level": f["level"], "text": f["text"], "detail": f["detail"], "t": f["t"], "mode": f["mode"]}))

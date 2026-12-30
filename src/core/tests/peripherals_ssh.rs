@@ -900,6 +900,17 @@ mod routes {
         );
         assert!(a.get("auth_failed").is_none());
         assert_eq!(a["ok"], true);
+        // The same server under another name is another computer: it does not
+        // get the password that was saved for this one. (It may take a key.)
+        let tried = || server.log.lock().unwrap().password_attempts.len();
+        let before = tried();
+        call(
+            "/api/ssh/run",
+            json!({"name": "nav", "host": "localhost", "port": port, "command": "ls"}),
+        );
+        assert_eq!(tried(), before, "no password was offered");
+        call("/api/ssh/run", json!({"name": "nav", "command": "ls"}));
+        assert_eq!(tried(), before + 1, "the saved computer still gets its own");
         assert_eq!(call("/api/ssh/run", json!({"command": ""})).0, 400);
         assert_eq!(
             call("/api/ssh/run", json!({"command": "ls", "detach": "yes"})).1["error"],

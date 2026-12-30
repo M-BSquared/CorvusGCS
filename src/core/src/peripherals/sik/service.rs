@@ -252,6 +252,10 @@ impl SikSession {
             if reply.to_uppercase().contains("ERROR") {
                 return Err(sik(format!("the radio rejected {command}")));
             }
+            if remote && reply.trim().is_empty() {
+                // Over the air a lost answer and a lost command look the same.
+                return Err(sik(format!("the remote radio did not answer {command}")));
+            }
         }
         Ok(())
     }

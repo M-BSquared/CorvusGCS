@@ -44,6 +44,8 @@ pub const READ_TIMEOUT_S: f64 = 1.0;
 pub const MAX_BOOTLOADER_FLASH_BYTES: i64 = 64 * 1024 * 1024;
 pub const INFO_TIMEOUT_S: f64 = 2.0;
 pub const DEFAULT_BAUD: u32 = 115_200;
+/// How often a port that vanished during the reboot is opened again.
+const REOPEN_ATTEMPTS: usize = 3;
 
 static CRC32_TABLE: [u32; 256] = crc32_table();
 
@@ -251,6 +253,11 @@ impl FirmwareUploader {
         if let Some(p) = port {
             p.close();
         }
+    }
+
+    /// Did the port go away under us, rather than stay silent?
+    fn port_lost(&self, device: &str) -> bool {
+        !self.env.device_present(device) || self.port().is_none_or(|p| p.reset_input().is_err())
     }
 
     fn port(&self) -> Option<Arc<dyn SerialIo>> {
@@ -553,7 +560,17 @@ impl FirmwareUploader {
             return false;
         }
         self.set("syncing", 0, "Synchronising with bootloader\u{2026}");
-        if !self.sync() {
+        let mut synced = self.sync();
+        // The port just opened may have been the autopilot's, on its way down:
+        // the bootloader comes back under the same name a moment later.
+        for _ in 0..REOPEN_ATTEMPTS {
+            if synced || self.cancelled() || !self.port_lost(device) {
+                break;
+            }
+            self.close_serial();
+            synced = self.open_device(device) && self.sync();
+        }
+        if !synced {
             self.set("failed", 0, "bootloader sync failed");
             return false;
         }

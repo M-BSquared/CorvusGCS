@@ -199,13 +199,22 @@ impl Module for Http {
     }
 }
 
+/// How long one write to a client may take.
+const WRITE_LIMIT: Duration = Duration::from_secs(5);
+
 fn accept_loop(listener: TcpListener, core: Core, conns: Arc<Mutex<Vec<JoinHandle<()>>>>) {
     for stream in listener.incoming() {
         if core.is_stopping() {
             break;
         }
-        let Ok(stream) = stream else { continue };
+        let Ok(stream) = stream else {
+            // Out of file handles, most likely: trying again at once only burns a core.
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
         let _ = stream.set_nodelay(true);
+        // A client that stops reading must not hold its thread, and with it the shutdown.
+        let _ = stream.set_write_timeout(Some(WRITE_LIMIT));
         let c = core.clone();
         let spawned = std::thread::Builder::new()
             .name("corvus-http-conn".into())

@@ -298,7 +298,7 @@ fn parse_zip(data: &[u8]) -> Result<FirmwareImage, String> {
             if blob.is_empty() {
                 return Err(format!("firmware archive entry '{preferred}' is empty"));
             }
-            return plain(blob);
+            return unpacked(blob);
         }
     }
     let wanted: Vec<&Entry> = entries
@@ -328,6 +328,16 @@ fn parse_zip(data: &[u8]) -> Result<FirmwareImage, String> {
     if blob.is_empty() {
         return Err("firmware archive contains an empty image".into());
     }
+    unpacked(blob)
+}
+
+/// A file out of an archive: a `.px4` in there is the same JSON as on its own,
+/// with the board it is for.
+fn unpacked(blob: Vec<u8>) -> Result<FirmwareImage, String> {
+    let start = blob.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(blob.len());
+    if blob.get(start) == Some(&b'{') {
+        return parse_json(&blob[start..]);
+    }
     plain(blob)
 }
 
@@ -340,5 +350,23 @@ mod tests {
         assert!(board_ids_compatible(33, 9));
         assert!(!board_ids_compatible(9, 33));
         assert!(board_ids_compatible(50, 50));
+    }
+
+    #[test]
+    fn a_px4_file_out_of_an_archive_keeps_its_board() {
+        use std::io::Write;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&[7u8; 64]).unwrap();
+        let image = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, z.finish().unwrap());
+        let file = format!("{{\"board_id\": 53, \"image\": \"{image}\"}}");
+        let alone = parse_firmware_image(file.as_bytes()).unwrap();
+        let packed = unpacked(file.into_bytes()).unwrap();
+        assert_eq!(packed.board_id, Some(53));
+        assert_eq!((packed.board_id, packed.image), (alone.board_id, alone.image));
+        assert_eq!(
+            unpacked(vec![1, 2, 3]).unwrap().board_id,
+            None,
+            "a plain .bin stays what it is"
+        );
     }
 }

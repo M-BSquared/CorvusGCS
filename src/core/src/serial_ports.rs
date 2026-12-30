@@ -71,6 +71,15 @@ fn digits_to_end(rest: &str) -> bool {
     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// "PX4 BL FMU v6X", "ARK BL FPV": PX4's bootloaders carry the word BL, one
+/// space, and the board. "Cube Orange BL" alone is not one of them.
+pub(crate) fn names_px4_bootloader(lower: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    lower.match_indices("bl ").any(|(i, m)| {
+        !lower[..i].chars().next_back().is_some_and(word) && lower[i + m.len()..].chars().next().is_some_and(word)
+    })
+}
+
 /// Is `device` a serial node that is never a vehicle link: the 8250 platform
 /// ports, the two macOS entries that exist whether or not anything is plugged
 /// in, and pseudo terminals.
@@ -109,7 +118,7 @@ pub fn is_bootloader_port(_device: &str, hwid: &str, description: &str) -> bool 
     }
     let lower = text.to_lowercase();
     lower.contains("vid:pid=0483:df11")
-        || has_word(&lower, "bl fmu", true)
+        || names_px4_bootloader(&lower)
         || has_word(&lower, "bootloader", true)
         || has_word(&lower, "dfu", true)
         || has_word(&lower, "-bl", false)
@@ -538,5 +547,15 @@ mod tests {
         assert!(is_windows_com_port(" \\\\.\\COM12 "));
         assert!(!is_windows_com_port("COM"));
         assert!(!is_windows_com_port("/dev/ttyUSB0"));
+    }
+
+    #[test]
+    fn px4_bootloaders_of_every_maker_are_recognised() {
+        for name in ["PX4 BL FMU v6X.x", "ARK BL FPV.x", "ZeroOne BL X6", "BL FMU v5"] {
+            assert!(is_bootloader_port("", "USB VID:PID=3185:0035", name), "{name}");
+        }
+        for name in ["Cube Orange BL", "PX4 FMU v6X", "Cable BLE one", "bl  fmu"] {
+            assert!(!is_bootloader_port("", "", name), "{name}");
+        }
     }
 }

@@ -474,6 +474,7 @@ const UI_BOOLS: &[&str] = &[
     "mission_page",
     "betaflight_always",
     "notification_marks",
+    "confirm_centred",
     "flight_bar_shrink",
     "takeoff_land_split",
     "compass_nose_up",
@@ -635,6 +636,7 @@ fn coerce_block(key: &str, raw: &Value, coercers: &Coercers) -> Option<Map> {
                 "terrain_source",
                 "fly_sight",
                 "fly_warning",
+                "fly_warning_on",
             ],
         ),
         "map_tokens" => coerce_map_tokens(raw),
@@ -725,16 +727,20 @@ pub fn load(path: &Path, coercers: &Coercers) -> CorvusConfig {
                 "corvus: config file {} unreadable/malformed; using defaults: {e}",
                 path.display()
             );
+            keep_broken(path);
             return CorvusConfig::default();
         }
     };
-    match serde_json::from_str::<Value>(&text) {
+    // Some Windows editors put a byte order mark in front.
+    let text = text.trim_start_matches('\u{feff}');
+    match serde_json::from_str::<Value>(text) {
         Ok(Value::Object(m)) => build(&m, coercers),
         Ok(_) => {
             eprintln!(
                 "corvus: config file {} top-level is not a JSON object; using defaults",
                 path.display()
             );
+            keep_broken(path);
             CorvusConfig::default()
         }
         Err(e) => {
@@ -742,8 +748,24 @@ pub fn load(path: &Path, coercers: &Coercers) -> CorvusConfig {
                 "corvus: config file {} unreadable/malformed; using defaults: {e}",
                 path.display()
             );
+            keep_broken(path);
             CorvusConfig::default()
         }
+    }
+}
+
+/// Puts a copy of a config nobody could read beside it: the next save writes
+/// the defaults over the file, and with them every link and saved connection.
+fn keep_broken(path: &Path) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".broken-{secs}"));
+    let copy = path.with_file_name(name);
+    match std::fs::copy(path, &copy) {
+        Ok(_) => eprintln!("corvus: the unreadable config is kept as {}", copy.display()),
+        Err(e) => eprintln!("corvus: the unreadable config could not be copied: {e}"),
     }
 }
 
@@ -1160,5 +1182,29 @@ mod tests {
                 && !is_valid_language_code("de-abcdefghi")
                 && !is_valid_language_code("Deutsch")
         );
+    }
+
+    #[test]
+    fn a_broken_file_is_kept_and_a_byte_order_mark_is_not_broken() {
+        let dir = std::env::temp_dir().join(format!("corvus-config-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let kept = || {
+            let names = std::fs::read_dir(&dir).unwrap().flatten();
+            names
+                .filter(|e| e.file_name().to_string_lossy().contains(".broken-"))
+                .count()
+        };
+        std::fs::write(&path, "\u{feff}{\"mavlink_connection\": \"udp:127.0.0.1:14999\"}").unwrap();
+        assert_eq!(
+            load(&path, &Coercers::default()).mavlink_connection(),
+            "udp:127.0.0.1:14999"
+        );
+        assert_eq!(kept(), 0);
+        std::fs::write(&path, "{\"mavlink_connection\": ").unwrap();
+        load(&path, &Coercers::default());
+        assert_eq!(kept(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

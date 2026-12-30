@@ -318,6 +318,15 @@ pub fn ntrip_request(host: &str, port: i64, mountpoint: &str, username: &str, pa
         .collect()
 }
 
+/// The first byte of every RTCM 3 message.
+const RTCM_PREAMBLE: u8 = 0xD3;
+
+/// What follows an "ICY 200 OK" line.
+fn icy_stream(buf: &[u8]) -> Option<&[u8]> {
+    let end = buf.windows(2).position(|w| w == b"\r\n")?;
+    buf[..end].starts_with(b"ICY 200").then(|| &buf[end + 2..])
+}
+
 /// Consumes the caster's response header and returns the bytes after it: a
 /// caster answers and then streams in the same socket, so the first
 /// correction is routinely in the same packet as the last header line.
@@ -340,6 +349,10 @@ pub fn read_ntrip_header(sock: &dyn Socket, timeout: f64) -> Result<Vec<u8>, Rtk
         }
         buf.extend(chunk);
         let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            // NTRIP 1.0 casters answer "ICY 200 OK", one line end, and stream.
+            if let Some(rest) = icy_stream(&buf).filter(|rest| rest.first() == Some(&RTCM_PREAMBLE)) {
+                return Ok(rest.to_vec());
+            }
             if buf.len() > 8192 {
                 return Err(RtkError("the caster sent no usable response".into()));
             }
@@ -362,4 +375,16 @@ pub fn read_ntrip_header(sock: &dyn Socket, timeout: f64) -> Result<Vec<u8>, Rtk
         return Err(RtkError(format!("the caster refused the stream: {shown}")));
     }
     Err(RtkError("the caster did not answer in time".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_caster_of_the_first_kind_may_stream_after_one_line_end() {
+        assert_eq!(icy_stream(b"ICY 200 OK\r\n\xd3\x00"), Some(&b"\xd3\x00"[..]));
+        assert_eq!(icy_stream(b"HTTP/1.1 200 OK\r\nServer: x\r\n"), None);
+        assert_eq!(icy_stream(b"ICY 200 OK"), None, "the line is not over");
+    }
 }

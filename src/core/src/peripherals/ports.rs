@@ -77,7 +77,7 @@ fn bootloader_text(text: &str) -> bool {
     if lower.contains("vid:pid=0483:df11") {
         return true;
     }
-    if has_word(&lower, "bl fmu") || has_word(&lower, "bootloader") || has_word(&lower, "dfu") {
+    if crate::serial_ports::names_px4_bootloader(&lower) || has_word(&lower, "bootloader") || has_word(&lower, "dfu") {
         return true;
     }
     // `-bl\b`: no boundary needed in front.

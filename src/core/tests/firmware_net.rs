@@ -127,7 +127,7 @@ fn the_catalogue_is_read_cached_and_flashable_over_http() {
     let seen = seen.into_inner().unwrap();
     assert_eq!(seen.last(), Some(&(100_000, 100_000)));
     assert!(seen.len() > 1, "the body arrives in chunks");
-    assert!(folder.join("px4_fmu-v6x_default.px4").is_file());
+    assert!(folder.join("v1.17.0").join("px4_fmu-v6x_default.px4").is_file());
     let before = stub.seen.lock().unwrap().len();
     assert_eq!(catalog.download(&entry, None, None).unwrap(), image);
     assert_eq!(
@@ -135,6 +135,11 @@ fn the_catalogue_is_read_cached_and_flashable_over_http() {
         before,
         "a cached image needs no network"
     );
+    // Another release names its file alike: this one's image is not it.
+    let mut other = entry.clone();
+    other["tag"] = json!("v1.16.0");
+    assert!(catalog.cached_image(&other).is_none());
+    assert!(catalog.cached_image(&entry).is_some());
 }
 
 #[test]

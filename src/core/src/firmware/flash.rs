@@ -76,6 +76,11 @@ pub enum DownloadError {
 pub trait ImageSource: Send + Sync {
     fn resolve(&self, release_tag: &str, board_name: &str) -> Option<Value>;
     fn cached_path(&self, name: &str) -> Option<String>;
+    /// Is the image of exactly this release at hand?
+    fn is_cached(&self, entry: &Value) -> bool {
+        let name = super::util::py_str(entry.get("name"));
+        self.cached_path(&name).is_some()
+    }
     fn download(
         &self,
         entry: &Value,
@@ -91,6 +96,10 @@ impl ImageSource for super::catalog::FirmwareCatalog {
 
     fn cached_path(&self, name: &str) -> Option<String> {
         super::catalog::FirmwareCatalog::cached_path(self, name)
+    }
+
+    fn is_cached(&self, entry: &Value) -> bool {
+        self.cached_image(entry).is_some()
     }
 
     fn download(
@@ -217,6 +226,11 @@ impl FlashService {
     }
 
     // ------------------------------------------------------------- status
+
+    /// Is an image being fetched or written? The serial port is the uploader's then.
+    pub fn is_busy(&self) -> bool {
+        Self::busy(&lock(&self.inner))
+    }
 
     /// Live status from the bridge, the store and the flash state.
     pub fn status(&self) -> Value {
@@ -381,7 +395,7 @@ impl FlashService {
         };
         let name = super::util::py_str(Some(found.get("name").unwrap_or(&json!(""))));
         let fetched = (|| -> Result<Fetched, DownloadError> {
-            let cached = catalog.cached_path(&name).is_some();
+            let cached = catalog.is_cached(found);
             if cached {
                 self.set("downloading", 100, &format!("Using cached {name}"));
             }

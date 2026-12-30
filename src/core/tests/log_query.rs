@@ -539,3 +539,16 @@ fn an_alarm_about_control_needs_something_that_came_of_it() {
     let e = f.evidence(&[]);
     assert_eq!((&e["verdict"], &e["sure"]), (&json!("crash"), &json!(false)), "{e}");
 }
+
+#[test]
+fn a_height_estimate_that_steps_in_cruise_is_not_a_hard_landing() {
+    let mut f = flight(1.0);
+    f.altitude = line(88.0, |t| match t {
+        t if t < 5.0 => 0.0,
+        t if t < 15.0 => 5.0 * (t - 5.0),
+        t if t < 30.0 => 50.0,
+        t if t < 60.0 => 45.0,
+        t => (45.0 - 3.0 * (t - 60.0)).max(0.0),
+    });
+    assert_eq!(f.evidence(&[])["verdict"], "none");
+}

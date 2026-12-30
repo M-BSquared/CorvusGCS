@@ -283,6 +283,8 @@ impl Leg<'_> {
     fn stop_of(&self, line: &Line, least: f64) -> Option<(f64, f64)> {
         let (times, values) = line.part(self.from, self.until);
         let mut found: Option<(f64, f64)> = None;
+        let falls = std::ptr::eq(line, &self.altitude);
+        let ground = values.first().copied().unwrap_or(0.0);
         for (t, v) in times.iter().zip(values) {
             if found.is_some_and(|(last, _)| t - last <= AFTER_S) {
                 continue;
@@ -299,6 +301,11 @@ impl Leg<'_> {
                 continue;
             }
             let rest = line.median(t + 0.5, t + 1.5).unwrap_or(*v);
+            // High up, without a blow and with the flight going on, it is the
+            // height estimate that was reset and not the vehicle that fell.
+            if falls && self.spike(*t).is_none() && rest - ground > 5.0 && self.until - t > 15.0 {
+                continue;
+            }
             let (after, heights) = line.part(*t, t + 1.0);
             let down = after.iter().zip(heights).find(|(_, a)| *a - rest <= 0.15 * by);
             found = Some((down.map_or(*t, |d| *d.0), by));

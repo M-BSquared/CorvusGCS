@@ -111,3 +111,22 @@ fn the_reader_agrees_with_the_python_reader() {
         }
     }
 }
+
+#[test]
+fn a_format_that_holds_itself_does_not_unfold_without_end() {
+    let mut blob = b"ULog\x01\x12\x35\x01".to_vec();
+    blob.extend_from_slice(&0u64.to_le_bytes());
+    let mut record = |kind: u8, body: &[u8]| {
+        blob.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        blob.push(kind);
+        blob.extend_from_slice(body);
+    };
+    record(b'F', b"A:uint64_t timestamp;A[200] x;");
+    record(b'F', b"B:uint64_t timestamp;float[9000000000000000000] x;");
+    record(b'A', b"\x00\x00\x00A");
+    record(b'A', b"\x00\x01\x00B");
+    record(b'D', &[0u8; 40]);
+    let from = std::time::Instant::now();
+    let _ = ulog::read(&blob, None);
+    assert!(from.elapsed() < std::time::Duration::from_secs(2));
+}

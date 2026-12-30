@@ -115,6 +115,20 @@ pub enum Col {
 }
 
 impl Col {
+    /// Drops the first `n` rows.
+    pub fn drop_first(&mut self, n: usize) {
+        fn cut<T>(v: &mut Vec<T>, n: usize) {
+            v.drain(..n.min(v.len()));
+        }
+        match self {
+            Col::Int(v) => cut(v, n),
+            Col::Bool(v) => cut(v, n),
+            Col::Float(v) => cut(v, n),
+            Col::Str(v) => cut(v, n),
+            Col::Arr(v) => cut(v, n),
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Col::Int(v) => v.len(),
@@ -375,17 +389,24 @@ fn is_padding(name: &str) -> bool {
     name.starts_with("_padding") || name.contains(".._padding")
 }
 
+/// The size of a ULog record is a 16 bit number.
+const MAX_RECORD_BYTES: usize = 65_535;
+/// How many nested parts one format may unfold to.
+const MAX_NESTED: usize = 20_000;
+
 fn build_layout(
     fields: &Format,
     formats: &HashMap<String, Format>,
     prefix: &str,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<(Vec<Field>, usize), UlogError> {
     let mut out = Vec::new();
     let mut offset = 0usize;
     if depth > 6 {
         return Ok((out, offset));
     }
+    let too_large = || UlogError("a format describes more than a record can hold".into());
     for (type_, count, name) in fields {
         let full = format!("{prefix}{name}");
         let count_u = usize::try_from(*count).unwrap_or(0);
@@ -396,24 +417,30 @@ fn build_layout(
                 count: count_u,
                 offset,
             });
-            offset += prim.size() * count_u;
+            let end = prim.size().checked_mul(count_u).and_then(|n| n.checked_add(offset));
+            offset = end.filter(|n| *n <= MAX_RECORD_BYTES).ok_or_else(too_large)?;
             continue;
         }
         let Some(nested) = formats.get(type_) else {
             return Err(UlogError(format!("unknown field type {type_:?}")));
         };
         for index in 0..count_u {
+            // A format that holds itself would unfold without end.
+            *budget = budget.checked_sub(1).ok_or_else(too_large)?;
             let sub_prefix = if *count == 1 {
                 format!("{full}.")
             } else {
                 format!("{full}[{index}].")
             };
-            let (sub, size) = build_layout(nested, formats, &sub_prefix, depth + 1)?;
+            let (sub, size) = build_layout(nested, formats, &sub_prefix, depth + 1, budget)?;
             for mut f in sub {
                 f.offset += offset;
                 out.push(f);
             }
             offset += size;
+            if offset > MAX_RECORD_BYTES {
+                return Err(too_large());
+            }
         }
     }
     Ok((out, offset))
@@ -615,7 +642,10 @@ pub fn catalog(blob: &[u8]) -> Result<(Vec<TopicInfo>, BTreeMap<String, f64>), U
                 ids.insert(id, at);
                 return;
             }
-            let Some((flat, _)) = formats.get(&name).and_then(|f| build_layout(f, &formats, "", 0).ok()) else {
+            let Some((flat, _)) = formats
+                .get(&name)
+                .and_then(|f| build_layout(f, &formats, "", 0, &mut { MAX_NESTED }).ok())
+            else {
                 return;
             };
             let fields = flat
@@ -681,7 +711,7 @@ fn handle(
             }
             if !layouts.contains_key(&topic) {
                 let fields = log.formats.get(&topic)?;
-                let (flat, _) = build_layout(fields, &log.formats, "", 0).ok()?;
+                let (flat, _) = build_layout(fields, &log.formats, "", 0, &mut { MAX_NESTED }).ok()?;
                 layouts.insert(topic.clone(), Arc::new(compile(flat)));
             }
             log.data.entry(topic.clone()).or_default().entry(multi_id).or_default();

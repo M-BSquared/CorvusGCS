@@ -19,6 +19,8 @@ use super::util::{py_float, py_repr, round_half_even};
 
 /// A grid is held in memory once while it is converted: 120 million cells.
 pub const MAX_CELLS: usize = 120_000_000;
+/// One strip or tile unpacked: a whole grid of 32 bit heights and some room.
+const MAX_CHUNK_BYTES: usize = 1 << 30;
 
 /// A file that is not a usable elevation grid, with the reason.
 #[derive(Debug, Clone, PartialEq)]
@@ -558,6 +560,13 @@ fn read_geotiff_from(tiff: &mut Tiff) -> Result<Grid, DemImportError> {
     if offsets.is_empty() || counts.is_empty() || tw == 0 || th == 0 {
         return err("the TIFF's image data is missing");
     }
+    let samples_across = if planar == 1 { samples.max(1) } else { 1 };
+    let chunk_bytes = [th, tw, samples_across, size]
+        .iter()
+        .try_fold(1usize, |all, n| all.checked_mul(*n));
+    if chunk_bytes.is_none_or(|n| n > MAX_CHUNK_BYTES) {
+        return err("the TIFF's tiles are too large");
+    }
     let across = width.div_ceil(tw);
     let down = height.div_ceil(th);
     let chunk_samples = if planar == 1 { samples.max(1) } else { 1 };
@@ -575,6 +584,7 @@ fn read_geotiff_from(tiff: &mut Tiff) -> Result<Grid, DemImportError> {
             8 | 32946 => {
                 let mut raw = Vec::new();
                 ZlibDecoder::new(&blob[..])
+                    .take(MAX_CHUNK_BYTES as u64)
                     .read_to_end(&mut raw)
                     .map_err(|_| DemImportError("the TIFF's Deflate data is damaged".into()))?;
                 blob = raw;

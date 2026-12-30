@@ -1232,8 +1232,9 @@ fn leak(s: &str) -> &'static str {
     leaked
 }
 
-const INNOVATIONS: [(&str, &str); 5] = [
+const INNOVATIONS: [(&str, &str); 6] = [
     ("mag_test_ratio", "Magnetometer"),
+    ("hdg_test_ratio", "Heading"),
     ("vel_test_ratio", "Velocity"),
     ("pos_test_ratio", "Position"),
     ("hgt_test_ratio", "Height"),
@@ -1281,6 +1282,18 @@ impl Projection {
         let north = scale * (self.cos_lat * sin_lat - self.sin_lat * cos_lat * cos_d_lon) * EARTH_RADIUS_M;
         let east = scale * cos_lat * d_lon.sin() * EARTH_RADIUS_M;
         (north, east)
+    }
+}
+
+/// How much thrust a setpoint asks for: a multicopter's along its z axis, a
+/// plane's along x.
+fn demand(xyz: &[f64]) -> f64 {
+    let part = |i: usize| xyz.get(i).copied().unwrap_or(0.0);
+    let sideways = part(0).hypot(part(1));
+    if sideways > 0.0 {
+        sideways.hypot(part(2))
+    } else {
+        part(2).abs()
     }
 }
 
@@ -1533,7 +1546,7 @@ impl<'a> Ctx<'a> {
         if topic == "vehicle_thrust_setpoint" {
             if let Some(values) = self.rows(topic, "xyz", 0) {
                 if values[0].len() >= 3 {
-                    let column: Vec<f64> = values.iter().map(|r| r[2].abs()).collect();
+                    let column: Vec<f64> = values.iter().map(|r| demand(r)).collect();
                     series.push(Some(self.series_from_column(topic, &column, "Thrust", 0)));
                 }
             }
@@ -2433,8 +2446,13 @@ impl<'a> Ctx<'a> {
             return (Vec::new(), Vec::new());
         };
         if topic == "vehicle_thrust_setpoint" {
-            let (times, values) = self.raw_component(topic, "xyz", 2, 0, 1.0);
-            return (times, values.into_iter().map(f64::abs).collect());
+            let part = |i: usize| self.raw_component(topic, "xyz", i, 0, 1.0);
+            let ((times, z), (_, x), (_, y)) = (part(2), part(0), part(1));
+            if x.len() != z.len() || y.len() != z.len() {
+                return (times, z.into_iter().map(f64::abs).collect());
+            }
+            let whole = z.iter().zip(x).zip(y).map(|((z, x), y)| demand(&[x, y, *z])).collect();
+            return (times, whole);
         }
         self.raw_component(topic, "control", 3, 0, 1.0)
     }
@@ -3307,12 +3325,81 @@ impl From<UlogError> for ReviewError {
     }
 }
 
+/// PX4 writes the last published sample of every topic first, even one from
+/// long before the recording. Only the newest of those says anything about its
+/// start, so it is kept, at the start, and the time axis begins there.
+fn drop_stale_starts(log: &mut ULog) {
+    const SLACK_US: i128 = 5_000_000;
+    let start = i128::from(log.start_timestamp);
+    for fields in log.data.values_mut().flat_map(|i| i.values_mut()) {
+        let Some(Col::Int(stamps)) = fields.get("timestamp") else {
+            continue;
+        };
+        let stale = stamps.iter().take_while(|t| **t < start - SLACK_US).count();
+        if stale == 0 || stale == stamps.len() {
+            continue;
+        }
+        fields.values_mut().for_each(|c| c.drop_first(stale - 1));
+        if let Some(first) = fields.get_mut("timestamp").and_then(|c| match c {
+            Col::Int(v) => v.first_mut(),
+            _ => None,
+        }) {
+            *first = start;
+        }
+    }
+}
+
+/// Gives what newer firmware renamed its older name as well: the GPS position
+/// (v1.15) and the attitude setpoint, a quaternion alone since v1.16.
+fn add_older_names(log: &mut ULog) {
+    for topic in ["vehicle_gps_position", "sensor_gps"] {
+        for fields in log.data.get_mut(topic).into_iter().flat_map(|i| i.values_mut()) {
+            for (new, old) in [
+                ("latitude_deg", "lat"),
+                ("longitude_deg", "lon"),
+                ("altitude_msl_m", "alt"),
+            ] {
+                if let (Some(col), false) = (fields.get(new).cloned(), fields.contains_key(old)) {
+                    fields.insert(old.to_string(), col);
+                }
+            }
+        }
+    }
+    for fields in log
+        .data
+        .get_mut("vehicle_attitude_setpoint")
+        .into_iter()
+        .flat_map(|i| i.values_mut())
+    {
+        if fields.contains_key("roll_body") || fields.contains_key("roll") {
+            continue;
+        }
+        let Some(Col::Arr(rows)) = fields.get("q_d") else {
+            continue;
+        };
+        let mut angles = [Vec::new(), Vec::new(), Vec::new()];
+        for q in rows {
+            let part = |i: usize| q.get(i).copied().unwrap_or(f64::NAN);
+            let (w, x, y, z) = (part(0), part(1), part(2), part(3));
+            angles[0].push((2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y)));
+            angles[1].push((2.0 * (w * y - z * x)).clamp(-1.0, 1.0).asin());
+            angles[2].push((2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z)));
+        }
+        for (name, column) in ["roll_body", "pitch_body", "yaw_body"].into_iter().zip(angles) {
+            fields.insert(name.to_string(), Col::Float(column));
+        }
+    }
+}
+
 /// Reads either stack's on-board log; the first bytes say which it is.
 fn read_log(blob: &[u8]) -> Result<ULog, UlogError> {
     if blob.starts_with(DATAFLASH_MAGIC) {
         return dataflash::read(blob);
     }
-    super::ulog::read(blob, Some(&REVIEW_TOPICS))
+    let mut log = super::ulog::read(blob, Some(&REVIEW_TOPICS))?;
+    drop_stale_starts(&mut log);
+    add_older_names(&mut log);
+    Ok(log)
 }
 
 pub fn review_log(log: &ULog, name: &str, sensitivity: &str) -> Value {
@@ -3523,5 +3610,67 @@ impl Ctx<'_> {
         let norm = x.1.iter().zip(&y.1).zip(&z.1).map(|((x, y), z)| length(x, y, z));
         let times: Vec<f64> = x.0.iter().map(|t| (t - self.base) as f64 / 1e6).collect();
         Line::new(&times, &norm.collect::<Vec<_>>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn log_of(topic: &str, fields: Vec<(&str, Col)>, start: u64) -> ULog {
+        let columns = fields.into_iter().map(|(n, c)| (n.to_string(), c)).collect();
+        let mut log = ULog {
+            start_timestamp: start,
+            ..ULog::default()
+        };
+        log.data.entry(topic.into()).or_default().insert(0, columns);
+        log
+    }
+
+    #[test]
+    fn the_names_of_px4_1_16_are_read_like_the_older_ones() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let q = Col::Arr(vec![vec![half, half, 0.0, 0.0]]);
+        let mut log = log_of("vehicle_attitude_setpoint", vec![("q_d", q)], 0);
+        add_older_names(&mut log);
+        let Some(Col::Float(roll)) = log.series("vehicle_attitude_setpoint", "roll_body", 0) else {
+            panic!("no roll setpoint");
+        };
+        assert!((roll[0].to_degrees() - 90.0).abs() < 1e-9);
+        let at = |v: f64| Col::Float(vec![v]);
+        let gps = vec![
+            ("latitude_deg", at(48.1)),
+            ("longitude_deg", at(11.6)),
+            ("altitude_msl_m", at(520.0)),
+        ];
+        let mut log = log_of("sensor_gps", gps, 0);
+        add_older_names(&mut log);
+        assert_eq!(log.series("sensor_gps", "lat", 0), Some(&at(48.1)));
+        assert_eq!(log.series("sensor_gps", "alt", 0), Some(&at(520.0)));
+    }
+
+    #[test]
+    fn a_sample_from_long_before_the_log_does_not_start_it() {
+        let start = 400_000_000u64;
+        let stamps = Col::Int(vec![100_000_000, 200_000_000, 401_000_000]);
+        let fields = vec![("timestamp", stamps), ("v", Col::Float(vec![1.0, 2.0, 3.0]))];
+        let mut log = log_of("position_setpoint_triplet", fields, start);
+        drop_stale_starts(&mut log);
+        let topic = "position_setpoint_triplet";
+        assert_eq!(
+            log.series(topic, "timestamp", 0),
+            Some(&Col::Int(vec![400_000_000, 401_000_000]))
+        );
+        assert_eq!(
+            log.series(topic, "v", 0),
+            Some(&Col::Float(vec![2.0, 3.0])),
+            "the newest old one stays"
+        );
+    }
+
+    #[test]
+    fn a_plane_asks_for_thrust_along_x() {
+        assert_eq!(demand(&[0.0, 0.0, -0.4]), 0.4);
+        assert_eq!(demand(&[0.6, 0.0, 0.0]), 0.6);
     }
 }

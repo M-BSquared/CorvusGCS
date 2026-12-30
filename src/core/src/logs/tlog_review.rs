@@ -379,7 +379,9 @@ fn note_interval(rec: &mut Recording, when: f64, length: f64) {
     }
 }
 
-fn dominant_system(blob: &[u8], start: usize) -> (Option<u8>, i64) {
+/// The system a recording is about, its autopilot's component, and the frames counted.
+fn dominant_system(blob: &[u8], start: usize) -> (Option<u8>, Option<u8>, i64) {
+    let mut pilots: Vec<((u8, u8), i64)> = Vec::new();
     let mut beats: Vec<(u8, i64)> = Vec::new();
     let mut ids: Vec<(u8, i64)> = Vec::new();
     let mut frames = 0;
@@ -411,6 +413,14 @@ fn dominant_system(blob: &[u8], start: usize) -> (Option<u8>, i64) {
                 continue;
             }
             bump(&mut beats, frame.sysid);
+            let id = message.get("autopilot").and_then(as_int).unwrap_or(NO_AUTOPILOT);
+            if id != NO_AUTOPILOT {
+                let who = (frame.sysid, frame.compid);
+                match pilots.iter_mut().find(|(k, _)| *k == who) {
+                    Some(e) => e.1 += 1,
+                    None => pilots.push((who, 1)),
+                }
+            }
         }
         offset = end;
     }
@@ -423,10 +433,14 @@ fn dominant_system(blob: &[u8], start: usize) -> (Option<u8>, i64) {
         }
         best.map(|b| b.0)
     };
-    if !beats.is_empty() {
-        return (first_max(&beats), frames);
+    let system = first_max(if beats.is_empty() { &ids } else { &beats });
+    let mut pilot: Option<(u8, i64)> = None;
+    for ((s, component), n) in pilots {
+        if Some(s) == system && pilot.is_none_or(|p| n > p.1) {
+            pilot = Some((component, n));
+        }
     }
-    (first_max(&ids), frames)
+    (system, pilot.map(|p| p.0), frames)
 }
 
 /// Seconds since the start of a recording from the vehicle's boot clock, kept
@@ -462,7 +476,7 @@ pub fn each_frame(blob: &[u8], mut on: impl FnMut(f64, &Frame, &Message)) -> Res
         return Err(TlogError("that recording is too large to review".into()));
     }
     let (_, start) = parse_header(blob);
-    let (system, _) = dominant_system(blob, start.min(blob.len()));
+    let (system, pilot, _) = dominant_system(blob, start.min(blob.len()));
     let mut clock = BootClock::default();
     let mut parser = Parser::new();
     for chunk in blob[start.min(blob.len())..].chunks(CHUNK_BYTES) {
@@ -480,7 +494,8 @@ pub fn each_frame(blob: &[u8], mut on: impl FnMut(f64, &Frame, &Message)) -> Res
                 m: &message,
                 system: frame.sysid,
             };
-            if let Some(boot) = clock_of(&msg) {
+            // A camera or companion of the same system counts its own uptime.
+            if let Some(boot) = clock_of(&msg).filter(|_| pilot.is_none_or(|c| frame.compid == c)) {
                 clock.step(boot);
             }
             on(clock.now.unwrap_or(0.0), &frame, &message);
@@ -489,7 +504,7 @@ pub fn each_frame(blob: &[u8], mut on: impl FnMut(f64, &Frame, &Message)) -> Res
     Ok(())
 }
 
-fn walk(blob: &[u8], start: usize, system: Option<u8>) -> Recording {
+fn walk(blob: &[u8], start: usize, system: Option<u8>, pilot: Option<u8>) -> Recording {
     let mut rec = Recording::default();
     let mut clock = BootClock::default();
     let mut mode_name_now: Option<String> = None;
@@ -513,12 +528,19 @@ fn walk(blob: &[u8], start: usize, system: Option<u8>) -> Recording {
                 m: &message,
                 system: frame.sysid,
             };
-            if system.is_some_and(|s| msg.system != s) {
+            let kind = message.name();
+            // A SiK radio reports on the link as a system of its own.
+            let radio = kind == "RADIO_STATUS" && (frame.sysid, frame.compid) == (51, 68);
+            if !radio && system.is_some_and(|s| msg.system != s) {
                 continue;
             }
-            let kind = message.name();
             rec.frames += 1;
             rec.count_type(kind);
+            // What a camera, gimbal or companion says of itself is not the flight.
+            let shared = matches!(kind, "STATUSTEXT" | "RADIO_STATUS" | "BATTERY_STATUS");
+            if !shared && pilot.is_some_and(|c| frame.compid != c) {
+                continue;
+            }
 
             if let Some(boot) = clock_of(&msg) {
                 let previous = clock.now;
@@ -1539,11 +1561,11 @@ pub fn review_bytes_uncached(blob: &[u8], name: &str, sensitivity: &str) -> Resu
     if start >= blob.len() {
         return Err(TlogError("that recording is empty".into()));
     }
-    let (system, frames) = dominant_system(blob, start);
+    let (system, pilot, frames) = dominant_system(blob, start);
     if frames == 0 {
         return Err(TlogError("no MAVLink frames in that recording".into()));
     }
-    let rec = walk(blob, start, system);
+    let rec = walk(blob, start, system, pilot);
 
     let plots = build_plots(&rec);
     let mut duration = rec.duration;
@@ -1679,8 +1701,8 @@ pub fn flight(blob: &[u8]) -> Result<Flight, TlogError> {
     }
     let (_, start) = parse_header(blob);
     let start = start.min(blob.len());
-    let (system, _) = dominant_system(blob, start);
-    let rec = walk(blob, start, system);
+    let (system, pilot, _) = dominant_system(blob, start);
+    let rec = walk(blob, start, system, pilot);
     let line = |names: &[&str]| {
         let found = names.iter().find_map(|n| rec.get(n));
         found.map_or_else(Line::default, |s| Line::new(&s.xs, &s.ys))

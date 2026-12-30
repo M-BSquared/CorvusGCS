@@ -77,3 +77,51 @@ fn a_damaged_tail_keeps_every_frame_that_is_there() {
     let got = review_bytes(&blob, "damaged_tail.tlog", "normal").unwrap();
     assert_eq!(got["summary"]["frames"], 279);
 }
+
+/// The recording with a frame of a camera (component 100, a clock of its own)
+/// after every tenth frame, and a radio's report as system 51.
+fn with_company(blob: &[u8]) -> Vec<u8> {
+    use corvus_core::link::plain::defs::Wire;
+    use corvus_core::link::plain::frame::{encode, Proto};
+    use corvus_core::link::plain::{Message, Value as Wv};
+    let int = |v: i64| Wv::Int(i128::from(v));
+    let mut stamp = 0u64;
+    let mut out = Vec::new();
+    let mut n = 0u32;
+    corvus_core::logs::tlog_review::each_frame(blob, |_, frame, message| {
+        let mut put = |system: u8, component: u8, m: &Message| {
+            stamp += 1000;
+            out.extend_from_slice(&stamp.to_be_bytes());
+            out.extend_from_slice(&encode(Proto::V2, n as u8, system, component, m, None).unwrap());
+        };
+        put(frame.sysid, frame.compid, message);
+        if n.is_multiple_of(10) {
+            let beat = Message::named("HEARTBEAT", Wire::V2)
+                .unwrap()
+                .with("type", int(30))
+                .with("autopilot", int(8));
+            put(frame.sysid, 100, &beat);
+            let clock = Message::named("SYSTEM_TIME", Wire::V2)
+                .unwrap()
+                .with("time_boot_ms", int(9_000_000));
+            put(frame.sysid, 100, &clock);
+            let radio = Message::named("RADIO_STATUS", Wire::V2).unwrap().with("rssi", int(120));
+            put(51, 68, &radio);
+        }
+        n += 1;
+    })
+    .unwrap();
+    out
+}
+
+#[test]
+fn a_camera_on_board_changes_nothing_about_the_flight_and_a_sik_radio_is_heard() {
+    let blob = std::fs::read(data_path("logs/clean.tlog")).unwrap();
+    let alone = review_bytes(&blob, "a.tlog", "normal").unwrap();
+    let company = review_bytes(&with_company(&blob), "a.tlog", "normal").unwrap();
+    assert_eq!(company["modes"], alone["modes"]);
+    assert_eq!(company["armed"], alone["armed"]);
+    assert_eq!(company["summary"]["duration"], alone["summary"]["duration"]);
+    let plots = company["plots"].to_string();
+    assert!(plots.contains("Radio") && !alone["plots"].to_string().contains("Radio"));
+}
