@@ -13,8 +13,9 @@ pub mod gamepad;
 pub mod model;
 
 use crate::ui::tip::HoverTr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use serde_json::{json, Value};
@@ -38,16 +39,42 @@ const LOCK_PAD_Y: f32 = 5.0;
 /// A key cluster: its caption and its four keys (direction, letter, icon).
 type Cluster = (&'static str, [(&'static str, &'static str, Option<&'static str>); 4]);
 
+/// How long a frame speaks for the pilot. The window renews it far more often;
+/// once it stops (minimised, covered, stalled) nobody holds the sticks.
+const FRAME_FRESH: Duration = Duration::from_millis(500);
+
+/// How long a refused or slow arm request may still ask for a stick mode.
+const ARM_WISH_MS: f64 = 15_000.0;
+
 /// What the stream thread shares with the window.
 #[derive(Default)]
 struct Shared {
     frame: Option<Frame>,
+    frame_at: Option<Instant>,
     streaming: bool,
     connected: bool,
     stop: bool,
 }
 
+impl Shared {
+    /// The frame to send: the window's own while it is fresh, neutral after.
+    /// Neutral and not silence, because a gap is what PX4 reads as RC loss.
+    fn current(&self) -> Option<Frame> {
+        let fresh = self.frame_at.is_some_and(|at| at.elapsed() < FRAME_FRESH);
+        self.frame.map(|f| if fresh { f } else { Frame::NEUTRAL })
+    }
+}
+
 type Link = Arc<(Mutex<Shared>, Condvar)>;
+
+/// An arm request by the gamepad gesture whose success puts the aircraft into
+/// a stick mode.
+struct ArmWish {
+    /// Cleared by the request itself when the vehicle refuses.
+    open: Arc<AtomicBool>,
+    asked_at: f64,
+    vehicle: Value,
+}
 
 /// Posts the frame as long as there is one; a failure is silent, because a
 /// stream that raised a toast per dropped frame would bury every other note.
@@ -58,7 +85,7 @@ fn run_stream(server: Server, link: Link) {
         if guard.stop {
             return;
         }
-        let period = if guard.frame.is_some_and(|f| f.is_neutral()) {
+        let period = if guard.current().is_some_and(|f| f.is_neutral()) {
             1.0 / model::IDLE_HZ
         } else {
             1.0 / model::ACTIVE_HZ
@@ -70,12 +97,17 @@ fn run_stream(server: Server, link: Link) {
         if guard.stop {
             return;
         }
-        if let (true, true, Some(f)) = (guard.streaming, guard.connected, guard.frame) {
+        if let (true, true, Some(f)) = (guard.streaming, guard.connected, guard.current()) {
             drop(guard);
             let _ = http::post_json(&server, "/api/mavlink/manual", &f.body());
             guard = lock.relock();
         }
     }
+}
+
+/// A key pressed with one of these is a shortcut (copy, switch window), not a stick.
+fn is_shortcut(m: &egui::Modifiers) -> bool {
+    m.ctrl || m.alt || m.command || m.mac_cmd
 }
 
 fn or_held(a: Held, b: Held) -> Held {
@@ -111,7 +143,7 @@ pub struct Control {
     pad_right: Stick,
     shown_left: Stick,
     shown_right: Stick,
-    stick_mode_after_arm: bool,
+    stick_mode_after_arm: Option<ArmWish>,
     mode_requested_at: f64,
     place: Placement,
     connected: bool,
@@ -150,7 +182,7 @@ impl Control {
             pad_right: Stick::CENTRE,
             shown_left: Stick::CENTRE,
             shown_right: Stick::CENTRE,
-            stick_mode_after_arm: false,
+            stick_mode_after_arm: None,
             mode_requested_at: 0.0,
             place: Placement::load("joystick.json"),
             connected: false,
@@ -176,7 +208,7 @@ impl Control {
         let keys_changed = cfg.keys != self.cfg.keys || cfg.wasd != self.cfg.wasd;
         if cfg.gamepad != self.cfg.gamepad {
             self.gesture = ArmGesture::default();
-            self.stick_mode_after_arm = false;
+            self.stick_mode_after_arm = None;
             self.pad_left = Stick::CENTRE;
             self.pad_right = Stick::CENTRE;
         }
@@ -282,7 +314,7 @@ impl Control {
         });
     }
 
-    fn arm(&self, ctx: &egui::Context) {
+    fn arm(&self, ctx: &egui::Context, open: Arc<AtomicBool>) {
         let (server, notes, ctx) = (self.server.clone(), self.notes.clone(), ctx.clone());
         std::thread::spawn(move || {
             let answer = http::post_json(&server, "/api/mavlink/arm", &json!({"arm": true}));
@@ -297,6 +329,9 @@ impl Control {
                 Err(e) if e.is_empty() => Some("Arm failed".to_string()),
                 Err(e) => Some(e),
             };
+            if failure.is_some() {
+                open.store(false, Ordering::SeqCst);
+            }
             if let (Some(f), Ok(mut n)) = (failure, notes.lock()) {
                 n.push(f);
             }
@@ -318,23 +353,24 @@ impl Control {
         self.connected = state.get("connected") == Some(&Value::Bool(true));
         self.armed = state.get("armed") == Some(&Value::Bool(true));
         self.mode = state.get("mode").and_then(Value::as_str).unwrap_or("").to_string();
-        if !self.connected {
-            self.stick_mode_after_arm = false;
-        }
-        if self.stick_mode_after_arm && self.armed {
-            self.stick_mode_after_arm = false;
-            self.mode_requested_at = f64::NEG_INFINITY;
-            self.ensure_stick_mode(now_ms);
-        }
+        self.settle_arm_wish(state, now_ms);
 
+        if !home {
+            // Only Home draws the sticks, so only Home sees them let go.
+            self.left = Stick::CENTRE;
+            self.right = Stick::CENTRE;
+            self.pointer = Held::default();
+        }
         let live = self.keys_live(ctx, home);
-        let (events, focused, shift) = ctx.input(|i| (i.events.clone(), i.focused, i.modifiers.shift));
-        if !focused || !self.cfg.streaming() {
-            // A window that lost focus must not leave a key pinned with the
-            // stream still sending it.
+        let (events, focused, mods) = ctx.input(|i| (i.events.clone(), i.focused, i.modifiers));
+        let flying = live && self.cfg.wasd && self.cfg.streaming() && !self.lock.locked;
+        crate::ui::modal::set_keys_flying(ctx, flying);
+        if !focused || !live || !self.cfg.streaming() {
+            // Where a key's release is not looked at (no focus, another page,
+            // a text field), its press must not stay pinned in the stream.
             self.kbd = Held::default();
             self.boost = false;
-        } else if live {
+        } else {
             for e in &events {
                 if let egui::Event::Key {
                     key,
@@ -351,16 +387,16 @@ impl Control {
                         self.lock.set(true);
                         self.kbd = Held::default();
                         self.boost = false;
-                    } else if !self.lock.locked {
+                    } else if !self.lock.locked && !is_shortcut(modifiers) && self.flies(*key) {
                         self.ensure_stick_mode(now_ms);
                     }
                 }
             }
-            if self.lock.locked {
+            if self.lock.locked || is_shortcut(&mods) {
                 self.kbd = Held::default();
                 self.boost = false;
             } else {
-                self.boost = shift;
+                self.boost = mods.shift;
                 let down = |k| ctx.input(|i| i.key_down(k));
                 use egui::Key::*;
                 self.kbd.up = self.cfg.keys && down(ArrowUp);
@@ -372,11 +408,65 @@ impl Control {
                 self.kbd.yaw_left = self.cfg.wasd && down(A);
                 self.kbd.yaw_right = self.cfg.wasd && down(D);
             }
-        } else if !self.cfg.keyboard() || self.collapsed() {
-            self.kbd = Held::default();
-            self.boost = false;
         }
+        self.step_gamepad(ctx, state, now_ms);
+        self.publish(ctx);
+    }
 
+    /// Drops or carries out what the arm gesture asked for once it is known
+    /// whether the vehicle armed. Any other arming, later or of another
+    /// vehicle, is not the gesture's and must not lose its flight mode.
+    fn settle_arm_wish(&mut self, state: &Value, now_ms: f64) {
+        let Some(wish) = &self.stick_mode_after_arm else { return };
+        let current = self.connected
+            && wish.open.load(Ordering::SeqCst)
+            && now_ms - wish.asked_at < ARM_WISH_MS
+            && wish.vehicle == state["vehicle_id"];
+        if current && !self.armed {
+            return;
+        }
+        self.stick_mode_after_arm = None;
+        if current {
+            self.mode_requested_at = f64::NEG_INFINITY;
+            self.ensure_stick_mode(now_ms);
+        }
+    }
+
+    /// Is this one of the keys the operator switched on for flying?
+    fn flies(&self, key: egui::Key) -> bool {
+        use egui::Key::*;
+        match key {
+            ArrowUp | ArrowDown | ArrowLeft | ArrowRight => self.cfg.keys,
+            W | A | S | D => self.cfg.wasd,
+            _ => false,
+        }
+    }
+
+    /// The step of a window that is not drawn (minimised, covered): egui has
+    /// no new input there, so only the gamepad, which is read from the system,
+    /// goes on flying.
+    pub fn update_hidden(
+        &mut self,
+        ctx: &egui::Context,
+        state: &Value,
+        caps: &crate::data::capabilities::Capabilities,
+        now_ms: f64,
+    ) {
+        if !self.cfg.gamepad {
+            return;
+        }
+        self.caps = caps.clone();
+        self.connected = state.get("connected") == Some(&Value::Bool(true));
+        self.armed = state.get("armed") == Some(&Value::Bool(true));
+        self.mode = state.get("mode").and_then(Value::as_str).unwrap_or("").to_string();
+        self.settle_arm_wish(state, now_ms);
+        self.release_all();
+        self.poll_gamepad(ctx);
+        self.step_gamepad(ctx, state, now_ms);
+        self.publish(ctx);
+    }
+
+    fn step_gamepad(&mut self, ctx: &egui::Context, state: &Value, now_ms: f64) {
         // The gamepad: its sticks are the on-screen ones in the operator's
         // hands, and it carries the arm gesture.
         if self.cfg.gamepad && !self.collapsed() {
@@ -388,8 +478,13 @@ impl Control {
                 self.pad_left = step.left;
                 self.pad_right = step.right;
                 if step.arm {
-                    self.stick_mode_after_arm = true;
-                    self.arm(ctx);
+                    let open = Arc::new(AtomicBool::new(true));
+                    self.stick_mode_after_arm = Some(ArmWish {
+                        open: open.clone(),
+                        asked_at: now_ms,
+                        vehicle: state["vehicle_id"].clone(),
+                    });
+                    self.arm(ctx, open);
                 }
             } else {
                 self.gesture = ArmGesture::default();
@@ -402,7 +497,9 @@ impl Control {
             self.pad_left = Stick::CENTRE;
             self.pad_right = Stick::CENTRE;
         }
+    }
 
+    fn publish(&mut self, ctx: &egui::Context) {
         // Collapsed, the pad stops being an input: the stream keeps running
         // at neutral, because a gap in it is what PX4 reads as RC loss.
         let collapsed = self.collapsed();
@@ -420,6 +517,7 @@ impl Control {
             if let Ok(mut g) = lock.lock() {
                 let wake = g.frame != Some(self.frame) && !self.frame.is_neutral();
                 g.frame = Some(self.frame);
+                g.frame_at = Some(Instant::now());
                 g.streaming = self.cfg.streaming();
                 g.connected = self.connected;
                 if wake {
@@ -427,7 +525,8 @@ impl Control {
                 }
             }
         }
-        if self.cfg.gamepad {
+        // A deflection is renewed by the next frame, so there has to be one.
+        if self.cfg.gamepad || !self.frame.is_neutral() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }

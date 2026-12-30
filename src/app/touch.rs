@@ -113,7 +113,7 @@ pub struct Touch {
 
 impl Touch {
     pub fn load() -> Touch {
-        let path = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".corvus").join("gui-touch.json"));
+        let path = corvus_core::paths::user_home().map(|h| h.join(".corvus").join("gui-touch.json"));
         let t = Touch::from_path(path);
         t.publish();
         t

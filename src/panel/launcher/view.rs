@@ -642,26 +642,33 @@ pub fn confirm(p: &mut SshLauncher, ctx: &egui::Context, h: &mut Host) {
         "Remove \"{}\"?\n\nIts session will be closed, which stops what it is running.",
         d.label
     );
-    let closed = modal::show(ctx, "sshl-remove", modal::Size::Sm, "Remove button", |ui, x, y, w| {
-        let g = kit::wrapped_weight(ui, &text, 12.0, Weight::W400, style::text_2(), w, 1.5);
-        ui.painter().galley(Pos2::new(x, y), g.clone(), style::text_2());
-        let (hit, bottom) = modal::actions(
-            ui,
-            x,
-            y + g.size().y + 20.0,
-            w,
-            vec![
-                kit::Button::new("CANCEL", Variant::Secondary),
-                kit::Button::new("REMOVE", Variant::Danger),
-            ],
-        );
-        match hit {
-            Some(0) => no = true,
-            Some(1) => yes = true,
-            _ => {}
-        }
-        bottom
-    });
+    let closed = modal::ask(
+        ctx,
+        "sshl-remove",
+        modal::Size::Sm,
+        "Remove button",
+        modal::Ask::CORNER,
+        |ui, x, y, w| {
+            let g = kit::wrapped_weight(ui, &text, 12.0, Weight::W400, style::text_2(), w, 1.5);
+            ui.painter().galley(Pos2::new(x, y), g.clone(), style::text_2());
+            let (hit, bottom) = modal::actions(
+                ui,
+                x,
+                y + g.size().y + 20.0,
+                w,
+                vec![
+                    kit::Button::new("CANCEL", Variant::Secondary),
+                    kit::Button::new("REMOVE", Variant::Danger),
+                ],
+            );
+            match hit {
+                Some(0) => no = true,
+                Some(1) => yes = true,
+                _ => {}
+            }
+            bottom
+        },
+    );
     if yes {
         p.remove(&d, h);
         p.editor = None;

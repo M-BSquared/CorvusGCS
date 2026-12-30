@@ -722,11 +722,12 @@ impl FirstSetupPage {
         if self.confirm {
             let question = model::change_question(self.payload.as_ref(), self.chosen.unwrap_or_default());
             let mut go = false;
-            let closed = modal::show(
+            let closed = modal::ask(
                 ctx,
                 "fsconfirm",
                 modal::Size::Sm,
                 "Change the aircraft type?",
+                modal::Ask::CORNER,
                 |ui, x, y, w| {
                     let g = kit::wrapped_weight(ui, &question, 12.0, Weight::W400, style::text_2(), w, 1.5);
                     ui.painter().galley(Pos2::new(x, y), g.clone(), style::text_2());

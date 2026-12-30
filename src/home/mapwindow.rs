@@ -31,7 +31,7 @@ impl Placement {
     /// What the station kept in `~/.corvus/<file>`; an unreadable file is an
     /// empty memory.
     pub fn load(file: &str) -> Placement {
-        let path = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".corvus").join(file));
+        let path = corvus_core::paths::user_home().map(|h| h.join(".corvus").join(file));
         Placement::from_path(path)
     }
 
@@ -250,10 +250,10 @@ pub const STATION_FILES: [&str; 6] = [
 /// Removes [`STATION_FILES`]; a missing file is already gone. Returns the
 /// names that could not be removed.
 pub fn remove_station_files() -> Vec<&'static str> {
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(home) = corvus_core::paths::user_home() else {
         return Vec::new();
     };
-    let dir = PathBuf::from(home).join(".corvus");
+    let dir = home.join(".corvus");
     STATION_FILES
         .iter()
         .copied()

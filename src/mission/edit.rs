@@ -197,7 +197,9 @@ impl MissionPage {
     }
 
     pub(super) fn keys(&mut self, ctx: &egui::Context) {
-        if !matches!(self.dialog, Dialog::None) || ctx.egui_wants_keyboard_input() {
+        // a question on a corner card leaves the plan editable
+        let covered = matches!(self.dialog, Dialog::Open { .. } | Dialog::Upload { fly: true, .. });
+        if covered || ctx.egui_wants_keyboard_input() {
             return;
         }
         let pressed = |k: egui::Key| ctx.input(|i| i.key_pressed(k));

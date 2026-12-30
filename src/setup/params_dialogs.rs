@@ -91,11 +91,12 @@ const FIELD_H: f32 = 34.5;
 /// as the second value when Reboot was pressed.
 pub fn reboot(ctx: &egui::Context) -> (bool, bool) {
     let mut go = false;
-    let close = modal::show(
+    let close = modal::ask(
         ctx,
         "paramsreboot",
         modal::Size::Sm,
         "Reboot the autopilot?",
+        modal::Ask::CORNER,
         |ui, x, y, w| {
             let g = kit::wrapped_weight(
             ui,

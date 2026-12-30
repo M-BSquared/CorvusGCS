@@ -134,7 +134,7 @@ fn a_gamepad_pushed_forward_flies_and_the_arm_gesture_asks_once() {
     c.update(&ctx, &parked, &Default::default(), true, 0.0);
     assert!(c.frame.is_neutral(), "silent while the gesture is held");
     c.update(&ctx, &parked, &Default::default(), true, 1000.0);
-    assert!(c.gesture.sent && c.stick_mode_after_arm);
+    assert!(c.gesture.sent && c.stick_mode_after_arm.is_some());
     std::thread::sleep(Duration::from_millis(400));
     c.shut_down();
     let bodies = got.relock().clone();
@@ -156,6 +156,10 @@ fn key(key: egui::Key, pressed: bool, shift: bool) -> egui::Event {
 
 /// One frame of the window with these events, then the pad's step.
 fn frame_with(c: &mut Control, ctx: &egui::Context, events: Vec<egui::Event>, now: f64) {
+    frame_on(c, ctx, events, now, true, &json!({"connected": true, "armed": false}));
+}
+
+fn frame_on(c: &mut Control, ctx: &egui::Context, events: Vec<egui::Event>, now: f64, home: bool, state: &Value) {
     let shift = events
         .iter()
         .any(|e| matches!(e, egui::Event::Key { modifiers, .. } if modifiers.shift));
@@ -169,13 +173,7 @@ fn frame_with(c: &mut Control, ctx: &egui::Context, events: Vec<egui::Event>, no
         ..Default::default()
     };
     let mut out = ctx.run_ui(input, |ui| {
-        c.update(
-            ui.ctx(),
-            &json!({"connected": true, "armed": false}),
-            &Default::default(),
-            true,
-            now,
-        );
+        c.update(ui.ctx(), state, &Default::default(), home, now);
     });
     out.textures_delta.clear();
 }
@@ -257,4 +255,133 @@ fn a_new_config_locks_the_keyboard_and_lets_go_of_everything() {
     assert!(c.lock.locked);
     assert_eq!(c.kbd, Held::default());
     c.shut_down();
+}
+
+/// Capabilities of a PX4: MISSION is not a stick mode, POSCTL is.
+fn px4_caps() -> crate::data::capabilities::Capabilities {
+    crate::data::capabilities::Capabilities {
+        stick_mode: "POSCTL".to_string(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_deflection_the_window_stopped_renewing_turns_neutral() {
+    let (server, got) = backend();
+    let mut c = control(
+        server,
+        Config {
+            gamepad: true,
+            ..Config::default()
+        },
+    );
+    let ctx = egui::Context::default();
+    c.feed_gamepad(Some([0.0, -1.0, 0.0, 0.0]));
+    c.update(
+        &ctx,
+        &json!({"connected": true, "armed": true}),
+        &Default::default(),
+        true,
+        0.0,
+    );
+    std::thread::sleep(Duration::from_millis(1300));
+    c.shut_down();
+    let bodies: Vec<Value> = got
+        .relock()
+        .iter()
+        .map(|b| serde_json::from_str(b).expect("json"))
+        .collect();
+    assert_eq!(bodies.first().expect("frames")["z"], json!(1.0), "flown while fresh");
+    assert_eq!(
+        bodies.last().expect("frames"),
+        &json!({"x": 0.0, "y": 0.0, "z": 0.5, "r": 0.0}),
+        "the stream goes on at neutral"
+    );
+}
+
+#[test]
+fn a_key_held_while_home_is_left_is_let_go_of() {
+    let (server, _) = backend();
+    let mut c = control(
+        server,
+        Config {
+            keys: true,
+            sticks: true,
+            ..Config::default()
+        },
+    );
+    c.lock.set(false);
+    let ctx = egui::Context::default();
+    let state = json!({"connected": true, "armed": false});
+    frame_with(&mut c, &ctx, vec![key(egui::Key::ArrowUp, true, false)], 0.0);
+    assert_eq!(c.frame.x, 0.5);
+    c.right = Stick { x: 1.0, y: 1.0 };
+    frame_on(&mut c, &ctx, vec![], 50.0, false, &state);
+    assert!(c.frame.is_neutral(), "{:?}", c.frame);
+    c.shut_down();
+}
+
+#[test]
+fn a_refused_arm_gesture_does_not_change_the_mode_of_a_later_arming() {
+    for (vehicle, refused, wanted) in [
+        ("main:1", false, true),
+        ("main:1", true, false),
+        ("main:2", false, false),
+    ] {
+        let (server, got) = backend();
+        let mut c = control(
+            server,
+            Config {
+                gamepad: true,
+                ..Config::default()
+            },
+        );
+        let ctx = egui::Context::default();
+        let parked = json!({"connected": true, "armed": false, "mode": "MISSION", "vehicle_id": "main:1"});
+        c.feed_gamepad(Some([1.0, 0.0, -1.0, 0.0]));
+        c.update(&ctx, &parked, &px4_caps(), true, 0.0);
+        c.update(&ctx, &parked, &px4_caps(), true, 1000.0);
+        let wish = c.stick_mode_after_arm.as_ref().expect("asked");
+        if refused {
+            wish.open.store(false, Ordering::SeqCst);
+        }
+        c.feed_gamepad(Some([0.0; 4]));
+        let flying = json!({"connected": true, "armed": true, "mode": "MISSION", "vehicle_id": vehicle});
+        c.update(&ctx, &flying, &px4_caps(), true, 3000.0);
+        std::thread::sleep(Duration::from_millis(400));
+        c.shut_down();
+        let asked = got.relock().iter().any(|b| b.contains("\"mode\""));
+        assert_eq!(asked, wanted, "{vehicle} refused={refused}");
+    }
+}
+
+#[test]
+fn only_a_flight_key_asks_for_a_stick_mode() {
+    for (event, wanted) in [
+        (key(egui::Key::F11, true, false), false),
+        (key(egui::Key::Tab, true, false), false),
+        (key(egui::Key::ArrowUp, true, false), true),
+    ] {
+        let (server, got) = backend();
+        let mut c = control(
+            server,
+            Config {
+                keys: true,
+                ..Config::default()
+            },
+        );
+        c.lock.set(false);
+        c.mode_requested_at = f64::NEG_INFINITY;
+        let ctx = egui::Context::default();
+        let state = json!({"connected": true, "armed": true, "mode": "MISSION"});
+        let input = egui::RawInput {
+            events: vec![event],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| c.update(ui.ctx(), &state, &px4_caps(), true, 0.0));
+        out.textures_delta.clear();
+        std::thread::sleep(Duration::from_millis(300));
+        c.shut_down();
+        assert_eq!(got.relock().iter().any(|b| b.contains("\"mode\"")), wanted);
+    }
 }

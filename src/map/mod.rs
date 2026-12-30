@@ -732,16 +732,24 @@ impl Map {
     /// markers, and the hand-over of the flown track when the flown vehicle
     /// changes (`noteVehicle`). True while a marker is easing.
     pub fn sync_fleet(&mut self, snap: &crate::fleet::Snapshot, state: &Value, dt: f32) -> bool {
+        self.follow_owner(state);
+        let owner = self.track_owner.clone().unwrap_or_default();
+        self.others.sync(snap, &owner, dt)
+    }
+
+    /// Hands the flown track over when another vehicle is flown.
+    fn follow_owner(&mut self, state: &Value) {
         let id = state.get("vehicle_id").and_then(Value::as_str).unwrap_or("");
         if !id.is_empty() && self.track_owner.as_deref() != Some(id) {
             if let Some(old) = self.track_owner.replace(id.to_string()) {
                 let next = self.others.tracks.take(id).unwrap_or_default();
                 let (current, past) = self.track.swap(next.0, next.1);
                 self.others.tracks.stash(&old, current, past);
+                // The other vehicle's clock and arming say nothing about this one.
+                self.last_boot_ms = None;
+                self.track.last_armed = None;
             }
         }
-        let owner = self.track_owner.clone().unwrap_or_default();
-        self.others.sync(snap, &owner, dt)
     }
 
     /// The operator removed a vehicle.
@@ -752,6 +760,7 @@ impl Map {
     /// Feeds one telemetry state: the track, and the first-fix jump.
     pub fn update(&mut self, state: &Value) {
         self.save_tracks();
+        self.follow_owner(state);
         if state.get("connected") != Some(&Value::Bool(true)) {
             return;
         }
@@ -759,7 +768,7 @@ impl Map {
         if let Some(b) = boot {
             // time_boot_ms restarts near zero on boot, so a value that moves
             // backwards is a new flight session, never a link drop.
-            if self.look.clear_on_restart && self.last_boot_ms.is_some_and(|p| b < p) {
+            if self.look.clear_on_restart && self.last_boot_ms.is_some_and(|p| crate::data::track::rebooted(p, b)) {
                 self.track.clear();
             }
             self.last_boot_ms = Some(b);
@@ -788,8 +797,11 @@ impl Map {
         &self.regions
     }
 
-    /// Longitude, latitude and zoom of the flat view's centre, as last drawn.
+    /// Longitude, latitude and zoom of the view's centre, as last drawn.
     pub fn camera(&self) -> Option<(f64, f64, f64)> {
+        if let Some(t) = self.three.as_ref().filter(|_| self.three_d) {
+            return Some((t.cam.lng, t.cam.lat, t.cam.zoom));
+        }
         self.view
     }
 
@@ -1881,5 +1893,18 @@ mod tests {
         assert_eq!(credit_text("Esri", Some("Mapzen")), "Esri | Mapzen");
         assert_eq!(credit_text("Esri", Some("Esri")), "Esri");
         assert_eq!(credit_text("", Some("Mapzen")), "Mapzen");
+    }
+
+    #[test]
+    fn another_vehicle_brings_its_own_clock_and_arming() {
+        let mut m = test_map();
+        m.look.clear_on_restart = true;
+        let state = |id: &str, boot: i64, armed: bool| json!({"connected": true, "vehicle_id": id, "boot_ms": boot, "armed": armed, "position": [11.6, 48.1]});
+        m.update(&state("main:1", 900_000, false));
+        assert_eq!(m.track_owner.as_deref(), Some("main:1"));
+        m.update(&state("main:2", 10_000, true));
+        assert_eq!(m.track_owner.as_deref(), Some("main:2"));
+        assert_eq!(m.last_boot_ms, Some(10_000.0));
+        assert!(m.track.past.is_empty(), "no takeoff was seen");
     }
 }

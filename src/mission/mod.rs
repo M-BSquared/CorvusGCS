@@ -104,9 +104,13 @@ pub struct MissionPage {
     pub(crate) hint: String,
     pub(crate) status: Option<(Level, String)>,
     pub(crate) dialog: Dialog,
+    /// The plan the upload question on screen was asked about.
+    pub(crate) asked_plan: Option<String>,
     pub(crate) link: Link,
     pub(crate) vehicle: Option<(f64, f64)>,
     pub(crate) vehicle_id: String,
+    /// The key of the plan on its way up, and the vehicle it went to.
+    sent: Option<(String, String)>,
     pub(crate) units: Units,
     pub(crate) ground: Option<Ground>,
     pub(crate) profile: profile::Profile,
@@ -186,9 +190,11 @@ impl MissionPage {
             hint: String::new(),
             status: None,
             dialog: Dialog::None,
+            asked_plan: None,
             link: Link::default(),
             vehicle: None,
             vehicle_id: String::new(),
+            sent: None,
             units: Units::default(),
             ground: None,
             profile: profile::Profile::default(),
@@ -328,7 +334,11 @@ impl MissionPage {
             match (job, answer) {
                 (Job::Upload { fly }, Ok(res)) => {
                     let revision = res.get("revision").and_then(Value::as_i64);
-                    self.tracker.sync_with(&self.plan, revision, &self.vehicle_id);
+                    let (key, vehicle) = self
+                        .sent
+                        .take()
+                        .unwrap_or_else(|| (self.plan.key(), self.vehicle_id.clone()));
+                    self.tracker.sync_sent(&self.plan, key, revision, &vehicle);
                     self.say(Level::Ok, backend::upload_report(&res, fly));
                 }
                 (Job::Upload { .. }, Err(e)) => {

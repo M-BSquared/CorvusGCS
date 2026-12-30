@@ -13,6 +13,7 @@
 //! still holds. Layout is `.pform-*` of setup-forms.css.
 
 use std::collections::HashMap;
+use std::sync::mpsc;
 
 use eframe::egui::{self, Pos2, Rect, Stroke, Vec2};
 use serde_json::{json, Value};
@@ -252,6 +253,8 @@ pub struct FormState {
     shown: HashMap<String, f64>,
     status: HashMap<String, (&'static str, String)>,
     writes: Vec<Write>,
+    /// Open until the last write is answered; the next one waits for it.
+    last_write: Option<mpsc::Receiver<()>>,
     /// Parameters written since the last read, so the page can re-read.
     pub written: bool,
     /// What the operator asked for, until a check confirms it (a refused
@@ -328,6 +331,11 @@ impl FormState {
         }
         self.status.insert(f.param.clone(), ("pending", "saving".into()));
         self.shown.insert(f.param.clone(), value);
+        self.texts.remove(&f.param);
+        // One at a time and in order: over a slow radio the operator is at the
+        // next field before the last one is answered.
+        let (open, answered) = mpsc::channel::<()>();
+        let before = self.last_write.replace(answered);
         let (s, name, also) = (server.clone(), f.param.clone(), f.also.clone());
         let list = also.clone();
         self.writes.push((
@@ -335,6 +343,10 @@ impl FormState {
             value,
             also,
             Pending::spawn(ctx, move || {
+                let _open = open;
+                if let Some(before) = before {
+                    let _ = before.recv();
+                }
                 let set = |n: &str| -> Result<(), String> {
                     let d = http::post_json(&s, "/api/params/set", &json!({ "name": n, "value": value }))?;
                     if d.get("ok") == Some(&Value::Bool(true)) {
@@ -356,32 +368,49 @@ impl FormState {
         ));
     }
 
-    /// Takes in finished writes; `fields` get their new values.
-    pub fn take_answers(&mut self, fields: &mut [Field]) {
-        let mut done = Vec::new();
-        for (i, w) in self.writes.iter().enumerate() {
-            if let Some(r) = w.3.take() {
-                done.push((i, r));
-            }
-        }
-        for (i, r) in done.into_iter().rev() {
-            let (param, value, _, _) = self.writes.remove(i);
-            self.shown.remove(&param);
-            self.texts.remove(&param);
+    /// Takes in finished writes; the parameter's field gets its new value.
+    /// `fields` are all the fields of the page: a write is taken in once.
+    pub fn take_answers<'a>(&mut self, fields: impl IntoIterator<Item = &'a mut Field>) {
+        let mut done: Vec<(String, f64)> = Vec::new();
+        for (param, value, also, answer) in std::mem::take(&mut self.writes) {
+            let Some(r) = answer.take() else {
+                self.writes.push((param, value, also, answer));
+                continue;
+            };
             match r {
                 Ok(()) => {
-                    if let Some(f) = fields.iter_mut().find(|f| f.param == param) {
-                        f.value = value;
-                    }
-                    self.status.insert(param, ("ok", "saved".into()));
+                    self.status.insert(param.clone(), ("ok", "saved".into()));
                     self.written = true;
+                    done.push((param, value));
                 }
                 Err(e) => {
                     let msg = if e.is_empty() { "write failed".to_string() } else { e };
                     self.status.insert(param.clone(), ("err", msg.clone()));
                     self.errors.push(format!("Could not set {param}: {msg}"));
+                    self.settle(&param);
                 }
             }
+        }
+        if done.is_empty() {
+            return;
+        }
+        for f in fields {
+            if let Some((_, value)) = done.iter().rev().find(|(param, _)| *param == f.param) {
+                f.value = *value;
+            }
+        }
+        for (param, _) in done {
+            self.settle(&param);
+        }
+    }
+
+    /// The control shows the stored value again, unless a newer write of the
+    /// same parameter is still on its way.
+    fn settle(&mut self, param: &str) {
+        if self.writes.iter().any(|w| w.0 == param) {
+            self.status.insert(param.into(), ("pending", "saving".into()));
+        } else {
+            self.shown.remove(param);
         }
     }
 
@@ -497,9 +526,9 @@ impl FormState {
                     if compact { (7.0, 24.0) } else { (11.0, 26.0) },
                 ) {
                     let picked: i64 = v.parse().unwrap_or(0);
-                    if picked != current && !self.busy() {
+                    if picked != current {
                         let next = if sign {
-                            signed_value(f.value, picked, 1.0)
+                            signed_value(shown, picked, 1.0)
                         } else {
                             picked as f64
                         };
@@ -553,14 +582,14 @@ impl FormState {
                     let committed = resp.lost_focus();
                     if committed && self.texts.contains_key(&f.param) {
                         let p = range_problem(f, &text);
-                        if p.is_empty() && !self.busy() {
-                            let v: f64 = text.trim().parse().unwrap_or(f.value);
-                            if v == f.value {
+                        if p.is_empty() {
+                            let v: f64 = text.trim().parse().unwrap_or(shown);
+                            if v == shown {
                                 self.texts.remove(&f.param);
                             } else {
                                 self.write(ctx, server, f, v);
                             }
-                        } else if !p.is_empty() {
+                        } else {
                             self.status.insert(f.param.clone(), ("err", p));
                         }
                     }
@@ -594,9 +623,8 @@ impl FormState {
                             false,
                             ("bit", &f.param, bit),
                         ) && on != was
-                            && !self.busy()
                         {
-                            let next = with_bit(f.value, *bit, on);
+                            let next = with_bit(shown, *bit, on);
                             self.write(ctx, server, f, next);
                         }
                     } else {
@@ -873,6 +901,74 @@ mod tests {
         assert_eq!(range_problem(&f, ""), "not a number");
         assert_eq!(range_problem(&f, "x"), "not a number");
         assert_eq!(range_problem(&num(None, None), "1e9"), "");
+    }
+
+    fn field(param: &str) -> Field {
+        Field {
+            param: param.into(),
+            ..num(None, None)
+        }
+    }
+
+    type Sent = std::sync::Arc<std::sync::Mutex<Vec<(String, f64)>>>;
+
+    /// A backend that answers every write after `wait_ms`, and what it was sent.
+    fn slow_backend(wait_ms: u64) -> (Server, Sent) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let got = Sent::default();
+        let seen = got.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    let mut text = String::new();
+                    let mut buf = [0u8; 4096];
+                    while !text.ends_with('}') {
+                        match s.read(&mut buf) {
+                            Ok(n) if n > 0 => text.push_str(&String::from_utf8_lossy(&buf[..n])),
+                            _ => return,
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                    let body: Value = serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap_or("")).expect("json");
+                    seen.lock().expect("lock").push((
+                        body["name"].as_str().unwrap_or("").to_string(),
+                        body["value"].as_f64().unwrap_or(f64::NAN),
+                    ));
+                    let _ =
+                        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}");
+                });
+            }
+        });
+        (Server::local(port), got)
+    }
+
+    #[test]
+    fn writes_follow_one_another_and_every_section_gets_its_value() {
+        let (server, got) = slow_backend(60);
+        let ctx = egui::Context::default();
+        let mut form = FormState::default();
+        let mut sections = [vec![field("A")], vec![field("B"), field("C")]];
+        form.write(&ctx, &server, &sections[1][0].clone(), 2.0);
+        form.write(&ctx, &server, &sections[1][1].clone(), 3.0);
+        form.write(&ctx, &server, &sections[1][0].clone(), 4.0);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while form.busy() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            form.take_answers(sections.iter_mut().flatten());
+        }
+        let sent = got.lock().expect("lock").clone();
+        let want: Vec<(String, f64)> = [("B", 2.0), ("C", 3.0), ("B", 4.0)]
+            .iter()
+            .map(|(n, v)| (n.to_string(), *v))
+            .collect();
+        assert_eq!(sent, want, "none dropped, none overtaking another");
+        assert_eq!((sections[1][0].value, sections[1][1].value), (4.0, 3.0));
+        assert_eq!(form.status_of("B"), Some(("ok", "saved".into())));
+        assert!(form.shown.is_empty());
     }
 
     #[test]

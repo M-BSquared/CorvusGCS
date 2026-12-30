@@ -198,6 +198,8 @@ pub struct Board {
     prev_connected: Option<bool>,
     prev_armed: Option<bool>,
     prev_boot_ms: f64,
+    /// Whose state the last one was.
+    prev_vehicle: String,
     prev_ready: Option<String>,
     ready_from: Option<String>,
     ready_since: f64,
@@ -471,6 +473,20 @@ impl Board {
     /// and readiness, as handleTelemetryState does.
     pub fn update(&mut self, state: &Value, now: f64) {
         self.expire_attempts(now);
+        let vehicle = state.get("vehicle_id").and_then(Value::as_str).unwrap_or("");
+        if !vehicle.is_empty() && self.prev_vehicle != vehicle {
+            if !self.prev_vehicle.is_empty() {
+                // Another vehicle is flown: its uptime, arming and warnings are
+                // not a change of this one, so they start over without a word.
+                self.remote_keys = None;
+                self.prev_connected = None;
+                self.prev_armed = None;
+                self.prev_boot_ms = 0.0;
+                self.prev_ready = None;
+                self.ready_since = 0.0;
+            }
+            self.prev_vehicle = vehicle.to_string();
+        }
         self.sync_remote(state, now);
         self.milestones(state, now);
         self.readiness(state, now);
@@ -542,7 +558,7 @@ impl Board {
         let connected = state.get("connected").is_some_and(|v| v.as_bool() == Some(true));
         let armed = state.get("armed").is_some_and(|v| v.as_bool() == Some(true));
         let boot = state.get("boot_ms").and_then(Value::as_f64).unwrap_or(0.0);
-        let rebooted = self.prev_boot_ms > 0.0 && boot > 0.0 && boot < self.prev_boot_ms;
+        let rebooted = crate::data::track::rebooted(self.prev_boot_ms, boot);
         if (self.prev_connected == Some(false) && connected) || rebooted {
             self.clear_all();
         } else if self.prev_armed.is_some_and(|p| p != armed) && connected && self.prev_connected == Some(true) {
@@ -828,5 +844,25 @@ mod tests {
         assert!(is_failure_message("Command timed out"));
         assert!(is_failure_message("no home position"));
         assert!(!is_failure_message("Mode accepted"));
+    }
+
+    #[test]
+    fn flying_another_vehicle_is_no_disarm_and_no_reboot() {
+        let mut b = Board::default();
+        let state = |id: &str, armed: bool, boot: i64, msg: &str| {
+            json!({"connected": true, "vehicle_id": id, "armed": armed, "boot_ms": boot,
+                   "warnings": [{"msg": msg, "level": "critical", "ts": 1}]})
+        };
+        b.update(&state("main:1", true, 900_000, "a"), 0.0);
+        b.update(&state("main:1", true, 901_000, "a"), 1.0);
+        b.update(&state("main:2", false, 60_000, "b"), 2.0);
+        assert!(!b.clear_remote, "the other one's warnings are not cleared unread");
+        assert!(
+            b.toasts.is_empty(),
+            "{:?}",
+            b.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+        b.update(&state("main:2", false, 1_000, "b"), 3.0);
+        assert!(b.clear_remote, "its own restart still counts");
     }
 }

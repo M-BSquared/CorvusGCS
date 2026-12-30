@@ -253,10 +253,8 @@ impl RadioPage {
             }
         }
         if let Some(doc) = &mut self.doc {
-            for s in &mut doc.sections {
-                self.form.take_answers(&mut s.fields);
-            }
-            self.form.take_answers(&mut doc.table);
+            let sections = doc.sections.iter_mut().flat_map(|s| s.fields.iter_mut());
+            self.form.take_answers(sections.chain(&mut doc.table));
         }
         // a mapping write changes what every other row means, so the page
         // reads again rather than patching
@@ -1219,7 +1217,7 @@ impl RadioPage {
             ),
             Step::Centre => (
                 "Centre the sticks, throttle fully down".into(),
-                "Let the sticks rest at their centre and pull the throttle all the way down. Leave the switches wherever they normally sit. This is the resting position written as each channel's centre.".into(),
+                "Let the sticks rest at their centre and pull the throttle all the way down. Leave the switches wherever they normally sit. The sticks' resting position is written as their centre, the throttle's lowest point as its zero; a switch gets the middle of its travel.".into(),
                 None,
             ),
             Step::Sweep => (

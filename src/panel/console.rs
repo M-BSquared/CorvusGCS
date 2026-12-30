@@ -540,8 +540,8 @@ impl ConsoleTab {
                     .iter()
                     .map(|l| format!("{} >> {}\n", l.ts, l.text))
                     .collect();
-                let dir = std::env::var_os("HOME")
-                    .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+                let dir = corvus_core::paths::user_home()
+                    .map(|h| h.join("Downloads"))
                     .filter(|d| d.is_dir());
                 let mut b = self.buffer.relock();
                 match dir {

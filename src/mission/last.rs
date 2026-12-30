@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 pub fn path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".corvus").join("gui-mission-last.txt"))
+    corvus_core::paths::user_home().map(|h| h.join(".corvus").join("gui-mission-last.txt"))
 }
 
 pub fn read_at(path: &Path) -> Option<String> {

@@ -201,13 +201,11 @@ impl TuningPage {
             }
         }
         if let Some(doc) = &mut self.doc {
+            self.form.take_answers(doc.groups.iter_mut().flat_map(|g| {
+                let axes = g.axes.as_mut().and_then(|a| a.field.as_mut());
+                g.sections.iter_mut().flat_map(|s| s.fields.iter_mut()).chain(axes)
+            }));
             for g in &mut doc.groups {
-                for s in &mut g.sections {
-                    self.form.take_answers(&mut s.fields);
-                }
-                if let Some(f) = g.axes.as_mut().and_then(|a| a.field.as_mut()) {
-                    self.form.take_answers(std::slice::from_mut(f));
-                }
                 // the module is read at boot, so switching it on changes
                 // nothing until the autopilot restarts: the page says so and
                 // holds the start back until then

@@ -181,9 +181,8 @@ impl RemoteIdPage {
                 }
             }
         }
-        for s in &mut self.sections {
-            self.form.take_answers(&mut s.fields);
-        }
+        self.form
+            .take_answers(self.sections.iter_mut().flat_map(|s| s.fields.iter_mut()));
         let mut done = Vec::new();
         for (i, s) in self.saves.iter().enumerate() {
             if let Some(r) = s.answer.take() {

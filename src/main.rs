@@ -115,7 +115,6 @@ fn main() -> ExitCode {
     crash::install();
     install_signal_handler();
 
-    let mut local = None;
     let server = match &args.server {
         Some(url) => match net::http::Server::parse(url) {
             Ok(mut s) => {
@@ -150,7 +149,7 @@ fn main() -> ExitCode {
                 match started {
                     Ok(b) => {
                         let s = b.server().clone();
-                        local = Some(b);
+                        net::backend::keep(b);
                         s
                     }
                     Err(e) => {
@@ -166,6 +165,6 @@ fn main() -> ExitCode {
     // The interface (and with it the telemetry thread) is gone; now the
     // backend: the core is stopped and its threads joined, a Python child
     // gets SIGTERM first.
-    drop(local);
+    net::backend::stop_own();
     code
 }

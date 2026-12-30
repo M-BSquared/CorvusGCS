@@ -190,6 +190,8 @@ pub struct Map3d {
     /// The default model, drawn where the chosen one has no tile (an own
     /// model covers only its survey).
     fallback: Option<Arc<Terrain>>,
+    /// Elevation models no longer drawn, on their way out.
+    retired: Retired,
     terrain_for: String,
     /// The operator's pick, `auto` or an elevation model id.
     pub choice: String,
@@ -435,6 +437,7 @@ impl Map3d {
             ctx: ctx.clone(),
             terrain: None,
             fallback: None,
+            retired: Retired::default(),
             terrain_for: String::new(),
             choice: "auto".to_string(),
             full: false,
@@ -714,6 +717,7 @@ impl Map3d {
                 if let Some(v) = read("fly_sight") {
                     self.flight.sight = v.clamp(fly::SIGHTS[0], fly::SIGHTS[fly::SIGHTS.len() - 1]);
                 }
+                self.flight.warn_on = warning_on(r.as_ref().ok());
                 if let Some(v) = read("fly_warning") {
                     self.flight.warn = v.clamp(0.0, fly::WARNINGS[fly::WARNINGS.len() - 1]);
                 }
@@ -741,10 +745,13 @@ impl Map3d {
                     .get("default_terrain")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
+                let old_fallback = self.fallback.take();
                 self.fallback = (spec.id != default)
                     .then(|| terrain::catalogue(sources).into_iter().find(|d| d.id == default))
                     .flatten()
                     .map(|d| Arc::new(Terrain::new(&self.ctx, &self.server, d)));
+                let old = [self.terrain.take(), old_fallback];
+                self.retired.put(old.into_iter().flatten().collect());
                 self.terrain = Some(Arc::new(Terrain::new(&self.ctx, &self.server, spec)));
                 self.cell_meshes.clear();
                 self.tree_meshes.clear();
@@ -2212,7 +2219,11 @@ impl Map3d {
         let Some(pose) = self.flight.pose else { return };
         let course = self.flight.course().unwrap_or(pose.heading);
         let surface = |lng: f64, lat: f64| self.surface_at(lng, lat);
-        let obstacle = fly::obstacle_ahead(&pose, course, self.flight.warn, &surface);
+        let obstacle = self
+            .flight
+            .warn_on
+            .then(|| fly::obstacle_ahead(&pose, course, self.flight.warn, &surface))
+            .flatten();
         let hud = fly::Hud {
             agl: self.known_ground(pose.lng, pose.lat).map(|g| pose.amsl - g),
             amsl: pose.amsl,
@@ -2237,6 +2248,13 @@ impl Map3d {
         self.save_flight();
     }
 
+    /// Turns the warning of an obstacle ahead on or off, and keeps it.
+    pub fn set_warning_on(&mut self, on: bool) {
+        self.user_set_flight = true;
+        self.flight.warn_on = on;
+        self.save_flight();
+    }
+
     /// Sets how near an obstacle ahead brings up the warning, and keeps it.
     pub fn set_warning(&mut self, metres: f64) {
         self.user_set_flight = true;
@@ -2250,6 +2268,7 @@ impl Map3d {
         let body = serde_json::json!({"map": {
             "fly_sight": format!("{}", self.flight.sight),
             "fly_warning": format!("{}", self.flight.warn),
+            "fly_warning_on": if self.flight.warn_on { "on" } else { "off" },
         }});
         std::thread::spawn(move || {
             let _ = http::post_json(&s, "/api/config", &body);
@@ -2286,6 +2305,37 @@ impl Map3d {
                     1.0,
                 );
             }
+        }
+    }
+}
+
+/// Whether the saved config asks for the obstacle warning. A distance saved
+/// before there was a switch does not: the warning starts off.
+fn warning_on(config: Option<&serde_json::Value>) -> bool {
+    config
+        .and_then(|c| c.pointer("/config/map/fly_warning_on"))
+        .and_then(serde_json::Value::as_str)
+        == Some("on")
+}
+
+/// Drops an elevation model off the interface thread: its loaders may sit in a
+/// request on a bad network for seconds. Joined when the map goes.
+#[derive(Default)]
+struct Retired(Vec<std::thread::JoinHandle<()>>);
+
+impl Retired {
+    fn put(&mut self, old: Vec<Arc<Terrain>>) {
+        self.0.retain(|t| !t.is_finished());
+        if !old.is_empty() {
+            self.0.push(std::thread::spawn(move || drop(old)));
+        }
+    }
+}
+
+impl Drop for Retired {
+    fn drop(&mut self) {
+        for t in self.0.drain(..) {
+            let _ = t.join();
         }
     }
 }
@@ -2675,6 +2725,18 @@ fn uv_of(l: Leaf, z: u8) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_obstacle_warning_is_off_until_it_is_switched_on() {
+        use serde_json::json;
+        assert!(!fly::Flight::default().warn_on);
+        assert!(!warning_on(None));
+        assert!(!warning_on(Some(&json!({"config": {"map": {"fly_warning": "10"}}}))));
+        assert!(!warning_on(Some(
+            &json!({"config": {"map": {"fly_warning_on": "off"}}})
+        )));
+        assert!(warning_on(Some(&json!({"config": {"map": {"fly_warning_on": "on"}}}))));
+    }
 
     #[test]
     fn the_track_on_the_ground_is_a_shadow_when_the_line_in_the_air_is_shown() {

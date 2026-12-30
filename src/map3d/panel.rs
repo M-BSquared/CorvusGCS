@@ -9,10 +9,16 @@ use serde_json::Value;
 use crate::map3d::{fly, Map3d};
 use crate::ui::kit;
 use crate::ui::menu;
+use crate::ui::popover;
 use crate::ui::style::{self, Weight};
 
 const WIDTH: f32 = 260.0;
-const HINT: &str = "OpenStreetMap buildings and trees, kept for offline use. Relief is always shown. Own elevation profiles, GeoTIFF and surface model (DOM) data can be added in the settings.";
+const HINT_SHORT: &str = "Buildings and trees are kept for offline use.";
+const HINT: &str = "Buildings and trees come from OpenStreetMap. Relief is always shown.";
+const ELEVATION_HINT: &str = "We strongly recommend your own elevation data: elevation profiles, GeoTIFF or a surface model (DOM). Import them in the settings.";
+const WARNING_HINT: &str = "Warns in the onboard view while flying when ground, a building or a tree is closer ahead than the warning distance. Only buildings and trees that are switched on count. It reads stored map data, not a sensor.";
+/// Room the info icon behind a text takes.
+const INFO_W: f32 = 22.0;
 
 /// What the panel did this frame.
 #[derive(Debug, Default, PartialEq)]
@@ -21,19 +27,27 @@ pub struct Out {
     pub close: bool,
 }
 
-fn head(ui: &egui::Ui, x: f32, y: f32, text: &str) -> f32 {
+/// Draws a section heading; returns the next row and the heading's width.
+fn head(ui: &egui::Ui, x: f32, y: f32, text: &str) -> (f32, f32) {
     let g = style::galley(ui, &text.to_uppercase(), 10.0, Weight::W600, style::text_3(), 0.8);
-    let h = g.size().y;
+    let size = g.size();
     ui.painter().galley(Pos2::new(x + 6.0, y + 4.0), g, style::text_3());
-    y + 4.0 + h + 6.0
+    (y + 4.0 + size.y + 6.0, size.x)
 }
 
 /// Draws the panel left of the rail button `anchor`.
 pub fn show(ui: &mut egui::Ui, anchor: Rect, t: &mut Map3d, sources: &Value) -> Out {
     let rows = t.elevation_rows(sources);
-    let hint_h = kit::wrapped_weight(ui, HINT, 10.5, Weight::W500, style::text_3(), WIDTH - 22.0, 1.4)
-        .size()
-        .y;
+    let hint = kit::wrapped_weight(
+        ui,
+        HINT_SHORT,
+        10.5,
+        Weight::W500,
+        style::text_3(),
+        WIDTH - 22.0 - INFO_W,
+        1.4,
+    );
+    let hint_h = hint.size().y;
     let row_h = 7.0 * 2.0 + 12.0 * 1.21;
     let head_h = 4.0 + 10.0 * 1.21 + 6.0;
     let failed = crate::map3d::gpu::failure().map(|why| {
@@ -50,7 +64,13 @@ pub fn show(ui: &mut egui::Ui, anchor: Rect, t: &mut Map3d, sources: &Value) -> 
     let failed_h = failed.as_ref().map_or(0.0, |g| g.size().y + 6.0);
     let toggle_h = 2.0 + 22.0 + 6.0;
     let field_h = toggle_h * 2.0 + 6.0 + hint_h;
-    let flight_h = head_h + toggle_h * 2.0 + 4.0;
+    let flight_rows = if t.flight.warn_on { 3.0 } else { 2.0 };
+    let flying = t.flight.flies();
+    let flight_h = if flying {
+        head_h + toggle_h * flight_rows + 4.0
+    } else {
+        0.0
+    };
     let h = 5.0
         + failed_h
         + head_h
@@ -72,6 +92,7 @@ pub fn show(ui: &mut egui::Ui, anchor: Rect, t: &mut Map3d, sources: &Value) -> 
     let mut flip_trees = false;
     let mut sight = None;
     let mut warning = None;
+    let mut flip_warning = false;
     let mut out = Out::default();
     egui::Area::new(ui.scope_id().with("threed"))
         .order(egui::Order::Foreground)
@@ -86,7 +107,7 @@ pub fn show(ui: &mut egui::Ui, anchor: Rect, t: &mut Map3d, sources: &Value) -> 
                 painter.galley(Pos2::new(x + 6.0, y + 4.0), g.clone(), style::critical());
                 y += g.size().y + 6.0;
             }
-            let mut y = head(ui, x, y, "3D mode");
+            let (mut y, _) = head(ui, x, y, "3D mode");
             for (label, on, id, hit) in [
                 ("Buildings", t.full, "threedbuildings", &mut flip_buildings),
                 ("Trees", t.trees_on, "threedtrees", &mut flip_trees),
@@ -102,44 +123,67 @@ pub fn show(ui: &mut egui::Ui, anchor: Rect, t: &mut Map3d, sources: &Value) -> 
                 }
                 y += toggle_h;
             }
-            let hg = kit::wrapped_weight(ui, HINT, 10.5, Weight::W500, style::text_3(), WIDTH - 22.0, 1.4);
-            painter.galley(Pos2::new(x + 6.0, y), hg.clone(), style::text_3());
-            y += hg.size().y + 6.0;
-            y = head(ui, x, y, "Onboard view");
-            let sight_text = |m: f64| format!("{} km", m / 1000.0);
-            let warn_text = |m: f64| format!("{m} m");
-            for (label, list, now, text, out, id) in [
-                (
-                    "Sight",
-                    &fly::SIGHTS[..],
-                    t.flight.sight,
-                    &sight_text as &dyn Fn(f64) -> String,
-                    &mut sight,
-                    "flysight",
-                ),
-                (
-                    "Obstacle warning",
-                    &fly::WARNINGS[..],
-                    t.flight.warn,
-                    &warn_text,
-                    &mut warning,
-                    "flywarn",
-                ),
-            ] {
-                let lg = style::galley(ui, label, 12.0, Weight::W600, style::text_1(), 0.0);
-                painter.galley(
-                    Pos2::new(x + 6.0, y + 2.0 + (22.0 - lg.size().y) / 2.0),
-                    lg,
-                    style::text_1(),
-                );
-                if let Some(v) = stepper(ui, Pos2::new(menu.right() - 5.0 - 6.0, y + 2.0), list, now, text, id) {
-                    *out = Some(v);
-                }
-                y += toggle_h;
+            painter.galley(Pos2::new(x + 6.0, y), hint.clone(), style::text_3());
+            if let Some(last) = hint.rows.last() {
+                let at = Pos2::new(x + 6.0 + last.rect().max.x + 4.0 + 8.0, y + last.rect().center().y);
+                popover::info(ui, at, "", HINT, "threedhint");
             }
-            y += 4.0;
+            y += hint_h + 6.0;
+            if flying {
+                y = head(ui, x, y, "Onboard view").0;
+                let label = |ui: &egui::Ui, y: f32, text: &str| {
+                    let lg = style::galley(ui, text, 12.0, Weight::W600, style::text_1(), 0.0);
+                    let w = lg.size().x;
+                    painter.galley(
+                        Pos2::new(x + 6.0, y + 2.0 + (22.0 - lg.size().y) / 2.0),
+                        lg,
+                        style::text_1(),
+                    );
+                    w
+                };
+                let right = menu.right() - 5.0 - 6.0;
+                label(ui, y, "Sight");
+                let sight_text = |m: f64| format!("{} km", m / 1000.0);
+                sight = stepper(
+                    ui,
+                    Pos2::new(right, y + 2.0),
+                    &fly::SIGHTS,
+                    t.flight.sight,
+                    &sight_text,
+                    "flysight",
+                );
+                y += toggle_h;
+                let w = label(ui, y, "Obstacle warning");
+                let at = Pos2::new(x + 6.0 + w + 4.0 + 8.0, y + 2.0 + 11.0);
+                popover::info(ui, at, "", WARNING_HINT, "flywarnhint");
+                flip_warning = kit::switch(
+                    ui,
+                    Pos2::new(right - 38.0, y + 2.0),
+                    t.flight.warn_on,
+                    true,
+                    "flywarnon",
+                );
+                y += toggle_h;
+                if t.flight.warn_on {
+                    label(ui, y, "Warning distance");
+                    let warn_text = |m: f64| format!("{m} m");
+                    warning = stepper(
+                        ui,
+                        Pos2::new(right, y + 2.0),
+                        &fly::WARNINGS,
+                        t.flight.warn,
+                        &warn_text,
+                        "flywarn",
+                    );
+                    y += toggle_h;
+                }
+                y += 4.0;
+            }
             if !rows.is_empty() {
-                y = head(ui, x, y, "Elevation");
+                let (next, w) = head(ui, x, y, "Elevation");
+                let at = Pos2::new(x + 6.0 + w + 4.0 + 8.0, y + 4.0 + 10.0 * 1.21 / 2.0);
+                popover::info(ui, at, "", ELEVATION_HINT, "elevationhint");
+                y = next;
                 for (id, label) in &rows {
                     let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(WIDTH - 10.0, row_h));
                     let active = *id == t.choice || (t.choice.is_empty() && id == "auto");
@@ -166,6 +210,9 @@ pub fn show(ui: &mut egui::Ui, anchor: Rect, t: &mut Map3d, sources: &Value) -> 
     }
     if let Some(v) = sight {
         t.set_sight(v);
+    }
+    if flip_warning {
+        t.set_warning_on(!t.flight.warn_on);
     }
     if let Some(v) = warning {
         t.set_warning(v);

@@ -161,6 +161,9 @@ fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) {
     }
 }
 
+/// The stream pings every 15 s, so twice that without a byte is a dead connection.
+const SILENCE_LIMIT: std::time::Duration = std::time::Duration::from_secs(35);
+
 fn read_stream(server: &Server, shared: &Mutex<Shared>, stop: &AtomicBool, changed: &dyn Fn()) -> io::Result<()> {
     let mut response = http::request(server, "GET", "/api/telemetry", None, "text/event-stream", POLL)?;
     let is_stream = response
@@ -175,11 +178,18 @@ fn read_stream(server: &Server, shared: &Mutex<Shared>, stop: &AtomicBool, chang
     shared.lock().expect("telemetry lock").stream_up = true;
     let mut parser = sse::Parser::default();
     let mut line = Vec::new();
+    let mut heard = std::time::Instant::now();
     while !stop.load(Ordering::SeqCst) {
         match response.body.read_until(b'\n', &mut line) {
             Ok(0) => return Ok(()),
-            Ok(_) => {}
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
+            Ok(_) => heard = std::time::Instant::now(),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                // A server that is there pings; a cable that is not says nothing.
+                if heard.elapsed() > SILENCE_LIMIT {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "the server went silent"));
+                }
+                continue;
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }

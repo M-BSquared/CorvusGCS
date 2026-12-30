@@ -27,7 +27,7 @@ pub struct Stored {
 }
 
 pub fn default_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".corvus").join("gui-tracks.json"))
+    corvus_core::paths::user_home().map(|h| h.join(".corvus").join("gui-tracks.json"))
 }
 
 fn point(p: &Point) -> Value {

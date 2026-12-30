@@ -14,9 +14,7 @@ use std::time::{Duration, Instant};
 const MAX_LOG: u64 = 256 * 1024;
 
 pub fn log_path() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|h| PathBuf::from(h).join(".corvus").join("gui-crash.log"))
+    corvus_core::paths::user_home().map(|h| h.join(".corvus").join("gui-crash.log"))
 }
 
 /// A panic that repeats every frame is written once in this long.

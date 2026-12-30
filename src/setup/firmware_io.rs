@@ -54,7 +54,7 @@ pub fn get_catalog(server: &Server, refresh: bool) -> Result<Value, String> {
 pub fn expand_home(path: &str) -> String {
     let p = path.trim().trim_matches(|c| c == '"' || c == '\'');
     if p == "~" || p.starts_with("~/") {
-        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        if let Some(home) = corvus_core::paths::user_home() {
             return format!("{}{}", home.to_string_lossy(), &p[1..]);
         }
     }
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn a_home_shortcut_is_expanded() {
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = corvus_core::paths::user_home() {
             assert_eq!(expand_home("~/fw.px4"), format!("{}/fw.px4", home.to_string_lossy()));
         }
         assert_eq!(expand_home(" \"/x/fw.px4\" "), "/x/fw.px4");

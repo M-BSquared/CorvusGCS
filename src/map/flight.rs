@@ -271,6 +271,7 @@ impl Map {
         });
         pip.share_feeds(main);
         pip.flight.sight = main.flight.sight;
+        pip.flight.warn_on = main.flight.warn_on;
         pip.flight.warn = main.flight.warn;
         let painter = ui.painter_at(rect);
         painter.rect_filled(win.expand(2.0), 10, Color32::from_black_alpha(90));

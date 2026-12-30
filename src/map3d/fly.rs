@@ -282,6 +282,8 @@ pub struct Flight {
     pub chase: f64,
     /// Metres of ground drawn ahead.
     pub sight: f64,
+    /// Whether an obstacle ahead is warned of at all; off until asked for.
+    pub warn_on: bool,
     /// Metres to an obstacle ahead that bring up the warning.
     pub warn: f64,
     /// Degrees the operator looks right and up of the direction of flight.
@@ -298,6 +300,7 @@ impl Default for Flight {
             mode: Mode::Map,
             chase: CHASE_DEFAULT,
             sight: DEFAULT_SIGHT,
+            warn_on: false,
             warn: DEFAULT_WARNING,
             look: [0.0; 2],
             held: false,

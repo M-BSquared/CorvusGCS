@@ -104,7 +104,7 @@ pub struct Cameras {
 
 impl Cameras {
     fn memory_path() -> Option<PathBuf> {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".corvus").join("gui-last-camera"))
+        corvus_core::paths::user_home().map(|h| h.join(".corvus").join("gui-last-camera"))
     }
 
     /// Reads the list now and then; follows what the Video page changes.
@@ -120,8 +120,11 @@ impl Cameras {
                 .trim()
                 .to_string();
         }
-        if let Some(Ok(v)) = self.load.as_ref().and_then(Pending::take) {
+        let answer = self.load.as_ref().and_then(Pending::take);
+        if answer.is_some() {
             self.load = None;
+        }
+        if let Some(Ok(v)) = answer {
             self.raw = v.get("streams").and_then(Value::as_array).cloned().unwrap_or_default();
             self.list = parse(&v);
         }
