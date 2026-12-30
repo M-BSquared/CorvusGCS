@@ -654,3 +654,162 @@ fn a_yes_that_holds_answers_what_waits_for_the_same() {
         assert_eq!(failed, [false, false, true]);
     });
 }
+
+// ------------------------------------------------- the slider, the sections, single tools
+
+fn patched(patch: Value) -> Rig {
+    let r = rig(&json!({}));
+    set(&r, json!({"enabled": true}));
+    set(&r, patch);
+    r
+}
+
+fn set(r: &Rig, patch: Value) {
+    r.svc.update_settings(patch.as_object().unwrap()).unwrap();
+}
+
+#[test]
+fn everything_allowed_asks_nothing_until_stop() {
+    let r = patched(json!({"preset": "all"}));
+    let zed = sign_in(&r, "Zed", Caller::Client);
+    for tool in ["arm", "land", "get_vehicle_state", "sky_scan"] {
+        assert_eq!(ask(&r, tool, &zed, Caller::Client, NO), (false, true), "{tool}");
+    }
+    r.svc.stop().unwrap();
+    let s = r.svc.settings();
+    assert_eq!(preset_of(&s), "read");
+    for (id, to) in [
+        ("settings", "confirm"),
+        ("maps", "confirm"),
+        ("logs_write", "confirm"),
+        ("tak_read", "off"),
+    ] {
+        assert_eq!(level(&s, id), to, "{id}");
+    }
+    assert_eq!(ask(&r, "add_log_note", &zed, Caller::Client, NO), (true, false));
+    assert_eq!(ask(&r, "arm", &zed, Caller::Client, ONCE), (false, false));
+    assert_eq!(ask(&r, "get_vehicle_state", &zed, Caller::Client, NO), (false, true));
+}
+
+#[test]
+fn every_command_asks_for_reading_too() {
+    let r = patched(json!({"preset": "every"}));
+    let zed = sign_in(&r, "Zed", Caller::Client);
+    for tool in ["get_vehicle_state", "arm"] {
+        assert_eq!(ask(&r, tool, &zed, Caller::Client, ONCE), (true, true), "{tool}");
+        assert_eq!(ask(&r, tool, &zed, Caller::Client, NO), (true, false), "{tool}");
+    }
+    r.svc.stop().unwrap();
+    assert_eq!(
+        ask(&r, "get_vehicle_state", &zed, Caller::Client, NO),
+        (true, false),
+        "Stop loosens nothing"
+    );
+}
+
+#[test]
+fn a_yes_by_section_opens_that_section_and_no_other() {
+    let r = patched(json!({"preset": "sections"}));
+    set(
+        &r,
+        json!({"levels": {"command": "confirm", "goto": "off"}, "tools": {"disarm": "confirm"}}),
+    );
+    let zed = sign_in(&r, "Zed", Caller::Client);
+    let of = |tool: &str, reply| ask(&r, tool, &zed, Caller::Client, reply);
+    assert_eq!(of("arm", SESSION), (true, true));
+    assert_eq!(of("land", NO), (false, true), "the same section");
+    let held: Vec<Value> = r
+        .svc
+        .grants()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["grant"].clone())
+        .collect();
+    assert_eq!(held, [json!("arm"), json!("flight"), json!("control")]);
+    assert_eq!(of("send_command", NO), (true, false), "asked for each time");
+    assert_eq!(of("fly_to", ONCE), (false, false), "off stays off");
+    assert_eq!(of("disarm", NO), (true, false), "a tool set apart");
+    assert_eq!(of("set_parameter", NO), (true, false), "another section");
+    let other = sign_in(&r, "Other", Caller::Client);
+    assert_eq!(ask(&r, "arm", &other, Caller::Client, NO), (true, false));
+}
+
+#[test]
+fn a_yes_by_section_can_hold_for_good_and_a_stricter_step_takes_it_back() {
+    let r = patched(json!({"preset": "sections"}));
+    let zed = sign_in(&r, "Zed", Caller::Client);
+    assert_eq!(ask(&r, "arm", &zed, Caller::Client, ALWAYS), (true, true));
+    assert_eq!(
+        r.svc.settings()["always"],
+        json!({"client:Zed": ["arm", "flight", "goto", "control", "command"]})
+    );
+    set(&r, json!({"preset": "vehicle"}));
+    assert_eq!(r.svc.grants(), json!([]));
+    assert_eq!(ask(&r, "land", &zed, Caller::Client, NO), (true, false));
+}
+
+#[test]
+fn a_question_by_section_says_what_it_opens() {
+    let r = patched(json!({"preset": "sections"}));
+    let zed = sign_in(&r, "Zed", Caller::Client);
+    let tools = json!([{"plugin": "sky", "plugin_name": "Sky", "name": "scan", "title": "Scan"},
+                       {"plugin": "sky", "plugin_name": "Sky", "name": "look", "title": "Look"}]);
+    r.svc.window_heartbeat(&json!("w1"), &tools).unwrap();
+    let section = |tool: &str| {
+        std::thread::scope(|s| {
+            let call = s.spawn(|| r.svc.call_tool_from(tool, &Map::new(), Some(&zed), Caller::Client));
+            loop {
+                if let Some(q) = r.svc.status()["pending"].as_array().unwrap().first().cloned() {
+                    r.svc.answer_for(&q["id"], &json!(true), Remember::Session);
+                    call.join().unwrap();
+                    return q["section"].clone();
+                }
+                assert!(!call.is_finished(), "{tool} was not asked for");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+    };
+    assert_eq!(
+        section("clear_mission"),
+        json!({"label": "Missions and geofence", "opens": ["Missions", "Change the geofence"]})
+    );
+    assert_eq!(section("sky_scan"), json!({"label": "Sky", "opens": []}));
+    assert_eq!(r.svc.grants()[2]["grant"], "plugins:sky/*");
+    r.svc
+        .call_tool_from("sky_look", &Map::new(), Some(&zed), Caller::Client)
+        .unwrap();
+    assert!(r.svc.status()["pending"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_tool_can_be_set_apart_from_its_permission() {
+    let r = patched(json!({"tools": {"land": "allow"}}));
+    let zed = sign_in(&r, "Zed", Caller::Client);
+    let names = || -> Vec<String> {
+        r.svc
+            .tools()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().into())
+            .collect()
+    };
+    assert!(names().contains(&"land".into()) && !names().contains(&"takeoff".into()));
+    assert_eq!(ask(&r, "land", &zed, Caller::Client, NO), (false, true));
+    set(&r, json!({"levels": {"flight": "allow"}, "tools": {"land": "confirm"}}));
+    assert_eq!(ask(&r, "land", &zed, Caller::Client, ALWAYS), (true, true));
+    assert_eq!(r.svc.settings()["always"], json!({"client:Zed": ["tool:land"]}));
+    set(&r, json!({"tools": {"land": null}}));
+    assert_eq!(r.svc.grants(), json!([]));
+    set(&r, json!({"tools": {"land": "allow"}}));
+    r.svc.stop().unwrap();
+    assert!(!names().contains(&"land".into()), "Stop takes single tools too");
+    for wrong in [
+        json!({"preset": "yolo"}),
+        json!({"levels": {"arm": "maybe"}}),
+        json!({"levels": {"nothing": "off"}}),
+        json!({"tools": {"land": "section"}}),
+        json!({"tools": {"nothing": "off"}}),
+    ] {
+        assert!(r.svc.update_settings(wrong.as_object().unwrap()).is_err(), "{wrong}");
+    }
+}

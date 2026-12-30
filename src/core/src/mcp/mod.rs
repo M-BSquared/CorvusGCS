@@ -245,8 +245,16 @@ fn url(core: &Core) -> String {
 fn api_mcp(core: &Core, req: &Request) -> Response {
     let svc = svc!(core);
     let local = req.is_loopback();
+    let settings = svc.settings();
+    let (sections, titles) = engine::sections_view();
+    let view = engine::levels_view(&settings);
     Response::json(json!({
-        "settings": svc.settings(),
+        "settings": settings,
+        "preset": view["preset"],
+        "levels": view["levels"],
+        "sections": sections,
+        "groups": settings::GROUPS.map(|(id, label, hint)| json!({"id": id, "label": label, "hint": hint})),
+        "titles": titles,
         "catalog": engine::tool_catalog(),
         "plugins": svc.plugin_summary(),
         "grants": svc.grants(),
@@ -269,9 +277,13 @@ fn api_settings(core: &Core, req: &Request) -> Response {
         return refusal;
     }
     match svc.update_settings(req.payload()) {
-        Ok(settings) => Response::json(json!({
-            "ok": true, "settings": settings, "status": svc.status(), "grants": svc.grants(),
-        })),
+        Ok(settings) => {
+            let view = engine::levels_view(&settings);
+            Response::json(json!({
+                "ok": true, "settings": settings, "status": svc.status(), "grants": svc.grants(),
+                "preset": view["preset"], "levels": view["levels"],
+            }))
+        }
         Err(UpdateError::Invalid(why)) => Response::not_ok(400, &why),
         Err(UpdateError::Save(e)) => {
             Response::not_ok(500, &format!("not saved: {}", crate::plugins::config::io_text(&e)))

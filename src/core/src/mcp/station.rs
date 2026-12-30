@@ -68,7 +68,7 @@ const fn set(key: &'static str, label: &'static str, kind: Kind) -> Setting {
 const ON: Kind = Kind::Switch(true);
 const OFF: Kind = Kind::Switch(false);
 
-const SETTINGS: [Setting; 59] = [
+const SETTINGS: [Setting; 60] = [
     set("language", "Interface language", Kind::Language),
     set(
         "theme.name",
@@ -153,6 +153,11 @@ const SETTINGS: [Setting; 59] = [
         "map.fly_sight",
         "How far the 3D view sees while flying, metres",
         Kind::TextStep(&[1000.0, 2000.0, 3000.0, 5000.0, 8000.0], 3000.0),
+    ),
+    set(
+        "map.fly_warning_on",
+        "Obstacle warning in the 3D view",
+        Kind::Choice(&["on", "off"], "off"),
     ),
     set(
         "map.fly_warning",
@@ -789,7 +794,7 @@ pub(super) fn question(svc: &McpService, name: &str, args: &Map) -> Option<Resul
 fn forwarding_text(a: &Map) -> String {
     let mut parts = Vec::new();
     match a.get("enabled") {
-        Some(Value::Bool(false)) => return "stop forwarding the telemetry".into(),
+        Some(Value::Bool(false)) => parts.push("stop forwarding the telemetry".to_string()),
         Some(Value::Bool(true)) => parts.push("forward the telemetry".to_string()),
         _ => parts.push("change the forwarding of the telemetry".to_string()),
     }
@@ -947,8 +952,9 @@ mod tests {
             "forward the telemetry, to 10.0.0.9 port 14551, and let the programs there fly the vehicle"
         );
         assert_eq!(
-            text(json!({"enabled": false, "port": 1})),
-            "stop forwarding the telemetry"
+            text(json!({"enabled": false, "tcp_listen_port": 5790, "allow_commands": true})),
+            "stop forwarding the telemetry, listen on TCP port 5790, and let the programs there fly the vehicle",
+            "what is stored for the next time is said too"
         );
         assert_eq!(
             text(json!({"allow_commands": true})),

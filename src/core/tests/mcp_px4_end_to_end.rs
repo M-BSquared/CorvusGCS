@@ -845,6 +845,10 @@ fn an_mcp_client_flies_a_px4_over_http() {
         "send_command",
         json!({"command": "MAV_CMD_DO_ORBIT", "params": [20, 2], "lat": 48.08, "lon": 11.64, "alt": 40}),
     );
+    for name in ["DO_AUX_FUNCTION", "MAV_CMD_DO_AUX_FUNCTION", "do_aux_function", "218"] {
+        let why = ai.refused("send_command", json!({"command": name, "params": [153, 2]}));
+        assert!(why.contains("not available here"), "{name}: {why}");
+    }
     let orbit = command(&vehicle.take(), 34);
     assert_eq!((orbit.f("param1"), orbit.f("param2")), (20.0, 2.0), "{orbit:?}");
     for forbidden in [
