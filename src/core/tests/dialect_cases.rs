@@ -48,10 +48,17 @@ fn firmware(text: &str) -> Option<Vec<i64>> {
     }
 }
 
+/// SURFTRAK, ArduSub's mode 21 since 4.5, came after the frozen tables. It is
+/// taken off the answers here and held on its own below.
+fn is_new(mode: &str) -> bool {
+    mode == "SURFTRAK"
+}
+
 fn commands(table: Vec<(String, ModeCommand)>) -> Value {
     Value::Array(
         table
             .into_iter()
+            .filter(|(n, _)| !is_new(n))
             .map(|(n, c)| json!([n, c.base_mode, c.custom_mode, c.custom_sub]))
             .collect(),
     )
@@ -259,6 +266,9 @@ fn mode_tables_decoding_and_adoption_match() {
             let got = json!([
                 commands(d.mode_table(mav, fw.as_deref())),
                 d.available_modes(mav, fw.as_deref())
+                    .into_iter()
+                    .filter(|m| !is_new(m))
+                    .collect::<Vec<_>>()
             ]);
             check(&format!("{key} table {k}"), got, want);
         }
@@ -267,11 +277,12 @@ fn mode_tables_decoding_and_adoption_match() {
             let custom: i64 = p.next().unwrap().parse().unwrap();
             let base: i64 = p.next().unwrap().parse().unwrap();
             let mav: i64 = p.next().unwrap().parse().unwrap();
-            check(
-                &format!("{key} decode {k}"),
-                json!(d.decode_mode(custom, base, mav)),
-                want,
-            );
+            let got = d.decode_mode(custom, base, mav);
+            if is_new(&got) {
+                assert_eq!((custom, mav), (21, 12), "{key} decode {k}");
+                continue;
+            }
+            check(&format!("{key} decode {k}"), json!(got), want);
         }
         for (k, want) in entry["live"].as_object().unwrap() {
             let mut p = k.split('|');

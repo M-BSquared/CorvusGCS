@@ -28,6 +28,9 @@ fn free_port() -> u16 {
         .port()
 }
 
+#[path = "support/px4_rules.rs"]
+mod px4_rules;
+
 /// One received message the test looks at: its name and its numeric fields.
 #[derive(Clone, Debug)]
 struct Seen {
@@ -40,6 +43,30 @@ impl Seen {
     fn f(&self, key: &str) -> f64 {
         self.fields.iter().find(|(k, _)| k == key).map_or(f64::NAN, |(_, v)| *v)
     }
+
+    /// What PX4 v1.18.0 would turn this down for, if it would.
+    fn breaks_a_rule(&self) -> Option<String> {
+        use px4_rules::Place;
+        let mission = self.name == "MISSION_ITEM_INT";
+        if !mission && self.name != "COMMAND_LONG" && self.name != "COMMAND_INT" {
+            return None;
+        }
+        // An item in MAV_FRAME_MISSION names no place.
+        let degrees = self.name == "COMMAND_INT" || (mission && self.f("frame") != 2.0);
+        let place = if degrees { Place::Degrees } else { Place::Plain };
+        let last = if self.name == "COMMAND_LONG" {
+            ["param5", "param6", "param7"]
+        } else {
+            ["x", "y", "z"]
+        };
+        let mut params = [f64::NAN; 7];
+        for (slot, key) in ["param1", "param2", "param3", "param4"].iter().chain(&last).enumerate() {
+            params[slot] = self.f(key);
+        }
+        let command = self.f("command") as i64;
+        let bad = px4_rules::refused_param(command, &params, mission, place)?;
+        Some(format!("{} {command}: parameter {bad} of {params:?}", self.name))
+    }
 }
 
 struct Vehicle {
@@ -48,6 +75,8 @@ struct Vehicle {
     seen: Arc<Mutex<Vec<Seen>>>,
     /// name, MAV_PARAM_TYPE, the four bytes of the float field
     params: Arc<Mutex<Vec<(String, i64, u32)>>>,
+    /// What PX4 v1.18.0 would have refused. Every test ends with it empty.
+    broken: Arc<Mutex<Vec<String>>>,
 }
 
 fn int(v: i64) -> Value {
@@ -78,6 +107,8 @@ impl Vehicle {
             ("SYS_AUTOSTART".to_string(), 6, 4001u32),
         ]));
         let (s, log, table) = (Arc::clone(&stop), Arc::clone(&seen), Arc::clone(&params));
+        let broken = Arc::new(Mutex::new(Vec::new()));
+        let rules = Arc::clone(&broken);
         let thread = std::thread::spawn(move || {
             let opts = Options {
                 source_system: 1,
@@ -180,6 +211,9 @@ impl Vehicle {
                         text,
                     };
                     log.lock().unwrap().push(seen.clone());
+                    if let Some(why) = seen.breaks_a_rule() {
+                        rules.lock().unwrap().push(why);
+                    }
                     match name {
                         "COMMAND_LONG" | "COMMAND_INT" => {
                             let command = seen.f("command") as i64;
@@ -278,6 +312,7 @@ impl Vehicle {
             thread: Some(thread),
             seen,
             params,
+            broken,
         }
     }
 
@@ -301,6 +336,10 @@ impl Drop for Vehicle {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+        }
+        if !std::thread::panicking() {
+            let broken = self.broken.lock().unwrap();
+            assert!(broken.is_empty(), "PX4 v1.18.0 refuses:\n{}", broken.join("\n"));
         }
     }
 }

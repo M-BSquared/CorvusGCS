@@ -2384,6 +2384,11 @@ impl Bridge {
             .collect()
     }
 
+    /// The major and minor release of the firmware, once the vehicle named it.
+    pub fn firmware_release(&self) -> Option<(i64, i64)> {
+        self.shared.st().firmware.map(|(major, minor, _)| (major, minor))
+    }
+
     /// The flight stack of this link as the dialect names it.
     pub fn stack_name(&self) -> &'static str {
         self.shared.st().dialect.stack().as_str()

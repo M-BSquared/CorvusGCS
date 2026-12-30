@@ -113,7 +113,17 @@ impl Vehicle {
                         }
                         "MISSION_ITEM_INT" => {
                             let seq = msg.get("seq").and_then(Value::as_i64).unwrap();
-                            let reply = if seq + 1 < 2 {
+                            let command = msg.get("command").and_then(Value::as_i64);
+                            let pitch = msg.get("param1").and_then(Value::as_f64);
+                            // The betas of PX4 v1.18 on a multicopter: MAV_MISSION_INVALID_PARAM1.
+                            let refused = command == Some(22) && pitch != Some(0.0);
+                            let reply = if refused {
+                                Message::named("MISSION_ACK", Wire::V2)
+                                    .unwrap()
+                                    .with("target_system", int(254))
+                                    .with("target_component", int(190))
+                                    .with("type", int(6))
+                            } else if seq + 1 < 2 {
                                 Message::named("MISSION_REQUEST_INT", Wire::V2)
                                     .unwrap()
                                     .with("target_system", int(254))
@@ -307,7 +317,7 @@ fn the_other_protocols_run_on_the_same_link() {
             lat: 48.1,
             lon: 11.5,
             alt: 20.0,
-            params: vec![0.0; 4],
+            params: vec![15.0, 0.0, 0.0, f64::NAN],
             item: Some(0),
         },
         PlanItem {

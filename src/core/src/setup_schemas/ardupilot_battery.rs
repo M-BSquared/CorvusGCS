@@ -78,11 +78,7 @@ fn action_options(vehicle: &str) -> Vec<Value> {
 }
 
 fn fs_source_options() -> Vec<Value> {
-    opts(&[
-        (0, "Disabled"),
-        (1, "Raw voltage"),
-        (2, "Voltage compensated for current draw"),
-    ])
+    opts(&[(0, "Raw voltage"), (1, "Voltage compensated for current draw")])
 }
 
 const INSTANCES: [&str; 2] = ["BATT", "BATT2"];

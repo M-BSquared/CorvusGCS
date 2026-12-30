@@ -59,7 +59,7 @@ fn px4_pages_equal_the_python_pages() {
 #[test]
 fn ardupilot_pages_equal_the_python_pages() {
     let c = &cases("setup_tuning_cases.json")["ardupilot"];
-    assert_eq!(ap::param_names(), strings(&c["names"]));
+    assert_eq!(before_4_7(ap::param_names()), strings(&c["names"]));
     for (i, row) in c["cases"].as_array().unwrap().iter().enumerate() {
         let got = ap::build(&values_of(&row[0]), row[1].as_str().unwrap_or("copter"));
         assert_page(&got, &row[2], &format!("ardupilot case {i} ({}): {}", row[1], row[0]));

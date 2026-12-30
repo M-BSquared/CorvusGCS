@@ -289,6 +289,8 @@ Nothing open: every setup route answers, and the frozen fixtures (`src/core/test
     Esc with a vehicle (the PLAN button is greyed without one).
   * The greyed Setup tiles on a Betaflight link, and a read of a real
     controller on the Betaflight page.
+  * PX4 v1.14 and v1.15 and ArduPilot 4.7: the pages are held to the parameter
+    references (`firmware_versions.rs`), no aircraft of these releases was seen.
   * Tablet mode, the hold that picks the HUD up and Full screen on a real
     touch screen; the USB gamepad with a real pad.
   * The welcome steps after the first, the update dialog against a real answer
@@ -478,7 +480,7 @@ stations, the share card's UDP and TCP strings are translated across `de`,
 
 ### 1.4 ArduPilot
 
-- [ ] Parameter defaults on real ArduPilot 4.3 to 4.6 (Copter, Plane, Rover):
+- [ ] Parameter defaults on real ArduPilot 4.3 to 4.7 (Copter, Plane, Rover):
       `@PARAM/param.pck?withdefaults=1` over MAVLink FTP. Only the pack parser
       has been tested, against packs built in the test suite, never against a
       live vehicle.

@@ -264,13 +264,19 @@ change that hardcodes one.
 
 ## Flight stack compatibility target
 
-The primary target is **PX4 v1.16, v1.17 and v1.18.** The secondary target is
-**ArduPilot 4.3 to 4.6** (Copter, Plane, Rover and Boat, Sub). Everything the
-`mavlink` and `backend` agents do with parameters, flight modes and commands is
-verified against both. Older firmware (PX4 v1.12 to v1.15) is supported on a
-best effort basis through fallback tables, never at the cost of a target
-version. Betaflight (MSP) and ExpressLRS telemetry are supported where the
-dialect layer says so.
+The primary target is **PX4 v1.16, v1.17 and v1.18**, with v1.14 and v1.15
+supported as well. The secondary target is **ArduPilot 4.3 to 4.7** (Copter,
+Plane, Rover and Boat, Sub). Everything the `mavlink` and `backend` agents do
+with parameters, flight modes and commands is verified against both. Older
+firmware (PX4 v1.12 and v1.13) is supported on a best effort basis through
+fallback tables, never at the cost of a target version. Betaflight (MSP) and
+ExpressLRS telemetry are supported where the dialect layer says so.
+
+- `src/core/tests/firmware_versions.rs` holds every setup page to the parameter
+  reference each of these releases was published with (`px4_params.json.gz`,
+  `ardupilot_params.json.gz`): a name, unit, range, code or bit the release does
+  not have fails it. What a code means per release and vehicle is
+  `setup_schemas/releases.rs`. A new release is added to all three.
 
 - Parameter names, types and existence differ across firmware versions
   (renames, splits, removals in `COM_ARM_*`, `MPC_*`, `MC_*`, `NAV_*`, etc.).
@@ -283,8 +289,8 @@ dialect layer says so.
 - Parameter values are type exact: `PARAM_VALUE` carries a `MAV_PARAM_TYPE`, and a
   PX4 `INT32` is not a float.
 - The target versions are the regression set: any parameter, mode or flight plan
-  change is checked against PX4 1.16, 1.17 and 1.18 and against ArduPilot before
-  it is accepted.
+  change is checked against PX4 1.14 to 1.18 and against ArduPilot before it is
+  accepted.
 - What a PX4 audit finding in `PLAN.md` marks **Verify** is read from code and
   not yet seen live. Say so; do not report it as confirmed.
 - No hardware tests. Everything is tested against scripted vehicles over real
@@ -423,7 +429,7 @@ does not accept a handoff that skips one; `review` fails it.
 2. **Version.** No new version literal anywhere; every consumer still reads
    `VERSION` -> `corvus_core::version` -> `GET /api/version`.
 3. **PX4 and ArduPilot.** Any parameter, mode or `MAV_CMD` change was checked
-   against PX4 v1.16, v1.17 and v1.18 and ArduPilot, with a graceful fallback
+   against PX4 v1.14 to v1.18 and ArduPilot, with a graceful fallback
    when absent, and the stack specific part lives in `dialect.rs` or a per stack
    schema.
 4. **Lifecycle.** Every thread, socket, child process and file handle the change

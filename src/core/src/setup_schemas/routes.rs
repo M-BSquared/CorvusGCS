@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 use super::control_routes;
 use super::fields::Values;
 use super::{
-    ardupilot_battery, ardupilot_mounting, ardupilot_safety, ardupilot_tuning, battery, mounting, safety, tuning,
+    ardupilot_battery, ardupilot_mounting, ardupilot_safety, ardupilot_tuning, battery, mounting, releases, safety,
+    tuning,
 };
 use crate::core::Core;
 use crate::dialect::vehicle_class;
@@ -98,8 +99,15 @@ pub(super) fn fetch(h: &Handles, names: &[String], fresh: bool) -> Values {
         .collect()
 }
 
+/// Offers what the running firmware release knows, under the names it means.
+pub(super) fn fit_release(payload: &mut Value, h: &Handles) {
+    let family = if is_ardupilot(h) { vehicle(h) } else { "px4" };
+    releases::fit(payload, family, h.bridge.firmware_release());
+}
+
 /// Adds `connected` and, when nothing answered, the reason.
 pub(super) fn finish(mut payload: Value, h: &Handles, values: &Values) -> Response {
+    fit_release(&mut payload, h);
     payload["connected"] = json!(!values.is_empty());
     if values.is_empty() {
         let error = h.bridge.last_error();

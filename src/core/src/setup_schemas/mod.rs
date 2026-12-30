@@ -22,6 +22,7 @@ pub mod mounting;
 pub mod param_metadata;
 mod params_routes;
 pub mod rc;
+pub mod releases;
 pub mod remote_id_page;
 mod remote_id_routes;
 mod routes;

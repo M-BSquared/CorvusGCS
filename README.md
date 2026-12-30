@@ -15,14 +15,14 @@
 
 <div align="center">
   <!-- corvus:version-badge -->
-  <img src="https://img.shields.io/badge/Version-2026.12.12-f7ebe1?style=for-the-badge" height="28" alt="Version 2026.12.12" />
+  <img src="https://img.shields.io/badge/Version-2026.12.13-f7ebe1?style=for-the-badge" height="28" alt="Version 2026.12.13" />
   <img width="8" />
   <a href="https://www.rust-lang.org/" target="_blank"><img src="https://img.shields.io/badge/%E2%80%8B-Rust-CE412B?logo=rust&logoColor=white&style=for-the-badge" height="28" alt="Rust" /></a>
   <img width="8" />
   <!-- <br>-->
-  <a href="https://px4.io/" target="_blank"><img src="https://img.shields.io/badge/PX4-v1.16%20%7C%201.17%20%7C%201.18-9f2dfe?logoColor=white&style=for-the-badge" height="28" alt="PX4 v1.16 | 1.17 | 1.18" /></a>
+  <a href="https://px4.io/" target="_blank"><img src="https://img.shields.io/badge/PX4-v1.14%20to%20v1.18-9f2dfe?logoColor=white&style=for-the-badge" height="28" alt="PX4 v1.14 to v1.18" /></a>
   <img width="8" />
-  <a href="https://ardupilot.org/" target="_blank"><img src="https://img.shields.io/badge/ArduPilot-4.3%20to%204.6-e2e518?logoColor=white&style=for-the-badge" height="28" alt="ArduPilot 4.3 to 4.6" /></a>
+  <a href="https://ardupilot.org/" target="_blank"><img src="https://img.shields.io/badge/ArduPilot-4.3%20to%204.7-e2e518?logoColor=white&style=for-the-badge" height="28" alt="ArduPilot 4.3 to 4.7" /></a>
   <br>
   <!-- <img src="https://img.shields.io/badge/%F0%9F%A4%96-Vibe%20Coded-5B2C6F?style=for-the-badge" height="28" alt="Vibe Coded" />
   <img width="8" /> -->
@@ -250,9 +250,11 @@ Its source is plain HTML in [`docs/guide`](docs/guide).
 
 ## Flight-stack compatibility
 
-Primary target: **PX4 v1.16, v1.17, v1.18.** Secondary target: **ArduPilot
-4.3 to 4.6** for Copter, Plane, Rover/Boat and Sub. Older PX4 (v1.12 to v1.15)
-works on a best-effort basis.
+Primary target: **PX4 v1.16, v1.17, v1.18**, with v1.14 and v1.15 supported as
+well. Secondary target: **ArduPilot 4.3 to 4.7** for Copter, Plane, Rover/Boat
+and Sub. The setup pages are checked against the parameter reference of every
+one of these releases, so a page offers what the firmware on the vehicle knows.
+Older PX4 (v1.12, v1.13) works on a best-effort basis.
 
 **Betaflight (Beta)** is supported for telemetry over MAVLink, for example
 through an ExpressLRS link: you see where the aircraft is and how it is doing.

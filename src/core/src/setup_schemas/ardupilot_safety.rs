@@ -962,6 +962,12 @@ pub fn param_names() -> Vec<String> {
         "RTL_AUTOLAND",
         "LAND_SPEED",
         "LAND_ALT_LOW",
+        "RTL_ALT_M",
+        "RTL_ALT_FINAL_M",
+        "RTL_CLIMB_MIN_M",
+        "RTL_SPEED_MS",
+        "LAND_SPD_MS",
+        "LAND_ALT_LOW_M",
         "FS_THR_ENABLE",
         "FS_THR_VALUE",
         "FS_GCS_ENABLE",
@@ -984,6 +990,7 @@ pub fn param_names() -> Vec<String> {
         "FS_TIMEOUT",
         "FS_CRASH_CHECK",
         "ARMING_CHECK",
+        "ARMING_SKIPCHK",
         "ARMING_RUDDER",
         "DISARM_DELAY",
         "ARMING_REQUIRE",
@@ -1024,14 +1031,14 @@ pub fn param_names() -> Vec<String> {
 }
 
 /// The parameters [`return_profile`] reads for `vehicle`: a copter keeps its
-/// heights in centimetres; a plane had `ALT_HOLD_RTL` (centimetres, -1 for
+/// heights in centimetres up to 4.6 and in metres, under a new name, from 4.7; a plane had `ALT_HOLD_RTL` (centimetres, -1 for
 /// "where it is") and has `RTL_ALTITUDE` in metres on the releases that renamed
 /// it, so both are asked for and the one that answers is used.
 pub fn return_param_names(vehicle: &str) -> Vec<String> {
     let names: &[&str] = if vehicle == "plane" {
         &["RTL_ALTITUDE", "ALT_HOLD_RTL"]
     } else {
-        &["RTL_ALT", "RTL_ALT_FINAL"]
+        &["RTL_ALT", "RTL_ALT_FINAL", "RTL_ALT_M", "RTL_ALT_FINAL_M"]
     };
     names.iter().map(|s| s.to_string()).collect()
 }
@@ -1041,6 +1048,22 @@ fn centimetres(value: Option<f64>) -> Value {
     match value {
         Some(v) if !v.is_nan() && v > 0.0 => crate::json::num(v / 100.0),
         _ => Value::Null,
+    }
+}
+
+/// A positive height in metres, else null.
+fn metres(value: Option<f64>) -> Value {
+    match value {
+        Some(v) if !v.is_nan() && v > 0.0 => crate::json::num(v),
+        _ => Value::Null,
+    }
+}
+
+/// A copter's height: metres from 4.7 (`<name>_M`), centimetres before.
+fn copter_height(values: &Values, name: &str) -> Value {
+    match values.get(format!("{name}_M").as_str()) {
+        Some(v) => metres(Some(*v)),
+        None => centimetres(values.get(name).copied()),
     }
 }
 
@@ -1057,10 +1080,10 @@ pub fn return_profile(values: &Values, vehicle: &str) -> Value {
         };
         return json!({"known": !values.is_empty(), "climb_to": climb, "arrive_at": Value::Null, "hold": false});
     }
-    let final_alt = centimetres(values.get("RTL_ALT_FINAL").copied());
+    let final_alt = copter_height(values, "RTL_ALT_FINAL");
     json!({
         "known": !values.is_empty(),
-        "climb_to": centimetres(values.get("RTL_ALT").copied()),
+        "climb_to": copter_height(values, "RTL_ALT"),
         "hold": !final_alt.is_null(),
         "arrive_at": final_alt,
     })
@@ -1167,20 +1190,35 @@ fn geofence_section(values: &Values, vehicle: &str) -> Option<Value> {
     }))
 }
 
-fn rtl_section(values: &Values) -> Option<Value> {
+fn rtl_section(values: &Values, vehicle: &str) -> Option<Value> {
     let fields = present(vec![
         number("RTL_ALT", "Return altitude", values)
             .unit("cm")
             .step(100)
             .min(0)
             .hint("Centimetres above home, ArduPilot's own unit. 1500 is 15 m. 0 returns at the current altitude."),
+        number("RTL_ALT_M", "Return altitude", values)
+            .unit("m")
+            .step(1)
+            .min(0)
+            .hint("Metres above home the vehicle climbs to before returning. Flying higher than this, it returns at its current altitude."),
         number("RTL_ALT_FINAL", "Final altitude", values)
             .unit("cm")
             .step(100)
             .hint("Altitude it holds at home before landing. 0 lands."),
+        number("RTL_ALT_FINAL_M", "Final altitude", values)
+            .unit("m")
+            .step(1)
+            .hint("Altitude it holds at home before landing. 0 lands."),
+        // Centimetres on a copter, metres on a plane.
         number("RTL_CLIMB_MIN", "Minimum climb", values)
-            .unit("cm")
-            .step(100)
+            .unit(if vehicle == "plane" { "m" } else { "cm" })
+            .step(if vehicle == "plane" { 1 } else { 100 })
+            .min(0)
+            .hint("Climbed before turning for home, whatever the return altitude is."),
+        number("RTL_CLIMB_MIN_M", "Minimum climb", values)
+            .unit("m")
+            .step(1)
             .min(0)
             .hint("Climbed before turning for home, whatever the return altitude is."),
         number("RTL_CONE_SLOPE", "Return cone slope", values)
@@ -1188,15 +1226,23 @@ fn rtl_section(values: &Values) -> Option<Value> {
             .min(0)
             .hint("Close to home the return altitude is reduced along this slope, so a vehicle hovering overhead does not climb first."),
         number("RTL_LOIT_TIME", "Hold before landing", values).unit("ms").step(100).min(0),
+        // Centimetres a second on a copter, metres on a rover.
         number("RTL_SPEED", "Return speed", values)
-            .unit("cm/s")
-            .step(50)
+            .unit(if vehicle == "rover" { "m/s" } else { "cm/s" })
+            .step(if vehicle == "rover" { 1 } else { 50 })
+            .min(0)
+            .hint("0 uses the normal waypoint speed."),
+        number("RTL_SPEED_MS", "Return speed", values)
+            .unit("m/s")
+            .step(0.5)
             .min(0)
             .hint("0 uses the normal waypoint speed."),
         number("RTL_RADIUS", "Loiter radius", values).unit("m").step(1).hint("Fixed wing only."),
         enum_("RTL_AUTOLAND", "Automatic landing sequence", values, &table_options("ON_OFF_OPTIONS")),
         number("LAND_SPEED", "Landing descent rate", values).unit("cm/s").step(10).min(0),
         number("LAND_ALT_LOW", "Slow-descent altitude", values).unit("cm").step(50).min(0),
+        number("LAND_SPD_MS", "Landing descent rate", values).unit("m/s").step(0.1).min(0),
+        number("LAND_ALT_LOW_M", "Slow-descent altitude", values).unit("m").step(0.5).min(0),
     ]);
     section(
         "rtl",
@@ -1261,12 +1307,12 @@ fn failsafe_section(values: &Values, vehicle: &str) -> Option<Value> {
             values,
             &table_options("EKF_FAILSAFE_ACTION_OPTIONS"),
         ),
-        enum_(
-            "FS_EKF_THRESH",
-            "Estimator failure threshold",
-            values,
-            &table_options("EKF_FAILSAFE_THRESHOLD_OPTIONS"),
-        ),
+        // A variance, not a choice: as a picker it wrote 1, 2 or 3.
+        number("FS_EKF_THRESH", "Estimator failure threshold", values)
+            .step(0.1)
+            .min(0)
+            .max(1)
+            .hint("0.6 is strict, 0.8 the default, 1.0 relaxed."),
         enum_("FS_CRASH_CHECK", "Crash check", values, &on_off),
         enum_("FS_VIBE_ENABLE", "Vibration failsafe", values, &on_off),
         enum_("FS_DR_ENABLE", "Dead reckoning on GPS loss", values, &on_off),
@@ -1299,6 +1345,17 @@ fn arming_section(values: &Values) -> Option<Value> {
         bitmask("ARMING_CHECK", "Pre-arm checks", values, table_options("ARMING_CHECK_BITS")).hint(
             "Turning a check off does not fix what it was catching. Bit 0 enables every check and overrides the rest.",
         ),
+        // 4.7 turned the parameter around: a set bit skips the check.
+        bitmask(
+            "ARMING_SKIPCHK",
+            "Pre-arm checks to skip",
+            values,
+            table_options("ARMING_CHECK_BITS")
+                .into_iter()
+                .filter(|b| b["bit"] != 0)
+                .collect(),
+        )
+        .hint("A set bit switches that check off. Skipping a check does not fix what it was catching. Nothing set runs every check."),
         enum_(
             "ARMING_RUDDER",
             "Arm with the rudder stick",
@@ -1334,7 +1391,7 @@ pub fn build(values: &Values, extra: &[String], vehicle: &str) -> Value {
     let mut sections: Vec<Value> = [
         fence_section(values),
         geofence_section(values, vehicle),
-        rtl_section(values),
+        rtl_section(values, vehicle),
         failsafe_section(values, vehicle),
         arming_section(values),
         rangefinder_section(values, &ports),

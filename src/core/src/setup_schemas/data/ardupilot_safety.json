@@ -132,7 +132,7 @@
  "PLANE_SHORT_FAILSAFE_OPTIONS": [
   {
    "value": 0,
-   "label": "Continue"
+   "label": "Circle, unless in Auto, Guided or Loiter"
   },
   {
    "value": 1,
@@ -140,11 +140,15 @@
   },
   {
    "value": 2,
-   "label": "Fly level"
+   "label": "Glide in FBWA without throttle"
   },
   {
    "value": 3,
-   "label": "Return to launch"
+   "label": "Disabled"
+  },
+  {
+   "value": 4,
+   "label": "Fly on in FBWB"
   }
  ],
  "PLANE_LONG_FAILSAFE_OPTIONS": [
@@ -213,24 +217,6 @@
    "label": "Land, even from Stabilize"
   }
  ],
- "EKF_FAILSAFE_THRESHOLD_OPTIONS": [
-  {
-   "value": 0,
-   "label": "0.0 (off)"
-  },
-  {
-   "value": 1,
-   "label": "0.6 (strict)"
-  },
-  {
-   "value": 2,
-   "label": "0.8 (default)"
-  },
-  {
-   "value": 3,
-   "label": "1.0 (relaxed)"
-  }
- ],
  "FS_OPTIONS_BITS": [
   {
    "bit": 0,
@@ -242,23 +228,19 @@
   },
   {
    "bit": 2,
-   "label": "Continue landing if RC is lost"
+   "label": "Continue in Guided if RC is lost"
   },
   {
    "bit": 3,
-   "label": "Continue landing if the GCS link is lost"
+   "label": "Continue a landing on any failsafe"
   },
   {
    "bit": 4,
-   "label": "Continue the mission on a low battery"
+   "label": "Continue in pilot controlled modes if the GCS link is lost"
   },
   {
    "bit": 5,
-   "label": "Continue landing on a low battery"
-  },
-  {
-   "bit": 6,
-   "label": "Release the gripper on a battery failsafe"
+   "label": "Release the gripper"
   }
  ],
  "ARMING_CHECK_BITS": [

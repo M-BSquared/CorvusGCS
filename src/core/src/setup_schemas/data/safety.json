@@ -38,11 +38,11 @@
  "GEOFENCE_SOURCE_OPTIONS": [
   {
    "value": 0,
-   "label": "GPS"
+   "label": "Global position"
   },
   {
    "value": 1,
-   "label": "Global position"
+   "label": "GPS"
   }
  ],
  "RTL_TYPE_OPTIONS": [
@@ -167,19 +167,19 @@
  ],
  "QUADCHUTE_ACTION_OPTIONS": [
   {
-   "value": 0,
+   "value": -1,
    "label": "Warning only"
   },
   {
-   "value": 1,
+   "value": 0,
    "label": "Return"
   },
   {
-   "value": 2,
+   "value": 1,
    "label": "Land"
   },
   {
-   "value": 3,
+   "value": 2,
    "label": "Hold"
   }
  ],

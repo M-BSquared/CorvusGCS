@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use serde_json::{json, Map, Value};
 
 use super::fields::Values;
-use super::routes::{fetch, fresh, handles, is_ardupilot};
+use super::routes::{fetch, fit_release, fresh, handles, is_ardupilot};
 use super::{ardupilot_motors, ardupilot_mounting, ardupilot_rc, motors, mounting, rc};
 use crate::bridge::Bridge;
 use crate::core::Core;
@@ -72,6 +72,7 @@ fn armed(h: &Handles) -> bool {
 }
 
 fn with_error(mut payload: Value, h: &Handles, values: &Values) -> Value {
+    fit_release(&mut payload, h);
     payload["connected"] = json!(!values.is_empty());
     if values.is_empty() {
         payload["error"] = json!(reason(&h.bridge, "no parameters received"));

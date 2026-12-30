@@ -31,7 +31,11 @@ fn ardupilot_pages_equal_the_python_pages() {
             Some(vehicle) => ardupilot_battery::build(&values, vehicle),
             None => ardupilot_battery::build(&values, "copter"),
         };
-        assert_page(&got, &row[2], &format!("ardupilot case {i}: {}", row[0]));
+        assert_page(
+            &got,
+            &corrected(&row[2], "copter"),
+            &format!("ardupilot case {i}: {}", row[0]),
+        );
     }
     let _ = Value::Null;
 }

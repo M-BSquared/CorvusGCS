@@ -9,7 +9,7 @@
 //! interface ask this module instead of branching on the autopilot id, so
 //! there is one table to correct when a stack changes its mind.
 //!
-//! Verified against PX4 v1.16 to v1.18 and ArduPilot 4.3 to 4.6 (Copter,
+//! Checked against PX4 v1.14 to v1.18 and ArduPilot 4.3 to 4.7 (Copter,
 //! Plane, Rover and Boat, Sub, Tracker, Blimp). An autopilot that is neither
 //! is `Generic`, which sends only what `common.xml` guarantees. Held to the
 //! Python module by `python/tools/dump_core_cases.py dialect`, which calls
@@ -283,6 +283,7 @@ const AP_SUB_MODES: Table = &[
     (16, "POSHOLD"),
     (19, "MANUAL"),
     (20, "MOTOR_DETECT"),
+    (21, "SURFTRAK"),
 ];
 const AP_TRACKER_MODES: Table = &[
     (0, "MANUAL"),
@@ -770,6 +771,12 @@ impl Dialect {
             Stack::ArduPilot => "AUTO",
             Stack::Generic | Stack::Betaflight => "",
         }
+    }
+
+    /// Whether a mission's takeoff may carry a climb pitch. PX4 never read it on
+    /// a multicopter, and the betas of v1.18 turned the whole mission down for it.
+    pub fn mission_takeoff_takes_pitch(&self, mav_type: i64) -> bool {
+        self.stack != Stack::Px4 || is_vtol(mav_type) || vehicle_class(mav_type) == VehicleClass::Plane
     }
 
     pub fn mission_circles_as_waypoints(&self) -> bool {

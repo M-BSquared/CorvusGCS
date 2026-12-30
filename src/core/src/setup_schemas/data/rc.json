@@ -447,7 +447,7 @@
    },
    {
     "value": 17,
-    "label": "Landing gear"
+    "label": "Autotune"
    },
    {
     "value": 18,
@@ -479,7 +479,7 @@
    },
    {
     "value": 29,
-    "label": "Landing gear (alt)"
+    "label": "Landing gear"
    },
    {
     "value": 31,
@@ -495,7 +495,7 @@
    },
    {
     "value": 41,
-    "label": "Arm / disarm"
+    "label": "Arm / disarm (does nothing since 4.2)"
    },
    {
     "value": 46,
@@ -535,7 +535,7 @@
    },
    {
     "value": 153,
-    "label": "Arm / emergency motor stop"
+    "label": "Arm / disarm"
    }
   ]
  }

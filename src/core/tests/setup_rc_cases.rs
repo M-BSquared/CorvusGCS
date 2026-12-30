@@ -55,6 +55,23 @@ fn px4_calibration_matches() {
     }
 }
 
+/// A page without the mode the frozen ones do not know: neither offered nor, for
+/// a vehicle that holds it, called unknown.
+fn without_surftrak(mut page: Value) -> Value {
+    fn walk(v: &mut Value) {
+        match v {
+            Value::Object(m) => m.values_mut().for_each(walk),
+            Value::Array(a) => {
+                a.retain(|o| o["label"] != "Surftrak" && !(o["value"] == 21 && o["label"] == "Unknown (21)"));
+                a.iter_mut().for_each(walk);
+            }
+            _ => {}
+        }
+    }
+    walk(&mut page);
+    page
+}
+
 #[test]
 fn ardupilot_pages_and_names_match() {
     let c = &cases("setup_rc_cases.json")["ardupilot"];
@@ -62,15 +79,18 @@ fn ardupilot_pages_and_names_match() {
         assert_eq!(ap::param_names(n.parse().unwrap()), strings(names), "names {n}");
     }
     for (t, modes) in c["modes"].as_object().unwrap() {
-        assert_eq!(
-            Value::Array(ap::flight_mode_options(t.parse().unwrap())),
-            *modes,
-            "modes {t}"
-        );
+        let mut got = ap::flight_mode_options(t.parse().unwrap());
+        // ArduSub has SURFTRAK since 4.5; the frozen table stopped before it.
+        got.retain(|o| o["label"] != "Surftrak");
+        assert_eq!(Value::Array(got), *modes, "modes {t}");
     }
     for (i, row) in c["cases"].as_array().unwrap().iter().enumerate() {
         let got = ap::build(&values_of(&row[0]), row[1].as_i64().unwrap(), row[2].as_i64().unwrap());
-        assert_page(&got, &row[3], &format!("ardupilot case {i}: {}", row[0]));
+        assert_page(
+            &without_surftrak(got),
+            &without_surftrak(corrected(&row[3], "copter")),
+            &format!("ardupilot case {i}: {}", row[0]),
+        );
     }
 }
 

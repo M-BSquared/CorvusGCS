@@ -164,8 +164,9 @@
   <thead><tr><th>Stack</th><th>Versions</th><th>Status</th></tr></thead>
   <tbody>
     <tr><td><strong>PX4</strong></td><td>v1.16, v1.17, v1.18</td><td>Primary target. Every parameter, mode and mission change is checked against all three.</td></tr>
-    <tr><td><strong>ArduPilot</strong></td><td>4.3 to 4.6: Copter, Plane, Rover/Boat and Sub</td><td>Secondary target, checked with every change as well.</td></tr>
-    <tr><td>PX4 (older)</td><td>v1.12 to v1.15</td><td>Best effort, through fallback tables. Not the focus.</td></tr>
+    <tr><td><strong>PX4</strong></td><td>v1.14, v1.15</td><td>Supported. The setup pages are checked against the parameter reference of both.</td></tr>
+    <tr><td><strong>ArduPilot</strong></td><td>4.3 to 4.7: Copter, Plane, Rover/Boat and Sub</td><td>Secondary target, checked with every change as well.</td></tr>
+    <tr><td>PX4 (older)</td><td>v1.12, v1.13</td><td>Best effort, through fallback tables. Not the focus.</td></tr>
   </tbody>
 </table>
 </div>
@@ -179,6 +180,7 @@
   <li>It loads the parameter set that matches that firmware version, and falls back gracefully (never crashes) when a parameter is absent.</li>
   <li>It <strong>refuses to send a command or write a parameter the connected firmware does not understand</strong>, rather than sending it and hoping.</li>
   <li>Each setup page has a version for each stack with the same layout, so the pages look the same and write the right parameters underneath.</li>
+  <li>A choice is offered only where the release on the vehicle knows it, under the name it has there. A low battery action that arrived in PX4 v1.18 does not show on v1.16, and a rover is offered Hold where a copter is offered RTL. A value the vehicle already holds is always shown.</li>
   <li>A feature a stack lacks is greyed out with the reason on it, rather than hidden.</li>
 </ul>
 

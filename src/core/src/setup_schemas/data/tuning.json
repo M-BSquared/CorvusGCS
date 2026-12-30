@@ -924,15 +924,33 @@
       "Centidegrees per second squared, ArduPilot's own unit."
      ],
      [
+      "ATC_ACC_R_MAX",
+      "Maximum roll acceleration",
+      "deg/s/s",
+      ""
+     ],
+     [
       "ATC_ACCEL_P_MAX",
       "Maximum pitch acceleration",
       "cdeg/s/s",
       ""
      ],
      [
+      "ATC_ACC_P_MAX",
+      "Maximum pitch acceleration",
+      "deg/s/s",
+      ""
+     ],
+     [
       "ATC_ACCEL_Y_MAX",
       "Maximum yaw acceleration",
       "cdeg/s/s",
+      ""
+     ],
+     [
+      "ATC_ACC_Y_MAX",
+      "Maximum yaw acceleration",
+      "deg/s/s",
       ""
      ],
      [
@@ -980,7 +998,19 @@
       "Velocity error to acceleration demand."
      ],
      [
+      "PSC_NE_VEL_P",
+      "Velocity XY P",
+      "",
+      "Velocity error to acceleration demand."
+     ],
+     [
       "PSC_VELXY_I",
+      "Velocity XY I",
+      "",
+      ""
+     ],
+     [
+      "PSC_NE_VEL_I",
       "Velocity XY I",
       "",
       ""
@@ -992,9 +1022,21 @@
       ""
      ],
      [
+      "PSC_NE_VEL_D",
+      "Velocity XY D",
+      "",
+      ""
+     ],
+     [
       "PSC_VELXY_IMAX",
       "Velocity XY integrator limit",
       "cm/s/s",
+      ""
+     ],
+     [
+      "PSC_NE_VEL_IMAX",
+      "Velocity XY integrator limit",
+      "m/s/s",
       ""
      ],
      [
@@ -1004,7 +1046,19 @@
       ""
      ],
      [
+      "PSC_NE_VEL_FLTE",
+      "Velocity XY error filter",
+      "Hz",
+      ""
+     ],
+     [
       "PSC_VELXY_FLTD",
+      "Velocity XY derivative filter",
+      "Hz",
+      ""
+     ],
+     [
+      "PSC_NE_VEL_FLTD",
       "Velocity XY derivative filter",
       "Hz",
       ""
@@ -1022,7 +1076,19 @@
       "Climb-rate error to acceleration demand."
      ],
      [
+      "PSC_D_VEL_P",
+      "Velocity Z P",
+      "",
+      "Climb-rate error to acceleration demand."
+     ],
+     [
       "PSC_VELZ_I",
+      "Velocity Z I",
+      "",
+      ""
+     ],
+     [
+      "PSC_D_VEL_I",
       "Velocity Z I",
       "",
       ""
@@ -1034,9 +1100,21 @@
       ""
      ],
      [
+      "PSC_D_VEL_D",
+      "Velocity Z D",
+      "",
+      ""
+     ],
+     [
       "PSC_VELZ_IMAX",
       "Velocity Z integrator limit",
       "cm/s/s",
+      ""
+     ],
+     [
+      "PSC_D_VEL_IMAX",
+      "Velocity Z integrator limit",
+      "m/s/s",
       ""
      ]
     ]
@@ -1052,7 +1130,19 @@
       "The throttle loop. On most airframes this is the one gain that has to change with a large weight difference."
      ],
      [
+      "PSC_D_ACC_P",
+      "Acceleration Z P",
+      "",
+      "The throttle loop. On most airframes this is the one gain that has to change with a large weight difference."
+     ],
+     [
       "PSC_ACCZ_I",
+      "Acceleration Z I",
+      "",
+      ""
+     ],
+     [
+      "PSC_D_ACC_I",
       "Acceleration Z I",
       "",
       ""
@@ -1064,7 +1154,19 @@
       ""
      ],
      [
+      "PSC_D_ACC_D",
+      "Acceleration Z D",
+      "",
+      ""
+     ],
+     [
       "PSC_ACCZ_IMAX",
+      "Acceleration Z integrator limit",
+      "",
+      ""
+     ],
+     [
+      "PSC_D_ACC_IMAX",
       "Acceleration Z integrator limit",
       "",
       ""
@@ -1076,13 +1178,31 @@
       ""
      ],
      [
+      "PSC_D_ACC_FLTT",
+      "Acceleration Z target filter",
+      "Hz",
+      ""
+     ],
+     [
       "PSC_ACCZ_FLTE",
       "Acceleration Z error filter",
       "Hz",
       ""
      ],
      [
+      "PSC_D_ACC_FLTE",
+      "Acceleration Z error filter",
+      "Hz",
+      ""
+     ],
+     [
       "PSC_ACCZ_FLTD",
+      "Acceleration Z derivative filter",
+      "Hz",
+      ""
+     ],
+     [
+      "PSC_D_ACC_FLTD",
       "Acceleration Z derivative filter",
       "Hz",
       ""
@@ -1102,7 +1222,19 @@
       "Position error to velocity demand. Raising it makes the aircraft hold a point harder and overshoot a waypoint more."
      ],
      [
+      "PSC_NE_POS_P",
+      "Position XY P",
+      "",
+      "Position error to velocity demand. Raising it makes the aircraft hold a point harder and overshoot a waypoint more."
+     ],
+     [
       "PSC_POSZ_P",
+      "Position Z P",
+      "",
+      "Altitude error to climb-rate demand."
+     ],
+     [
+      "PSC_D_POS_P",
       "Position Z P",
       "",
       "Altitude error to climb-rate demand."
@@ -1120,7 +1252,19 @@
       "How abruptly the demanded acceleration may change. Lower is smoother and slower to react."
      ],
      [
+      "PSC_NE_JERK",
+      "Horizontal jerk limit",
+      "m/s/s/s",
+      "How abruptly the demanded acceleration may change. Lower is smoother and slower to react."
+     ],
+     [
       "PSC_JERK_Z",
+      "Vertical jerk limit",
+      "m/s/s/s",
+      ""
+     ],
+     [
+      "PSC_D_JERK",
       "Vertical jerk limit",
       "m/s/s/s",
       ""
@@ -1132,15 +1276,33 @@
       ""
      ],
      [
+      "WP_SPD",
+      "Waypoint speed",
+      "m/s",
+      ""
+     ],
+     [
       "WPNAV_ACCEL",
       "Waypoint acceleration",
       "cm/s/s",
       ""
      ],
      [
+      "WP_ACC",
+      "Waypoint acceleration",
+      "m/s/s",
+      ""
+     ],
+     [
       "WPNAV_RADIUS",
       "Waypoint radius",
       "cm",
+      "How close counts as arrived."
+     ],
+     [
+      "WP_RADIUS_M",
+      "Waypoint radius",
+      "m",
       "How close counts as arrived."
      ]
     ]

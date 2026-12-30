@@ -1242,11 +1242,20 @@ impl MissionEngine {
     /// `items` as this autopilot flies them: a Circle as the waypoints around
     /// its rim where the stack has no NAV_LOITER_TURNS in a mission.
     pub fn lower_mission_plan(&self, host: &dyn MissionHost, items: Plan<'_>) -> Vec<PlanItem> {
-        if host.dialect().mission_circles_as_waypoints() {
+        let mut lowered = if host.dialect().mission_circles_as_waypoints() {
             host.lower_circles(items)
         } else {
             items.to_vec()
+        };
+        if !host.dialect().mission_takeoff_takes_pitch(host.mav_type()) {
+            let takeoff = constant_or("MAV_CMD_NAV_TAKEOFF", 22);
+            for item in lowered.iter_mut().filter(|i| i.command == takeoff) {
+                if let Some(pitch) = item.params.first_mut() {
+                    *pitch = 0.0;
+                }
+            }
         }
+        lowered
     }
 
     /// Why this stack will not take `items`, or "" when it will. Checked

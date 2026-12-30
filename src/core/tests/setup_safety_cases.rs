@@ -3,6 +3,8 @@
 //! nothing answered, everything answered, and random subsets of what a firmware
 //! may carry, each with operator added names.
 
+mod setup_common;
+
 use corvus_core::setup_schemas::fields::Values;
 use corvus_core::setup_schemas::safety::*;
 use serde_json::Value;
@@ -46,8 +48,8 @@ fn pages_equal_the_python_pages() {
         let values = values_of(&row[0]);
         let extra = if row[1].is_null() { vec![] } else { strings(&row[1]) };
         let got = build(&values, &extra);
-        if got != row[2] {
-            let want = &row[2];
+        let want = &setup_common::corrected(&row[2], "copter");
+        if got != *want {
             let sections = |v: &Value| v["sections"].as_array().unwrap().clone();
             for (a, b) in sections(&got).iter().zip(sections(want).iter()) {
                 assert_eq!(a, b, "case {i}: section {}\nvalues {}", b["id"], row[0]);
