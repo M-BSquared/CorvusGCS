@@ -63,6 +63,8 @@ struct App {
     fleet: crate::fleet::Fleet,
     fleet_dialog: crate::fleet::dialog::Dialog,
     board: Board,
+    /// Where the open notification board ended last frame.
+    board_bottom: Option<f32>,
     telemetry: Telemetry,
     units: Units,
     top_speeds: topbar_cards::TopSpeeds,
@@ -172,6 +174,7 @@ impl App {
         self.hud.visible = e.flight_hud;
         self.hud.square = e.hud_square;
         self.board.marks = e.notification_marks;
+        crate::ui::modal::set_important_centred(ctx, e.confirm_centred);
         self.updates_on = e.updates_check;
         if self.plugin_updates_on != e.plugin_updates {
             self.plugin_updates_on = e.plugin_updates;
@@ -637,6 +640,10 @@ impl App {
                 .is_multi()
                 .then(|| crate::fleet::parse_hex(snap.color_of(own)).unwrap_or_else(style::vehicle)),
         };
+        let corner_top = self
+            .board_bottom
+            .map_or(ui.ctx().content_rect().top() + vw.top_height() + 10.0, |b| b + 10.0);
+        crate::ui::modal::begin_corner(ui.ctx(), corner_top, own);
         let mut cards = topbar_cards::all(&state, &self.units, &mut self.top_speeds, self.rangefinder);
         // Blocks the operator switched off (Settings, Interface, Top bar).
         let keep: Vec<bool> = blocks.iter().map(|b| !self.topbar_hidden.contains(&b.label)).collect();
@@ -846,8 +853,10 @@ impl App {
         );
         let below = self.flight.bar_bottom + crate::home::flight::INSET;
         let map_rect = (self.page == Page::Home).then_some(main_rect);
-        self.mcp.show(ui.ctx(), map_rect, below);
-        let under = if self.mcp.badge().is_some() {
+        let bar = egui::vec2(self.flight.bar_right, self.flight.bar_bottom);
+        // the map without the panel beside it
+        let pill_rect = map_rect.map(|r| egui::Rect::from_min_size(r.min, egui::vec2(self.scene_map.x, r.height())));
+        let under = if self.mcp.show(ui.ctx(), pill_rect, bar) {
             crate::mcp::PILL_STEP
         } else {
             0.0
@@ -893,7 +902,13 @@ impl App {
         let screen = ui.ctx().content_rect();
         let below =
             crate::notify::overlay::board(ui.ctx(), screen, screen.top() + vw.top_height(), &mut self.board, now);
+        self.board_bottom = below;
         let toasts_top = below.map_or(screen.top() + vw.top_height() + 10.0, |b| b + 10.0);
+        // question cards were asked before this, so the toasts go under them
+        // and stay on the screen however tall those are: a warning must be seen
+        let toasts_top = toasts_top
+            .max(crate::ui::modal::corner_bottom(ui.ctx()))
+            .min(screen.bottom() - 120.0);
         for (text, ok) in self.plugins.store.take_notes() {
             self.board.add_local(if ok { "info" } else { "warning" }, &text, now);
         }
@@ -1080,6 +1095,17 @@ impl eframe::App for App {
         }
     }
 
+    /// A minimised or covered window draws no frame, so `draw` does not run;
+    /// the gamepad has to go on flying.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().visible()) != Some(false) {
+            return;
+        }
+        let state: Value = self.telemetry.state();
+        let caps = self.caps.get(ctx, &self.server, &state).clone();
+        self.control.update_hidden(ctx, &state, &caps, now_ms());
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         match crate::crash::guarded(|| self.draw(ui)) {
             Ok(()) => self.broken_frames = 0,
@@ -1107,6 +1133,9 @@ impl eframe::App for App {
         self.media.shut_down();
         self.panel.shut_down();
         self.map.shut_down();
+        // Last, so nothing above asks a backend that is gone. Here and not only
+        // in `main`: Quit from the macOS menu never gets back there.
+        crate::net::backend::stop_own();
     }
 }
 
@@ -1270,9 +1299,12 @@ pub fn run(
                 },
                 fleet: crate::fleet::Fleet::start(server.clone(), &ctx),
                 fleet_dialog: Default::default(),
+                board_bottom: None,
                 board: {
                     let mut b = Board::default();
                     b.marks = settings::Effects::of(&config).notification_marks;
+                    let centred = settings::Effects::of(&config).confirm_centred;
+                    crate::ui::modal::set_important_centred(&ctx, centred);
                     b
                 },
                 telemetry,

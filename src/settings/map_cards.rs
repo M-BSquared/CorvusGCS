@@ -831,11 +831,12 @@ impl SettingsPage {
                 let mut go = false;
                 let mut close = false;
                 let busy = self.is_busy("dem_remove");
-                let closed = crate::ui::modal::show(
+                let closed = crate::ui::modal::ask(
                     ctx,
                     "demremove",
                     crate::ui::modal::Size::Md,
                     "Remove elevation model",
+                    crate::ui::modal::Ask::CORNER,
                     |ui, x, y, w| {
                         let mut f = Form::new(x, y, w);
                         form::note(

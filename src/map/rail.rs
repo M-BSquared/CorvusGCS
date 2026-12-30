@@ -22,6 +22,12 @@ const INSET: f32 = 14.0;
 const GAP: f32 = 8.0;
 const BTN: f32 = 34.0;
 
+/// How far from the map's right edge the rail, the search and the download
+/// buttons at the top reach.
+pub fn top_reserve() -> f32 {
+    INSET + 14.0 + 2.0 * GAP + 3.0 * btn()
+}
+
 /// A rail button's side: 34 px, or `--touch-target` in tablet mode.
 pub fn btn() -> f32 {
     if crate::app::touch::on() {

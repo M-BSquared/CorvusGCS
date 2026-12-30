@@ -12,17 +12,189 @@ use crate::ui::form::{self, control_h, Form};
 use crate::ui::kit::{self, Button, Variant};
 use crate::ui::message::Tone;
 use crate::ui::pathfield::{Mode, PathField};
+use crate::ui::segmented::{self, Opts, Segment};
 use crate::ui::style::{self, Weight};
 
 const VEHICLES_HINT: &str = "Forgetting a vehicle takes it off the list and the map until it is heard again. An armed vehicle cannot be forgotten. Rename or recolour one in the Vehicles dialog of the top bar.";
 const FLEET_HINT: &str = "One link is one vehicle. A second vehicle needs a radio of its own and a link of its own. Another autopilot heard on a link is ignored.";
 
-const MCP_CHAT_HINT: &str = "The AI Chat plugin uses the station's tools by itself, with no token and while the switch above is off. The permissions hold for it too.";
+const MCP_CHAT_HINT: &str = "The AI Chat plugin uses the station's tools by itself, with no token and while the MCP server is off. The permissions above hold for it too.";
 const MCP_CHAT_ASK_HINT: &str = "What is off below is offered to AI Chat all the same, and Corvus asks you each time before anything happens. Off, AI Chat gets only what you switched on. Stop on the map switches this off.";
 /// What the operator reads before an AI client may do anything.
 const MCP_RISK: &str = "A language model makes mistakes. What you allow here it may do at any moment, also wrongly, up to flying the aircraft. Keep your hands on the controls. You connect an AI client and allow its acts at your own risk.";
 const MCP_RISK_SHORT: &str = "A language model makes mistakes. Keep your hands on the controls.";
 const MCP_SERVER_HINT: &str = "Lets an AI client such as OpenCode read the vehicle and, as far as you allow it, fly it. Only this computer can connect, and only with its token.";
+
+/// The steps of the slider: what the core calls it, its caption, what it means.
+const MCP_STEPS: [(&str, &str, &str); 6] = [
+    ("read", "Read only", "The AI client looks, plans and draws on the map. It cannot change anything on the drone, and changes to Corvus itself are asked for."),
+    ("every", "Always ask", "Corvus asks you before every single command, even before the AI client only reads something. The strictest step, and the one with the most questions."),
+    ("vehicle", "Ask for drone", "Every change to the drone is asked for one by one. For everything else, such as the mission planner or notes on a log, Corvus asks once per section. Reading vehicle data, logs and settings is free."),
+    ("sections", "Ask once", "Corvus asks once per section, such as Flight or Mission planner. After your yes the AI client may do everything in that section until it signs off. Reading vehicle data, logs and settings is free."),
+    ("all", "Allow all", "Corvus never asks. The AI client may do everything at any moment, up to flying, motors and commands over SSH."),
+    ("custom", "Own choice", "You set something yourself under Permissions. A step of the slider replaces it."),
+];
+const MCP_OWN_ADVICE: &str = "If you use it a lot, make your own choice under Permissions: allow what you need often, and keep being asked for the rest.";
+const MCP_ALL_RISK: &str =
+    "The AI client may arm, fly, spin motors and run commands over SSH without asking. Stop on the map takes it back.";
+
+/// The levels a permission or a section can have: caption and what it means.
+const MCP_LEVELS: [(&str, &str, &str); 4] = [
+    ("off", "Off", "The AI client is not even offered it. Only AI Chat may still ask you for it, as long as the switch above is on."),
+    ("confirm", "Always ask", "Corvus asks you before every single command."),
+    ("section", "Ask once", "Corvus asks the first time. Your yes then holds for everything in the section that is set to Ask once, until the program signs off."),
+    ("allow", "Allowed", "The AI client may do it at any moment without asking."),
+];
+
+/// What the levels mean, in one line above the sections.
+fn mcp_legend(ui: &mut egui::Ui, f: &mut Form) {
+    let (mut x, h) = (f.x, 20.0);
+    for (id, caption, text) in MCP_LEVELS {
+        let g = style::galley(ui, caption, 11.0, Weight::W600, style::text_2(), 0.0);
+        let w = g.size().x + 4.0 + 16.0;
+        if x > f.x && x + w > f.x + f.w {
+            x = f.x;
+            f.skip(h);
+        }
+        ui.painter()
+            .galley(Pos2::new(x, f.y + (h - g.size().y) / 2.0), g, style::text_2());
+        let at = Pos2::new(x + w - 8.0, f.y + h / 2.0);
+        crate::ui::popover::info(ui, at, caption, text, ("mcplegend", id));
+        x += w + 16.0;
+    }
+    f.skip(h);
+}
+
+/// What each step is good for, by its name in [`MCP_STEPS`].
+const MCP_ADVICE: [(&str, &str); 5] = [
+    ("read", "Look at flight data and logs, plan missions"),
+    ("every", "Try out a new AI client or model"),
+    ("vehicle", "Fly or set up a real drone"),
+    ("sections", "Longer work with many commands while you watch"),
+    ("all", "Simulation only, never with a real drone"),
+];
+
+/// The caption over the slider. Its info icon says which step suits which use.
+fn mcp_caption(ui: &mut egui::Ui, f: &mut Form) {
+    use crate::i18n::tr;
+    let g = style::galley(ui, "Permissions", 12.0, Weight::W400, style::text_1(), 0.0);
+    let (w, h) = (g.size().x, 16.0);
+    ui.painter()
+        .galley(Pos2::new(f.x, f.y + (h - g.size().y) / 2.0), g, style::text_1());
+    let name = |id: &str| MCP_STEPS.iter().find(|x| x.0 == id).map_or("", |x| x.1);
+    let mut text: Vec<String> = MCP_ADVICE
+        .iter()
+        .map(|(id, use_)| format!("{}: {}", tr(name(id)), tr(use_)))
+        .collect();
+    text.push(tr(MCP_OWN_ADVICE).to_string());
+    let at = Pos2::new(f.x + w + 14.0, f.y + h / 2.0);
+    crate::ui::popover::info(ui, at, "Recommended for", &text.join("\n"), "mcpadvice");
+    f.skip(h + 4.0);
+}
+
+/// The slider with the words of the step under it. Gives the step it was let go on.
+fn mcp_slider(ui: &mut egui::Ui, f: &mut Form, id: &str, preset: &str) -> Option<&'static str> {
+    let at = MCP_STEPS.iter().position(|x| x.0 == preset).unwrap_or(0);
+    // the last one is where the settings are, never where the slider can be put
+    let n = if preset == "custom" {
+        MCP_STEPS.len()
+    } else {
+        MCP_STEPS.len() - 1
+    };
+    let steps: Vec<String> = MCP_STEPS[..n].iter().map(|x| x.1.to_string()).collect();
+    // the captions stand centred under their marks, so the outer ones need room
+    let mut inner = Form::new(f.x + 24.0, f.y, f.w - 48.0);
+    let hit = form::slider(ui, &mut inner, id, &steps, at);
+    // under each caption what its step means, for a look before it is taken
+    let thumb = 16.0;
+    for (i, (step, caption, text)) in MCP_STEPS[..n].iter().enumerate() {
+        let x = inner.x + thumb / 2.0 + (inner.w - thumb) * i as f32 / (n - 1) as f32;
+        crate::ui::popover::info(ui, Pos2::new(x, inner.y + 8.0), caption, text, ("mcpstep", id, step));
+    }
+    f.y = inner.y + 18.0;
+    f.skip(6.0);
+    let shown = hit.map_or(at, |h| h.0);
+    if let Some((name, _, text)) = MCP_STEPS.get(shown) {
+        form::note(ui, f, text);
+        if *name == "all" {
+            f.skip(6.0);
+            form::message(ui, f, MCP_ALL_RISK, Tone::Warn);
+        }
+    }
+    let (i, released) = hit?;
+    let step = MCP_STEPS.get(i).filter(|x| x.0 != "custom")?;
+    released.then_some(step.0)
+}
+
+/// The level all of `ids` stand on; `None` where they differ.
+fn common_level<'a>(levels: &'a Value, ids: &[&str]) -> Option<&'a str> {
+    let first = s(levels, ids.first()?);
+    ids.iter().all(|id| s(levels, id) == first).then_some(first)
+}
+
+/// One line of the permissions: a caption at `indent` that folds what is under
+/// it, and its choices at the right. The label is the words, their size and weight,
+/// the indent and what the info icon says (none when empty). Gives the choice pressed.
+fn mcp_line(
+    ui: &mut egui::Ui,
+    f: &mut Form,
+    id: &str,
+    label: (&str, f32, Weight, f32, &str),
+    open: Option<&mut bool>,
+    choices: &[&str],
+    at: Option<usize>,
+) -> Option<usize> {
+    let (text, size, weight, indent, info) = label;
+    let segs: Vec<Segment> = choices.iter().map(|c| Segment::new(*c)).collect();
+    let wide = segmented::width(ui, &segs, &Opts::FILTER);
+    let left = f.x + indent + if open.is_some() { 20.0 } else { 0.0 };
+    // the choices go under the caption where both do not fit in one line
+    let stacked = f.w - indent - 20.0 - wide < 130.0;
+    let room = if stacked {
+        f.x + f.w - left
+    } else {
+        f.x + f.w - wide - 12.0 - left
+    };
+    let room = if info.is_empty() { room } else { room - 22.0 };
+    let g = kit::wrapped_weight(ui, text, size, weight, style::text_1(), room, 1.3);
+    let strip = 32.0;
+    let h = if stacked {
+        g.size().y.max(20.0)
+    } else {
+        g.size().y.max(strip)
+    };
+    let row = Rect::from_min_size(Pos2::new(f.x + indent, f.y), Vec2::new(left + room - f.x - indent, h));
+    if let Some(open) = open {
+        let icon = if *open { "chevron-down" } else { "chevron-right" };
+        let at = Rect::from_min_size(Pos2::new(row.left(), row.center().y - 7.0), Vec2::splat(14.0));
+        crate::ui::icons::paint(ui, icon, at, style::text_3());
+        let hit = ui
+            .interact(row, ui.scope_id().with(("mcpfold", id)), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if hit.clicked() {
+            *open = !*open;
+        }
+    }
+    let ty = row.center().y - g.size().y / 2.0;
+    let after = Pos2::new(left + g.size().x + 14.0, row.center().y);
+    ui.painter().galley(Pos2::new(left, ty), g, style::text_1());
+    if !info.is_empty() {
+        crate::ui::popover::info(ui, after, text, info, ("mcpinfo", id));
+    }
+    let y = if stacked { f.y + h + 2.0 } else { f.y };
+    let x = if stacked { left } else { f.x + f.w - wide };
+    let (r, hit) = segmented::show(
+        ui,
+        Pos2::new(x, y),
+        &segs,
+        at.unwrap_or(usize::MAX),
+        &format!("mcplevel {id}"),
+        Opts::FILTER,
+    );
+    f.y = r.bottom().max(f.y + h);
+    f.skip(0.0);
+    hit.filter(|i| Some(*i) != at)
+}
 
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
@@ -33,6 +205,85 @@ fn list(v: Option<&Value>, key: &str) -> Vec<Value> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default()
+}
+
+/// The commands a permission of the catalog opens.
+fn tools_of(p: &Value) -> Vec<&str> {
+    let tools = p.get("tools").and_then(Value::as_array).into_iter().flatten();
+    tools.filter_map(Value::as_str).collect()
+}
+
+/// One section of the permissions: its own line, and under it, once opened, its
+/// permissions and their commands. Gives what was changed.
+fn mcp_section(ui: &mut egui::Ui, f: &mut Form, sec: &Value, d: &Value, catalog: &[Value]) -> Vec<Value> {
+    let mut save = Vec::new();
+    let id = s(sec, "id");
+    let levels = d.get("levels").unwrap_or(&Value::Null);
+    let own = d.pointer("/settings/tools").unwrap_or(&Value::Null);
+    let ids: Vec<&str> = sec
+        .get("permissions")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let captions = MCP_LEVELS.map(|l| l.1);
+    let place = |level: Option<&str>| MCP_LEVELS.iter().position(|l| Some(l.0) == level);
+    let fold = |ui: &egui::Ui, name: &str, at_first: bool| {
+        let key = egui::Id::unique(("mcp-open", name));
+        (key, ui.ctx().data(|m| m.get_temp::<bool>(key)).unwrap_or(at_first))
+    };
+    // A command set on its own must not hide behind what its permission says.
+    let apart = |tools: &[&str]| tools.iter().any(|t| !s(own, t).is_empty());
+    let of_section = catalog.iter().filter(|p| ids.contains(&s(p, "id")));
+    let mixed = of_section.map(tools_of).any(|t| apart(&t));
+    f.skip(6.0);
+    ui.painter().hline(
+        egui::Rangef::new(f.x, f.x + f.w),
+        f.y + 0.5,
+        Stroke::new(1.0, style::border_soft()),
+    );
+    f.skip(7.0);
+    let (key, mut open) = fold(ui, id, mixed);
+    let label = (s(sec, "label"), 12.0, Weight::W600, 0.0, s(sec, "hint"));
+    let at = place(common_level(levels, &ids).filter(|_| !mixed));
+    if let Some(i) = mcp_line(ui, f, id, label, Some(&mut open), &captions, at) {
+        let to: serde_json::Map<String, Value> = ids.iter().map(|p| (p.to_string(), MCP_LEVELS[i].0.into())).collect();
+        save.push(json!({"levels": to}));
+    }
+    ui.ctx().data_mut(|m| m.insert_temp(key, open));
+    if !open {
+        return save;
+    }
+    for p in catalog.iter().filter(|p| ids.contains(&s(p, "id"))) {
+        let id = s(p, "id");
+        let tools = tools_of(p);
+        f.skip(8.0);
+        let name = format!("permission {id}");
+        let (key, mut open) = fold(ui, &name, apart(&tools));
+        let label = (s(p, "label"), 12.0, Weight::W400, 20.0, s(p, "hint"));
+        let folds = (!tools.is_empty()).then_some(&mut open);
+        if let Some(i) = mcp_line(ui, f, &name, label, folds, &captions, place(Some(s(levels, id)))) {
+            save.push(json!({"levels": {id: MCP_LEVELS[i].0}}));
+        }
+        ui.ctx().data_mut(|m| m.insert_temp(key, open));
+        for tool in tools.iter().filter(|_| open) {
+            f.skip(4.0);
+            let title = d.get("titles").map_or("", |t| s(t, tool));
+            let label = (title, 11.0, Weight::W400, 40.0, "");
+            // the first choice is the permission's own
+            let choices = [
+                ("", "As above"),
+                ("off", "Off"),
+                ("confirm", "Always ask"),
+                ("allow", "Allowed"),
+            ];
+            let at = choices.iter().position(|c| c.0 == s(own, tool));
+            if let Some(i) = mcp_line(ui, f, tool, label, None, &choices.map(|c| c.1), at) {
+                let to = Some(choices[i].0).filter(|c| !c.is_empty());
+                save.push(json!({"tools": {*tool: to}}));
+            }
+        }
+    }
+    save
 }
 
 /// The link's state colour (`updateLinkRow`): connected is healthy, a link on
@@ -589,11 +840,12 @@ impl SettingsPage {
             Some(Dialog::SshRemove { name }) => {
                 let name = name.clone();
                 let (mut go, mut close) = (false, false);
-                let closed = crate::ui::modal::show(
+                let closed = crate::ui::modal::ask(
                     ctx,
                     "sshremove",
                     crate::ui::modal::Size::Sm,
                     "Remove connection",
+                    crate::ui::modal::Ask::CORNER,
                     |ui, x, y, w| {
                         let mut f = Form::new(x, y, w);
                         form::note(ui, &mut f, &format!("Remove connection {name}?"));
@@ -658,6 +910,7 @@ impl SettingsPage {
             let mut connect = false;
             let mut toggled = None;
             let mut chat_toggled = None;
+            let mut preset = None;
             let chat = settings.get("assistant").and_then(Value::as_bool).unwrap_or(false);
             form::card(ui, f, "", |ui, f| {
                 form::message(ui, f, MCP_RISK_SHORT, Tone::Warn);
@@ -671,8 +924,6 @@ impl SettingsPage {
                     12.0,
                 );
                 f.skip(6.0);
-                chat_toggled = form::switch(ui, f, "mcpchat", "AI Chat", MCP_CHAT_HINT, chat);
-                f.skip(2.0);
                 let who = kit::wrapped_weight(
                     ui,
                     &model::clients_line(&status),
@@ -684,10 +935,24 @@ impl SettingsPage {
                 );
                 let h = who.size().y;
                 ui.painter().galley(Pos2::new(f.x, f.y), who, style::text_2());
-                f.y += h + 2.0;
+                f.y += h;
+                if on {
+                    f.skip(10.0);
+                    let button = Button::new("Connect an AI client", Variant::Secondary)
+                        .icon("plug")
+                        .small();
+                    connect = form::actions(ui, f, vec![button]).is_some();
+                }
+                f.skip(12.0);
+                form::ruled(ui, f);
+                mcp_caption(ui, f);
+                form::note(ui, f, "They hold for every AI client and for AI Chat.");
+                f.skip(12.0);
+                preset = mcp_slider(ui, f, "mcpstep", s(d, "preset"));
+                f.skip(8.0);
                 let sum = kit::wrapped_weight(
                     ui,
-                    &model::permission_summary(&settings, &catalog),
+                    &model::permission_summary(d.get("levels").unwrap_or(&Value::Null), &catalog),
                     12.0,
                     Weight::W400,
                     style::text_2(),
@@ -697,23 +962,15 @@ impl SettingsPage {
                 let h = sum.size().y;
                 ui.painter().galley(Pos2::new(f.x, f.y), sum, style::text_2());
                 f.y += h + 10.0;
-                let mut buttons = vec![Button::new("Permissions", Variant::Secondary).icon("shield").small()];
-                if on {
-                    buttons.push(
-                        Button::new("Connect an AI client", Variant::Secondary)
-                            .icon("plug")
-                            .small(),
-                    );
-                }
-                match form::actions(ui, f, buttons) {
-                    Some(0) => perms = true,
-                    Some(1) => connect = true,
-                    _ => {}
-                }
+                let button = Button::new("Permissions", Variant::Secondary).icon("shield").small();
+                perms = form::actions(ui, f, vec![button]).is_some();
                 if let Some((t, tone)) = self.msgs.get("mcp").cloned() {
                     f.skip(10.0);
                     form::message(ui, f, &t, tone);
                 }
+                f.skip(12.0);
+                form::ruled(ui, f);
+                chat_toggled = form::switch(ui, f, "mcpchat", "AI Chat", MCP_CHAT_HINT, chat);
             });
             if let Some(v) = toggled {
                 self.hush("mcp");
@@ -722,6 +979,10 @@ impl SettingsPage {
             if let Some(v) = chat_toggled {
                 self.hush("mcp");
                 self.act(ui.ctx(), "mcp_save", "", "/api/mcp/settings", json!({"assistant": v}));
+            }
+            if let Some(v) = preset {
+                self.hush("mcp");
+                self.act(ui.ctx(), "mcp_save", "", "/api/mcp/settings", json!({"preset": v}));
             }
             if perms {
                 self.dialog = Some(Dialog::McpPerms);
@@ -747,7 +1008,9 @@ impl SettingsPage {
             } else {
                 d["settings"] = v.get("settings").cloned().unwrap_or(Value::Null);
                 d["status"] = v.get("status").cloned().unwrap_or(Value::Null);
-                d["grants"] = v.get("grants").cloned().unwrap_or(Value::Null);
+                for key in ["grants", "preset", "levels"] {
+                    d[key] = v.get(key).cloned().unwrap_or(Value::Null);
+                }
             }
         }
         if name == "mcp_token" {
@@ -770,7 +1033,6 @@ impl SettingsPage {
         let mut close = false;
         match self.dialog.as_ref() {
             Some(Dialog::McpPerms) => {
-                let max_s = d.get("control_max_s").and_then(Value::as_f64).unwrap_or(5.0);
                 let on = |path: &[&str]| {
                     let mut cur = &settings;
                     for p in path {
@@ -785,6 +1047,10 @@ impl SettingsPage {
                     "MCP permissions",
                     |ui, x, y, w| {
                         let mut f = Form::new(x, y, w);
+                        if let Some(v) = mcp_slider(ui, &mut f, "mcpstepall", s(&d, "preset")) {
+                            save.push(json!({"preset": v}));
+                        }
+                        f.skip(14.0);
                         if let Some(v) = form::switch(
                         ui,
                         &mut f,
@@ -807,70 +1073,20 @@ impl SettingsPage {
                             save.push(json!({"assistant_ask": v}));
                         }
                         f.skip(10.0);
-                        let intro = format!(
-                        "A tool that is off is not even offered to the client. With Ask me first, Corvus shows you each request and sends nothing until you allow it. Direct control lasts at most {} s per request; without a new one the vehicle holds.",
-                        crate::data::units::js_number(max_s)
-                    );
-                        let g = kit::wrapped_weight(ui, &intro, 12.0, Weight::W400, style::text_2(), f.w, 1.5);
-                        let h = g.size().y;
-                        ui.painter().galley(f.rect(h).min, g, style::text_2());
-                        f.y += h + 6.0;
-                        for p in &catalog {
-                            let id = s(p, "id");
-                            if let Some(v) =
-                                form::switch(ui, &mut f, ("mcpperm", id), s(p, "label"), "", on(&["permissions", id]))
-                            {
-                                save.push(json!({"permissions": {id: v}}));
-                            }
-                            let tools: Vec<&str> = p
-                                .get("tools")
-                                .and_then(Value::as_array)
-                                .map(|a| a.iter().filter_map(Value::as_str).collect())
-                                .unwrap_or_default();
-                            for (text, mono) in [(s(p, "hint").to_string(), false), (tools.join(", "), true)] {
-                                if text.is_empty() {
-                                    continue;
-                                }
-                                let g = if mono {
-                                    kit::wrapped_weight(
-                                        ui,
-                                        &text,
-                                        11.0,
-                                        Weight::W400,
-                                        style::text_3(),
-                                        f.w - 50.0,
-                                        1.45,
-                                    )
-                                } else {
-                                    kit::wrapped_weight(
-                                        ui,
-                                        &text,
-                                        11.0,
-                                        Weight::W400,
-                                        style::text_2(),
-                                        f.w - 50.0,
-                                        1.45,
-                                    )
-                                };
-                                let h = g.size().y;
-                                ui.painter().galley(
-                                    Pos2::new(f.x, f.y + 4.0),
-                                    g,
-                                    if mono { style::text_3() } else { style::text_2() },
-                                );
-                                f.y += h + 4.0;
-                            }
-                            if p.get("writes").and_then(Value::as_bool).unwrap_or(false) && on(&["permissions", id]) {
-                                if let Some(v) = form::switch_field(
-                                    ui,
-                                    &mut f,
-                                    ("mcpask", id),
-                                    form::Switch::new("Ask me first", "", on(&["confirm", id])),
-                                    style::text_2(),
-                                    12.0,
-                                ) {
-                                    save.push(json!({"confirm": {id: v}}));
-                                }
+                        mcp_legend(ui, &mut f);
+                        let sections = list(Some(&d), "sections");
+                        for group in list(Some(&d), "groups") {
+                            f.skip(18.0);
+                            let label = s(&group, "label");
+                            let g = style::galley(ui, label, 13.0, Weight::W600, style::text_1(), 0.0);
+                            let (gw, h) = (g.size().x, g.size().y);
+                            ui.painter().galley(f.rect(h).min, g, style::text_1());
+                            let at = Pos2::new(f.x + gw + 14.0, f.y + h / 2.0);
+                            let id = ("mcpgroup", s(&group, "id"));
+                            crate::ui::popover::info(ui, at, label, s(&group, "hint"), id);
+                            f.skip(h);
+                            for sec in sections.iter().filter(|x| s(x, "group") == s(&group, "id")) {
+                                save.extend(mcp_section(ui, &mut f, sec, &d, &catalog));
                             }
                         }
                         f.skip(14.0);
@@ -880,7 +1096,7 @@ impl SettingsPage {
                         f.y += th + 6.0;
                         for text in [
                         "No plugin offers tools right now. A plugin's tools are listed here while Corvus is open, the server is on, and the plugin allows them in its own settings (Settings, Plugins).",
-                        "Plugin tools also need Plugin tools switched on above.",
+                        "Plugin tools also need the section Plugin tools above.",
                     ] {
                         let g = kit::wrapped_weight(ui, text, 12.0, Weight::W400, style::text_2(), f.w, 1.5);
                         let h = g.size().y;
@@ -893,7 +1109,7 @@ impl SettingsPage {
                         ui.painter().galley(f.rect(th).min, t, style::text_1());
                         f.y += th + 6.0;
                         let text = if grants.is_empty() {
-                            "Nothing. When an AI client asks, Always allow and Allow for this session put it here."
+                            "Nothing. When an AI client asks, Always and Session put it here."
                         } else {
                             "What you allowed a program when it asked. Remove it and Corvus asks again. Stop on the map removes all of it."
                         };
@@ -1077,6 +1293,25 @@ impl SettingsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_levels_of_a_section_are_one_or_mixed() {
+        let levels = json!({"arm": "confirm", "flight": "confirm", "goto": "off"});
+        assert_eq!(common_level(&levels, &["arm", "flight"]), Some("confirm"));
+        assert_eq!(common_level(&levels, &["arm", "goto"]), None);
+        assert_eq!(common_level(&levels, &[]), None);
+    }
+
+    #[test]
+    fn every_step_of_the_slider_says_what_it_is_good_for() {
+        assert_eq!(MCP_ADVICE.map(|a| a.0), corvus_core::mcp::settings::PRESETS);
+    }
+
+    #[test]
+    fn the_slider_knows_every_step_of_the_core() {
+        let steps: Vec<&str> = MCP_STEPS.iter().map(|x| x.0).filter(|x| *x != "custom").collect();
+        assert_eq!(steps, corvus_core::mcp::settings::PRESETS);
+    }
 
     #[test]
     fn a_link_row_takes_the_colour_of_its_state() {

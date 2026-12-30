@@ -54,6 +54,7 @@ pub struct Effects {
     pub rangefinder: bool,
     pub flight_bar_shrink: bool,
     pub notification_marks: bool,
+    pub confirm_centred: bool,
     pub takeoff_land_split: bool,
     pub updates_check: bool,
     pub plugin_updates: bool,
@@ -90,6 +91,7 @@ impl Effects {
             rangefinder: model::flag(cfg, "ui", "topbar_show_rangefinder", false),
             flight_bar_shrink: model::flag(cfg, "ui", "flight_bar_shrink", false),
             notification_marks: model::flag(cfg, "ui", "notification_marks", false),
+            confirm_centred: model::flag(cfg, "ui", "confirm_centred", true),
             takeoff_land_split: model::flag(cfg, "ui", "takeoff_land_split", false),
             updates_check: model::flag(cfg, "updates", "check", true),
             plugin_updates: model::flag(cfg, "updates", "plugins", true),
@@ -168,6 +170,8 @@ pub struct SettingsPage {
     /// The full screen switch was pressed.
     fullscreen_request: Option<bool>,
     cfg: Value,
+    /// What a slider being dragged replaced, until it is let go.
+    slid: Option<Value>,
     tab: usize,
     calls: Vec<Call>,
     res: HashMap<&'static str, Slot>,
@@ -204,6 +208,7 @@ impl SettingsPage {
             reset_request: false,
             fullscreen_request: None,
             cfg: config.clone(),
+            slid: None,
             tab: 0,
             calls: Vec::new(),
             res: HashMap::new(),
@@ -570,7 +575,7 @@ impl SettingsPage {
             "tokens" | "token_remove" => self.token_done(ctx, name, arg, answer),
             "dem_import" | "dem_rename" | "dem_remove" => self.dem_done(ctx, name, arg, answer),
             "logo" | "logo_remove" => self.logo_done(ctx, name, answer),
-            "ssh_connect" | "ssh_remove" => self.ssh_done(ctx, name, arg, answer),
+            "ssh_save" | "ssh_remove" => self.ssh_done(ctx, name, arg, answer),
             "fleet_add" | "fleet_remove" | "vehicle_remove" => self.fleet_done(ctx, name, answer),
             "mcp_save" | "mcp_token" => self.mcp_done(ctx, name, answer),
             "cache_clear" => self.cache_done(ctx, answer),
@@ -708,5 +713,29 @@ mod tests {
         assert_eq!(page.cfg["ui"]["scale"], 1.0);
         assert_eq!(page.take_effects().map(|e| e.scale), Some(1.0));
         assert_eq!(page.take_errors().len(), 1);
+    }
+
+    #[test]
+    fn a_dragged_slider_is_put_back_before_it_is_written() {
+        let start = serde_json::json!({"controls": {"key_gain": 0.5}});
+        let mut page = super::SettingsPage::new(crate::net::http::Server::local(1), &start);
+        assert!(!page.let_go(), "a click");
+        for v in [0.75, 1.0] {
+            page.slide(&serde_json::json!({"controls": {"key_gain": v}}));
+        }
+        assert_eq!(page.cfg["controls"]["key_gain"], 1.0, "shown while it is dragged");
+        assert!(page.let_go(), "so it is written on release");
+        assert_eq!(
+            page.cfg["controls"]["key_gain"], 0.5,
+            "and a refusal goes back to the start"
+        );
+    }
+
+    #[test]
+    fn a_saved_connection_is_answered() {
+        let mut page = super::SettingsPage::new(crate::net::http::Server::local(1), &serde_json::json!({}));
+        let ctx = egui::Context::default();
+        page.done(&ctx, "ssh_save", "", Err("the name is taken".into()));
+        assert!(page.msgs.contains_key("ssh_dialog"));
     }
 }
