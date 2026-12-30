@@ -236,6 +236,8 @@ deleted (`src/core/tests/data`).
 | `src/settings/dialogs.rs` | the dialogs open over the page and the company logo card |
 | `src/logs/mod.rs` | the Logs page: the last 30 console lines, Export log through `POST /api/console/save` and Copy (`renderLogsPage` of `python/src/js/sidenav.js`) |
 | `src/analysis/mod.rs`, `src/analysis/model.rs` | the Analysis page: live telemetry tiles, the download folder, the four tiles, the status poll and its jobs, and the rules (sizes, local times, rates, sorting, findings, summary facts) with the web's expected text in tests (`python/src/js/analysis.js`) |
+| `src/analysis/signals.rs`, `plotview.rs`, `compare.rs`, `tracks.rs`, `notes.rs` | what a log can draw, the Plot tab, the Compare tab, its flight paths over each other and the operator's notes. The backend's half is `src/core/src/logs/explore.rs` (signals and raw columns) and `notes.rs` (notes and templates under `~/.corvus`) |
+| `src/analysis/report.rs`, `src/analysis/pdf.rs` | the review as a PDF: the layout on A4, and the small writer under it (vector lines, the built in Helvetica, no crate) |
 | `src/analysis/lists.rs`, `src/analysis/scope.rs`, `src/analysis/review.rs` | the vehicle log list with sequential download and erase, the recorded tlogs, Live Messages, and Flight Review and Telemetry Review: summary, mode strip, findings, plots by group, the aircraft's messages |
 | `src/analysis/trackmap.rs` | the ground track over imagery: the inverse of the backend's projection, which layer opens, the fit, the map on the backend's tile proxy with the track as casing and core, the key, the zoom buttons and the ctrl + scroll hint (`trackMapView` of `python/src/js/analysis.js`); held to values the web code answered |
 | `src/analysis/plot.rs` | the plotting module that stands in for Plotly: linear axes with nice ticks, lines, markers and steps, flight mode bands, threshold line, legend, hover read out, drag to zoom and double click to reset, long traces reduced per pixel column |
@@ -623,7 +625,7 @@ share one config. Differences that follow from a native window:
 The review's ground track is drawn as a chart with equal axes, and has the web
 page's Chart / Satellite switch: the same path over imagery of the Home map's
 layer (or its provider's satellite layer when that is a street map), on the
-backend's tile proxy so it works offline. A ULog from outside the download folder is opened by its path, and
+backend's tile proxy so it works offline. A ULog or DataFlash log from outside the download folder is opened by its path, and
 posted to the backend as bytes the way the web page posts a picked file.
 `--page analysis:ulog`, `analysis:tlog`, `analysis:review` and
 `analysis:scope` open a view, `--page logs` and `--page settings:map` the

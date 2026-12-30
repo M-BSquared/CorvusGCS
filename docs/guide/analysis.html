@@ -176,9 +176,7 @@
 </p>
 <p>
   On ArduPilot the on-board log is DataFlash (<code>.bin</code>). It downloads
-  the same way and lands in the same folder, but Flight Review reads ULog
-  only: it names the format and points you to Mission Planner rather than
-  failing obscurely. Telemetry Review, below, works on both stacks.
+  the same way, lands in the same folder and opens in the same Flight Review.
 </p>
 
 <h2 id="tlogs">Recorded telemetry (tlogs)</h2>
@@ -202,8 +200,19 @@
   that flight healthy?": motors, clipping, the estimator (EKF), battery and
   more, with findings above the plots and the aircraft's own messages below,
   filtered by severity. <strong>A log that never came through Corvus can be
-  opened too</strong>, from anywhere on your machine. Everything is parsed
-  locally.
+  opened too</strong>, from anywhere on your machine: a PX4 ULog
+  (<code>.ulg</code>) or an ArduPilot DataFlash log (<code>.bin</code>), for
+  example straight from the SD card. Everything is parsed locally.
+</p>
+<p>
+  Both formats get the same plots and are judged by the same limits. ArduPilot
+  reports some things in its own way: its crash check and thrust loss check
+  stand in for PX4's failure detector, a failsafe is timed from the error
+  records and from the reason logged with each mode change, and the message list carries the error records in words, because
+  ArduPilot stores its own messages without a severity. A plot appears only
+  when the log holds the data for it, which on ArduPilot depends on
+  <code>LOG_BITMASK</code>: the check for a ringing rate loop, for example,
+  needs the fast attitude logging.
 </p>
 
 <figure class="doc-shot">
@@ -235,7 +244,7 @@
   <li>A motor held at full output, and for how long.</li>
   <li>How long the estimator actually rejected a sensor, rather than only how high the innovation spiked.</li>
   <li>In-flight position and heading resets.</li>
-  <li>PX4's own failure detector firing.</li>
+  <li>PX4's own failure detector firing, or ArduPilot's crash check and thrust loss check.</li>
   <li>A compass whose field strength rises and falls with the throttle: interference in the power wiring, not a calibration to redo.</li>
   <li>A rate loop ringing, at a named frequency and amplitude.</li>
   <li>ESC RPM where the ESCs report it, plotted beside the commands: commands say what was asked for, RPM says what happened.</li>
@@ -326,9 +335,62 @@
   reported as configured but not healthy, and the glitches its estimator
   flagged.
 </p>
+<h2 id="notes">Notes on a flight</h2>
+<p>
+  Press <strong>Add note</strong>, then press a moment in any plot over time,
+  or drag over a stretch, and write down what happened. The note gets a number
+  that stands in every time plot of the log; hold the pointer over it to read
+  the text. Notes belong to the log, whatever its file is called, and are kept
+  in <code>~/.corvus/log-notes</code> on this computer. The log file itself is
+  never changed. <strong>Compare this moment</strong> beside a note shows the
+  same time after takeoff in other logs.
+</p>
+
+<h2 id="plot">Plot: draw what you want to see</h2>
+<p>
+  The <strong>Plot</strong> tab lists the signals of the log. Press one to
+  draw it, press it again to take it away. Signals with the same unit share a
+  diagram, and all diagrams share one time axis: zoom into one and the others
+  follow. <strong>Simple</strong> has the common signals under plain names,
+  <strong>All signals</strong> every message and field the log holds. Up to 16
+  signals are drawn at once.
+</p>
+<p>
+  <strong>Save as template</strong> keeps the selection under a name, for this
+  log and every other. What a log does not hold is named instead of drawn.
+</p>
+
+<h2 id="compare">Compare logs</h2>
+<p>
+  The <strong>Compare flights</strong> tile on the Analysis page starts here:
+  pick the first log and it opens on the Compare tab.
+  The <strong>Compare</strong> tab lays up to four logs over each other, each
+  in a colour of its own: PX4 logs, ArduPilot logs and tlogs in any mixture.
+  They are lined up at takeoff. A log without one is lined up at arming, and
+  the list says so. The arrows beside a log move it by a second or a tenth
+  where that is not exact enough.
+</p>
+<ul>
+  <li><strong>Signals.</strong> Only what means the same in the logs is offered. PX4 and ArduPilot measure vibration differently, so it is compared within one autopilot only.</li>
+  <li><strong>Flight paths.</strong> The paths flown, seen from above and laid over each other, as a chart in metres or over satellite imagery. In the chart, <strong>Every path from one start point</strong> moves them together, which compares flights from different places. It is on by itself when the places are far apart or a log has no global position.</li>
+  <li><strong>Differences.</strong> The main numbers side by side, over the time each vehicle was armed, or over the part you zoomed into.</li>
+  <li><strong>Changed parameters.</strong> What was set differently, between logs of the same autopilot.</li>
+  <li><strong>Flight log messages.</strong> What each aircraft reported (mode changes, estimator switches, failsafes), side by side in one list and ordered by the time after takeoff. Zooming into the diagrams limits the list to that time. It is on the screen only, not in the PDF.</li>
+</ul>
+
+<h2 id="pdf">Save as PDF</h2>
+<p>
+  <strong>Save as PDF</strong> writes the review for printing, on A4. Choose
+  what goes in: the summary with its findings, your notes, all diagrams, your
+  own diagrams from Plot, and the comparison when other logs are open. Notes
+  are listed and marked in the diagrams, and every line has its own dash, so a
+  black and white print can be read too. A message written in the same box
+  is printed above the report. It starts empty and then nothing is added.
+</p>
+
 <h2 id="live-messages">Live Messages</h2>
 <p>
-  The fourth tile on the Analysis page is not a log but the link itself.
+  The fifth tile on the Analysis page is not a log but the link itself.
   <strong>Live Messages</strong> lists every MAVLink message type the aircraft
   and anything else on the link is sending: its name and id, which system and
   component sent it, how many arrive per second, how long ago the last one
@@ -369,6 +431,10 @@
     <li><a href="#tlogs">Recorded telemetry (tlogs)</a></li>
     <li><a href="#flight-review">Flight Review</a></li>
     <li><a href="#telemetry-review">Telemetry Review</a></li>
+    <li><a href="#notes">Notes on a flight</a></li>
+    <li><a href="#plot">Plot: draw what you want to see</a></li>
+    <li><a href="#compare">Compare logs</a></li>
+    <li><a href="#pdf">Save as PDF</a></li>
     <li><a href="#live-messages">Live Messages</a></li>
   </ul>
 </aside>
