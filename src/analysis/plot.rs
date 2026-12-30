@@ -230,6 +230,51 @@ pub struct PlotState {
     traces: Vec<Vec<(f64, f64)>>,
     pub view: Option<[f64; 4]>,
     drag_from: Option<Pos2>,
+    /// The stretch of time the traces were reduced for.
+    range: Option<(f64, f64)>,
+}
+
+/// A note drawn over a time plot, in that plot's own time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mark {
+    pub from: f64,
+    pub to: f64,
+    pub number: String,
+    pub text: String,
+    pub color: Option<Color32>,
+}
+
+/// What a plot shows beside its own series.
+#[derive(Default)]
+pub struct Extras<'a> {
+    pub marks: &'a [Mark],
+    /// The time range of a plot that shares its time axis with others. Such a
+    /// plot zooms in time only and fits its height to what is visible.
+    pub time: Option<(f64, f64)>,
+    /// The next press or drag chooses a moment for a note.
+    pub placing: bool,
+    /// One colour per series in place of the usual order.
+    pub colors: &'a [Color32],
+    /// The moment the pointer is at in a neighbouring plot.
+    pub cursor: Option<f64>,
+}
+
+/// What the operator did in a plot.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Outcome {
+    /// The moment or stretch chosen for a note.
+    pub placed: Option<(f64, f64)>,
+    /// The time range asked for; `Some(None)` is all of it.
+    pub zoomed: Option<Option<(f64, f64)>>,
+    pub cursor: Option<f64>,
+}
+
+/// The samples within `range` and the one on either side, so that a line
+/// still runs to the edge.
+pub fn within(x: &[f64], range: (f64, f64)) -> std::ops::Range<usize> {
+    let from = x.partition_point(|t| *t < range.0).saturating_sub(1);
+    let to = (x.partition_point(|t| *t <= range.1) + 1).min(x.len());
+    from.min(to)..to
 }
 
 pub fn series_color(i: usize) -> Color32 {
@@ -247,7 +292,17 @@ fn hexc(c: u32) -> Color32 {
 }
 
 /// Draws `plot` into `rect` (the whole `.review-plot` box).
-pub fn show(ui: &mut egui::Ui, rect: Rect, plot: &Plot, bands: &[Band], st: &mut PlotState, id: usize) {
+pub fn show(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    plot: &Plot,
+    bands: &[Band],
+    st: &mut PlotState,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    extras: &Extras<'_>,
+) -> Outcome {
+    let mut outcome = Outcome::default();
+    let color_of = |i: usize| extras.colors.get(i).copied().unwrap_or_else(|| series_color(i));
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0, style::surface_1());
     let inner = Rect::from_min_max(
@@ -255,12 +310,12 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, plot: &Plot, bands: &[Band], st: &mut
         Pos2::new(rect.right() - MARGIN.1, rect.bottom() - MARGIN.3),
     );
     if inner.width() < 20.0 || inner.height() < 20.0 {
-        return;
+        return outcome;
     }
     let Some((x0, x1, y0, y1)) = plot.extent() else {
         let g = style::galley(ui, "Nothing to plot.", 11.0, Weight::W400, style::text_3(), 0.0);
         painter.galley(rect.center() - g.size() / 2.0, g, style::text_3());
-        return;
+        return outcome;
     };
     let (mut xr, mut yr) = (axis_range(x0, x1, false), axis_range(y0, y1, true));
     if plot.equal {
@@ -271,6 +326,36 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, plot: &Plot, bands: &[Band], st: &mut
     if let Some(v) = st.view {
         xr = (v[0], v[1]);
         yr = (v[2], v[3]);
+    }
+    let cols = inner.width().max(1.0) as u32;
+    if st.width != cols || st.traces.len() != plot.series.len() || st.range != extras.time {
+        st.width = cols;
+        st.range = extras.time;
+        st.traces = plot
+            .series
+            .iter()
+            .map(|s| {
+                let n = s.x.len().min(s.y.len());
+                let part = extras.time.map_or(0..n, |r| within(&s.x[..n], r));
+                let pts = reduce(&s.x[part.clone()], &s.y[part], cols as usize);
+                if s.step && !s.markers {
+                    stepped(&pts)
+                } else {
+                    pts
+                }
+            })
+            .collect();
+    }
+    if let Some(time) = extras.time {
+        xr = time;
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (x, y) in st.traces.iter().flatten() {
+            if *x >= time.0 && *x <= time.1 && y.is_finite() {
+                lo = lo.min(*y);
+                hi = hi.max(*y);
+            }
+        }
+        yr = if lo <= hi { axis_range(lo, hi, true) } else { (0.0, 1.0) };
     }
     let to_px = |x: f64, y: f64| {
         Pos2::new(
@@ -284,24 +369,6 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, plot: &Plot, bands: &[Band], st: &mut
             yr.0 + f64::from((inner.bottom() - p.y) / inner.height()) * (yr.1 - yr.0),
         )
     };
-
-    // the traces, reduced once for this width
-    let cols = inner.width().max(1.0) as u32;
-    if st.width != cols || st.traces.len() != plot.series.len() {
-        st.width = cols;
-        st.traces = plot
-            .series
-            .iter()
-            .map(|s| {
-                let pts = reduce(&s.x, &s.y, cols as usize);
-                if s.step && !s.markers {
-                    stepped(&pts)
-                } else {
-                    pts
-                }
-            })
-            .collect();
-    }
 
     let plot_clip = ui.painter_at(inner);
     // mode bands behind a time plot
@@ -376,7 +443,7 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, plot: &Plot, bands: &[Band], st: &mut
     }
     // the traces
     for (i, (s, pts)) in plot.series.iter().zip(&st.traces).enumerate() {
-        let color = series_color(i);
+        let color = color_of(i);
         if s.markers {
             for (x, y) in pts.iter().filter(|p| p.1.is_finite()) {
                 let c = to_px(*x, *y);
@@ -400,12 +467,21 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, plot: &Plot, bands: &[Band], st: &mut
             }
         }
     }
+    marks(ui, &plot_clip, inner, extras.marks, |t| to_px(t, 0.0).x);
+    if let Some(t) = extras.cursor.filter(|t| *t >= xr.0 && *t <= xr.1) {
+        plot_clip.vline(
+            to_px(t, 0.0).x,
+            inner.y_range(),
+            Stroke::new(1.0, style::border_strong()),
+        );
+    }
     // axis titles
     let xt = if plot.xlabel.is_empty() {
         "Time (s)"
     } else {
         plot.xlabel.as_str()
     };
+    let xt = &*crate::i18n::tr(xt);
     let g = style::galley_mono(ui, xt, 10.0, style::text_2());
     painter.galley(
         Pos2::new(inner.center().x - g.size().x / 2.0, inner.bottom() + 20.0),
@@ -417,6 +493,7 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, plot: &Plot, bands: &[Band], st: &mut
     } else {
         plot.ylabel.as_str()
     };
+    let yt = &*crate::i18n::tr(yt);
     if !yt.is_empty() {
         let g = style::galley_mono(ui, yt, 10.0, style::text_2());
         let at = Pos2::new(rect.left() + 4.0, inner.center().y + g.size().x / 2.0);
@@ -427,13 +504,18 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, plot: &Plot, bands: &[Band], st: &mut
         .series
         .iter()
         .enumerate()
-        .map(|(i, s)| (i, style::galley_mono(ui, &s.name, 12.0, style::text_2())))
+        .map(|(i, s)| {
+            (
+                i,
+                style::galley_mono(ui, &crate::i18n::tr(&s.name), 12.0, style::text_2()),
+            )
+        })
         .collect();
     let total: f32 = items.iter().map(|(_, g)| 30.0 + g.size().x + 14.0).sum::<f32>() - 14.0;
     let mut lx = (rect.center().x - total / 2.0).max(rect.left() + 4.0);
     let ly = inner.bottom() + 46.0;
     for (i, g) in items {
-        let c = series_color(i);
+        let c = color_of(i);
         let s = &plot.series[i];
         if s.markers {
             painter.circle_stroke(Pos2::new(lx + 15.0, ly + g.size().y / 2.0), 3.0, Stroke::new(1.0, c));
@@ -447,18 +529,31 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, plot: &Plot, bands: &[Band], st: &mut
 
     // hover, zoom
     let resp = ui.interact(inner, ui.scope_id().with(("plot", id)), egui::Sense::click_and_drag());
-    if resp.double_clicked() {
+    if extras.placing && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    if let Some(p) = resp.interact_pointer_pos().filter(|_| extras.placing && resp.clicked()) {
+        let t = from_px(p).0;
+        outcome.placed = Some((t, t));
+    }
+    if resp.double_clicked() && !extras.placing {
         st.view = None;
         st.drag_from = None;
+        outcome.zoomed = Some(None);
     }
     if resp.drag_started() {
         st.drag_from = resp.interact_pointer_pos();
     }
     if let (Some(a), Some(b)) = (st.drag_from, resp.interact_pointer_pos()) {
         if resp.dragged() {
+            // time alone is chosen for a note and on a shared time axis
+            let mut area = Rect::from_two_pos(a, b);
+            if extras.placing || extras.time.is_some() {
+                area = Rect::from_x_y_ranges(area.x_range(), inner.y_range());
+            }
             card::paint(
                 &plot_clip,
-                Rect::from_two_pos(a, b),
+                area,
                 Look::custom(style::accent().gamma_multiply(0.18), style::accent(), 0),
             );
         }
@@ -466,7 +561,17 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, plot: &Plot, bands: &[Band], st: &mut
     if resp.drag_stopped() {
         if let (Some(a), Some(b)) = (st.drag_from.take(), resp.interact_pointer_pos()) {
             let r = Rect::from_two_pos(a, b);
-            if r.width() > 6.0 && r.height() > 6.0 {
+            if extras.placing || extras.time.is_some() {
+                if r.width() > 6.0 {
+                    let clamp = |x: f32| from_px(Pos2::new(x.clamp(inner.left(), inner.right()), a.y)).0;
+                    let chosen = (clamp(r.left()), clamp(r.right()));
+                    if extras.placing {
+                        outcome.placed = Some(chosen);
+                    } else {
+                        outcome.zoomed = Some(Some(chosen));
+                    }
+                }
+            } else if r.width() > 6.0 && r.height() > 6.0 {
                 let (xa, ya) = from_px(Pos2::new(r.left(), r.bottom()));
                 let (xb, yb) = from_px(Pos2::new(r.right(), r.top()));
                 st.view = Some([xa, xb, ya, yb]);
@@ -474,6 +579,20 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, plot: &Plot, bands: &[Band], st: &mut
         }
     }
     if let Some(p) = resp.hover_pos().filter(|_| !resp.dragged()) {
+        outcome.cursor = Some(from_px(p).0);
+        // a note under the pointer is read before the trace behind it
+        let badges = badges(inner, extras.marks, |t| to_px(t, 0.0).x);
+        let under = badges.iter().zip(extras.marks);
+        let mut under = under.filter_map(|(b, m)| Some(((*b)?, m)));
+        if let Some((at, m)) = under.rfind(|(b, _)| b.contains(p)) {
+            let g = crate::ui::kit::wrapped_weight(ui, &m.text, 11.5, Weight::W400, style::text_1(), 260.0, 1.4);
+            let left = at.left().min(inner.right() - g.size().x - 16.0).max(inner.left());
+            let tip = Rect::from_min_size(Pos2::new(left, at.bottom() + 4.0), g.size() + Vec2::new(16.0, 12.0));
+            let p = ui.painter().clone();
+            card::paint(&p, tip, Look::custom(style::surface_2(), style::border_strong(), 4));
+            p.galley(tip.min + Vec2::new(8.0, 6.0), g, style::text_1());
+            return outcome;
+        }
         let mut best: Option<(f32, usize, (f64, f64), Pos2)> = None;
         for (i, pts) in st.traces.iter().enumerate() {
             for (x, y) in pts.iter().filter(|q| q.0.is_finite() && q.1.is_finite()) {
@@ -486,10 +605,10 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, plot: &Plot, bands: &[Band], st: &mut
         }
         if let Some((d, i, (x, y), c)) = best.filter(|b| b.0 < 40.0) {
             let _ = d;
-            plot_clip.circle_filled(c, 3.5, series_color(i));
+            plot_clip.circle_filled(c, 3.5, color_of(i));
             let text = format!(
                 "{}\n{}: {}\n{}: {}",
-                plot.series[i].name,
+                crate::i18n::tr(&plot.series[i].name),
                 xt,
                 nice_value(x, xstep),
                 if yt.is_empty() { "y" } else { yt },
@@ -504,9 +623,61 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, plot: &Plot, bands: &[Band], st: &mut
                 g.size() + Vec2::new(10.0, 8.0),
             );
             let p = ui.painter().clone();
-            card::paint(&p, box_, Look::custom(style::surface_2(), series_color(i), 4));
+            card::paint(&p, box_, Look::custom(style::surface_2(), color_of(i), 4));
             p.galley(box_.min + Vec2::new(5.0, 4.0), g, style::text_1());
         }
+    }
+    outcome
+}
+
+/// Where the number of each note sits, if the note is in view. Two close
+/// together stand one under the other.
+fn badges(inner: Rect, marks: &[Mark], to_x: impl Fn(f64) -> f32) -> Vec<Option<Rect>> {
+    let mut out = vec![None; marks.len()];
+    let mut seen: Vec<(f32, usize)> = marks
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| to_x(m.to) >= inner.left() && to_x(m.from) <= inner.right())
+        .map(|(i, m)| (to_x(m.from).clamp(inner.left() + 8.0, inner.right() - 8.0), i))
+        .collect();
+    seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut before: Option<Pos2> = None;
+    for (x, i) in seen {
+        let first = inner.top() + 10.0;
+        let y = match before {
+            Some(p) if x - p.x < 17.0 && p.y + 26.0 < inner.bottom() => p.y + 17.0,
+            _ => first,
+        };
+        before = Some(Pos2::new(x, y));
+        out[i] = Some(Rect::from_center_size(Pos2::new(x, y), Vec2::splat(16.0)));
+    }
+    out
+}
+
+fn marks(ui: &egui::Ui, clip: &egui::Painter, inner: Rect, marks: &[Mark], to_x: impl Fn(f64) -> f32) {
+    let badges = badges(inner, marks, &to_x);
+    for (m, at) in marks.iter().zip(&badges) {
+        if at.is_none() {
+            continue;
+        }
+        let (a, b) = (to_x(m.from), to_x(m.to));
+        let color = m.color.unwrap_or_else(style::accent);
+        if b - a > 1.0 {
+            let area = Rect::from_x_y_ranges(egui::Rangef::new(a, b), inner.y_range());
+            clip.rect_filled(area, 0, color.gamma_multiply(0.12));
+            clip.vline(b, inner.y_range(), Stroke::new(1.0, color.gamma_multiply(0.6)));
+        }
+        let mut y = inner.top();
+        while y < inner.bottom() {
+            clip.vline(a, y..=(y + 4.0).min(inner.bottom()), Stroke::new(1.0, color));
+            y += 7.0;
+        }
+    }
+    for (m, at) in marks.iter().zip(badges).filter_map(|(m, at)| Some((m, at?))) {
+        clip.circle_filled(at.center(), 8.0, m.color.unwrap_or_else(style::accent));
+        let ink = style::text_inverted();
+        let g = style::galley_mono(ui, &m.number, 10.0, ink);
+        clip.galley(at.center() - g.size() / 2.0, g, ink);
     }
 }
 
@@ -531,6 +702,22 @@ fn dotted(p: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn numbers_close_together_do_not_cover_each_other() {
+        let mark = |from: f64, to: f64| Mark {
+            from,
+            to,
+            number: "1".into(),
+            text: String::new(),
+            color: None,
+        };
+        let inner = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 200.0));
+        let notes = [mark(55.0, 55.0), mark(50.0, 70.0), mark(90.0, 90.0), mark(300.0, 300.0)];
+        let at = badges(inner, &notes, |t| t as f32);
+        let y = |i: usize| at[i].map(|r| r.center().y);
+        assert_eq!((y(1), y(0), y(2), y(3)), (Some(10.0), Some(27.0), Some(10.0), None));
+    }
 
     #[test]
     fn ticks_land_on_one_two_or_five() {
@@ -576,6 +763,16 @@ mod tests {
         assert_eq!((r[0].0, r.last().unwrap().0), (0.0, 99_999.0));
         // a short trace is left alone
         assert_eq!(reduce(&[0.0, 1.0], &[5.0, 6.0], 200), [(0.0, 5.0), (1.0, 6.0)]);
+    }
+
+    #[test]
+    fn a_stretch_of_time_keeps_a_sample_on_either_side() {
+        let x = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        assert_eq!(within(&x, (1.5, 3.5)), 1..5);
+        assert_eq!(within(&x, (-5.0, 50.0)), 0..6);
+        assert_eq!(within(&x, (2.2, 2.4)), 2..4);
+        assert_eq!(within(&x, (9.0, 10.0)), 5..6);
+        assert_eq!(within(&[], (0.0, 1.0)), 0..0);
     }
 
     #[test]

@@ -174,6 +174,14 @@ pub const REVIEW: [(&str, &str, &str); 3] = [
     ("strict", "Strict", "Every early sign, for tuning and new airframes."),
 ];
 
+/// Whether a PDF report names the version that made it: yes unless turned off.
+pub fn pdf_version_of(cfg: &Value) -> bool {
+    cfg.get("review")
+        .and_then(|r| r.get("pdf_version"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
 /// The saved sensitivity, "normal" when it is none of the three.
 pub fn review_of(cfg: &Value) -> &'static str {
     let saved = cfg
@@ -930,6 +938,8 @@ mod tests {
     fn small_pickers_fall_back_as_the_web_does() {
         assert_eq!(review_of(&json!({"review": {"sensitivity": "strict"}})), "strict");
         assert_eq!(review_of(&json!({"review": {"sensitivity": "wild"}})), "normal");
+        assert!(pdf_version_of(&json!({})));
+        assert!(!pdf_version_of(&json!({"review": {"pdf_version": false}})));
         assert_eq!(
             altitude_ref(&json!({"ui": {"topbar_altitude": "relative"}})),
             "relative"

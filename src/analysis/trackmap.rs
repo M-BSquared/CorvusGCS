@@ -50,6 +50,21 @@ pub fn to_lng_lat(origin: (f64, f64), east: f64, north: f64) -> Option<(f64, f64
     Some((lon.to_degrees(), lat.to_degrees()))
 }
 
+/// A place on the globe as metres (east, north) from `origin` (latitude,
+/// longitude): the backend's projection, the inverse of `to_lng_lat`.
+pub fn to_local(origin: (f64, f64), lng: f64, lat: f64) -> (f64, f64) {
+    let (sin0, cos0) = origin.0.to_radians().sin_cos();
+    let (sin, cos) = lat.to_radians().sin_cos();
+    let (sin_d, cos_d) = (lng - origin.1).to_radians().sin_cos();
+    let north = cos0 * sin - sin0 * cos * cos_d;
+    let east = cos * sin_d;
+    // from both parts: the arc cosine alone loses metres near the origin
+    let s = north.hypot(east);
+    let angle = s.atan2(sin0 * sin + cos0 * cos * cos_d);
+    let scale = if s > 1e-15 { angle / s } else { 1.0 };
+    (east * scale * EARTH_RADIUS_M, north * scale * EARTH_RADIUS_M)
+}
+
 /// Whether a plot can be laid over imagery: it has an origin.
 pub fn mappable(plot: &Plot) -> bool {
     plot.origin.is_some_and(|(lat, lon)| lat.is_finite() && lon.is_finite())
@@ -211,6 +226,8 @@ pub struct TrackMap {
     max_zoom: u8,
     paths: Vec<Path>,
     fitted: bool,
+    /// The path the map is fitted to; `None` fits all of them.
+    only: Option<usize>,
     hint_at: f64,
 }
 
@@ -247,6 +264,17 @@ impl Plugin for Lines<'_> {
 impl TrackMap {
     /// Opens the map on the imagery layer for `plot`'s track.
     pub fn new(ctx: &egui::Context, server: &Server, sources: &Value, base_layer: &str, plot: &Plot) -> TrackMap {
+        TrackMap::with_paths(ctx, server, sources, base_layer, track_paths(plot))
+    }
+
+    /// The same for paths made elsewhere.
+    pub fn with_paths(
+        ctx: &egui::Context,
+        server: &Server,
+        sources: &Value,
+        base_layer: &str,
+        paths: Vec<Path>,
+    ) -> TrackMap {
         let id = imagery_layer(base_layer, sources);
         let (attribution, max_zoom) = describe(sources, &id);
         let attribution: &'static str = crate::data::intern::intern(&attribution);
@@ -266,8 +294,9 @@ impl TrackMap {
             attribution,
             credit: Default::default(),
             max_zoom,
-            paths: track_paths(plot),
+            paths,
             fitted: false,
+            only: None,
             hint_at: f64::NEG_INFINITY,
         }
     }
@@ -275,6 +304,12 @@ impl TrackMap {
     /// The key under the map: a dot and a name per series, in the chart's colours.
     pub fn key(&self) -> Vec<(usize, &str)> {
         self.paths.iter().map(|p| (p.slot, p.name.as_str())).collect()
+    }
+
+    /// Shows path `i` alone, the next time the map is drawn.
+    pub fn go_to(&mut self, i: usize) {
+        self.only = Some(i);
+        self.fitted = false;
     }
 
     /// Draws the map into `rect`, the whole of `.review-track-map`.
@@ -298,7 +333,8 @@ impl TrackMap {
         }
         if !self.fitted {
             self.fitted = true;
-            if let Some(b) = bounds(&self.paths) {
+            let one = self.only.and_then(|i| self.paths.get(i..=i));
+            if let Some(b) = bounds(one.unwrap_or(&self.paths)) {
                 let (lng, lat, zoom) = fit(
                     b,
                     f64::from(inner.width()),
@@ -476,6 +512,23 @@ mod tests {
         let (lng, lat) = to_lng_lat((89.0, 10.0), 5000.0, -3000.0).unwrap();
         close(lng, WEB_POLAR.0, 1e-9);
         close(lat, WEB_POLAR.1, 1e-9);
+    }
+
+    #[test]
+    fn metres_from_an_origin_and_back() {
+        for (e, n) in [
+            (0.0, 0.0),
+            (0.3, -0.2),
+            (100.0, 200.0),
+            (-1500.0, 800.0),
+            (30000.0, -42000.0),
+        ] {
+            let origin = (47.397742, 8.545594);
+            let (lng, lat) = to_lng_lat(origin, e, n).unwrap();
+            let (east, north) = to_local(origin, lng, lat);
+            close(east, e, 1e-3);
+            close(north, n, 1e-3);
+        }
     }
 
     const WEB_100_200: (f64, f64) = (8.546922624157325, 47.39954063553668);

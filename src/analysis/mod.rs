@@ -1,14 +1,21 @@
 //! The Analysis page (`python/src/js/analysis.js`): live telemetry, the download
-//! folder, and four places to go: the logs on the vehicle, the tlogs Corvus
-//! recorded, Flight Review and Live Messages. Opening one replaces the page
+//! folder, and five places to go: the logs on the vehicle, the tlogs Corvus
+//! recorded, Flight Review, Compare and Live Messages. Opening one replaces the page
 //! and Back is the way out, as on Setup.
 
+mod compare;
 mod lists;
 pub mod model;
+mod notes;
+mod pdf;
 pub mod plot;
+mod plotview;
+mod report;
 mod review;
 mod scope;
+mod signals;
 pub mod trackmap;
+mod tracks;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -33,7 +40,18 @@ enum View {
     Tlog,
     Review(Option<String>),
     TlogReview(String),
+    /// Flight Review that opens its log on the Compare tab.
+    Compare,
     Scope,
+}
+
+/// The tab a log opens on in `view`.
+fn first_tab(view: &View) -> review::Tab {
+    if *view == View::Compare {
+        review::Tab::Compare
+    } else {
+        review::Tab::Review
+    }
 }
 
 /// `POLL_BUSY_MS` and `POLL_IDLE_MS`.
@@ -120,9 +138,11 @@ impl AnalysisPage {
             "ulog" => View::Ulog,
             "tlog" => View::Tlog,
             "review" => View::Review(None),
+            "compare" => View::Compare,
             "scope" => View::Scope,
             _ => View::Tiles,
         };
+        self.review.tab = first_tab(&self.view);
     }
 
     /// Opens the page scrolled by `px` (the --scroll flag).
@@ -138,6 +158,7 @@ impl AnalysisPage {
     fn set_view(&mut self, v: View) {
         self.scope = scope::Scope::default();
         self.review.clear();
+        self.review.tab = first_tab(&v);
         if let View::Review(Some(f)) = &v {
             self.review.load_log(&f.clone());
         }
@@ -269,7 +290,8 @@ impl AnalysisPage {
     /// Draws the page into `rect`.
     pub fn show(&mut self, ui: &mut egui::Ui, rect: Rect, state: &Value, units: &Units, imagery: &trackmap::Imagery) {
         self.poll(ui.ctx());
-        let ready = !matches!(self.view, View::Review(_) | View::TlogReview(_)) || self.review.has_data();
+        let ready =
+            !matches!(self.view, View::Review(_) | View::TlogReview(_) | View::Compare) || self.review.has_data();
         if ready && self.deferred_scroll.is_some() {
             self.scroll_to = self.deferred_scroll.take();
         }
@@ -297,7 +319,7 @@ impl AnalysisPage {
                 View::Tiles => self.landing(ui, &mut f, state, units),
                 View::Ulog => self.ulog_view(ui, &mut f),
                 View::Tlog => self.tlog_view(ui, &mut f),
-                View::Review(_) => self.review_view(ui, &mut f, false, units, imagery),
+                View::Review(_) | View::Compare => self.review_view(ui, &mut f, false, units, imagery),
                 View::TlogReview(_) => self.review_view(ui, &mut f, true, units, imagery),
                 View::Scope => self.scope_view(ui, &mut f),
             }
@@ -352,9 +374,9 @@ impl AnalysisPage {
             (
                 View::Ulog,
                 "hard-drive-download",
-                "Vehicle logs (ULog)",
+                "Vehicle logs",
                 if self.status.is_null() {
-                    "PX4's own flight log, on the flight controller's SD card.".to_string()
+                    "The autopilot's own flight log, on the flight controller's SD card.".to_string()
                 } else {
                     model::ulog_tile_desc(&self.status)
                 },
@@ -374,10 +396,16 @@ impl AnalysisPage {
                 "activity",
                 "Flight Review",
                 if self.status.is_null() {
-                    "Plot a downloaded ULog: motors, clipping, EKF, battery.".to_string()
+                    "Plot a downloaded flight log: motors, clipping, EKF, battery.".to_string()
                 } else {
                     model::review_tile_desc(&self.status)
                 },
+            ),
+            (
+                View::Compare,
+                "layers",
+                "Compare flights",
+                "Up to four flight logs in one diagram, lined up at takeoff.".to_string(),
             ),
             (
                 View::Scope,
@@ -571,5 +599,17 @@ mod tests {
         assert_eq!(p.view, View::Review(None));
         p.reset();
         assert_eq!(p.view, View::Tiles);
+        p.open("compare");
+        assert_eq!((&p.view, p.review.tab), (&View::Compare, review::Tab::Compare));
+    }
+
+    #[test]
+    fn the_compare_tile_opens_its_log_on_the_compare_tab() {
+        let mut p = AnalysisPage::new(Server::local(1));
+        p.set_view(View::Compare);
+        p.review.load_log("a.ulg");
+        assert_eq!(p.review.tab, review::Tab::Compare);
+        p.set_view(View::Review(None));
+        assert_eq!(p.review.tab, review::Tab::Review);
     }
 }

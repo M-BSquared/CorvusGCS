@@ -8,10 +8,16 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use super::plot::{self, Band, Plot, PlotState};
+use super::compare::{Comparing, Log};
+use super::notes::{self, Draft, Pressed};
+use super::plot::{self, Band, Extras, Mark, Plot, PlotState};
+use super::plotview::Plotting;
+use super::report::{self, Export};
+use super::signals::{self, Details, Note, Source};
 use super::trackmap::{self, Imagery, TrackMap};
+use super::tracks;
 use super::{lists, model, AnalysisPage, View};
 use crate::data::units::Units;
 use crate::net::bg::Pending;
@@ -35,6 +41,8 @@ pub struct ReviewData {
     pub views: Vec<PlotView>,
     pub groups: Vec<String>,
     pub messages: Vec<Value>,
+    /// From the first arming to the last disarming.
+    pub armed: Option<(f64, f64)>,
 }
 
 /// Which view of a plot is up, and the map once it has been asked for. The
@@ -88,6 +96,11 @@ impl ReviewData {
             plots,
             groups,
             messages: list(v, "messages"),
+            armed: {
+                let armed = list(v, "armed");
+                let edge = |s: Option<&Value>, k: &str| s?.get(k)?.as_f64();
+                edge(armed.first(), "start").zip(edge(armed.last(), "end"))
+            },
         }
     }
 
@@ -115,6 +128,32 @@ pub struct Review {
     notes_open: bool,
     msg_filter: String,
     group_y: HashMap<String, f32>,
+    /// The log under review, and what it holds beside the review.
+    pub source: Option<Source>,
+    details: Option<Details>,
+    details_load: Option<Pending<Result<Value, String>>>,
+    details_error: String,
+    pub tab: Tab,
+    pub notes: Vec<Note>,
+    notes_load: Option<Pending<Result<Value, String>>>,
+    notes_error: String,
+    /// The next press in a time plot sets a note.
+    placing: bool,
+    draft: Option<Draft>,
+    plotting: Plotting,
+    comparing: Comparing,
+    export: Option<Export>,
+    /// What became of the last export, and whether it failed.
+    exported: (String, bool),
+}
+
+/// The views of one log.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Tab {
+    #[default]
+    Review,
+    Plot,
+    Compare,
 }
 
 impl Review {
@@ -130,7 +169,108 @@ impl Review {
             notes_open: false,
             msg_filter: "all".into(),
             group_y: HashMap::new(),
+            source: None,
+            details: None,
+            details_load: None,
+            details_error: String::new(),
+            tab: Tab::Review,
+            notes: Vec::new(),
+            notes_load: None,
+            notes_error: String::new(),
+            placing: false,
+            draft: None,
+            plotting: Plotting::default(),
+            comparing: Comparing::default(),
+            export: None,
+            exported: (String::new(), false),
         }
+    }
+
+    /// Forgets the details and the notes of the log that was open.
+    fn drop_details(&mut self) {
+        self.source = None;
+        self.details = None;
+        self.details_load = None;
+        self.details_error.clear();
+        self.notes.clear();
+        self.notes_load = None;
+        self.notes_error.clear();
+        self.placing = false;
+        self.draft = None;
+        self.plotting.new_log();
+        self.comparing = Comparing::default();
+        self.export = None;
+        self.exported = (String::new(), false);
+    }
+
+    fn export_dialog(&mut self, ctx: &egui::Context) {
+        let Some(export) = self.export.as_mut() else {
+            return;
+        };
+        let Some(save) = export.show(ctx) else {
+            return;
+        };
+        let parts = export.parts;
+        let kept = self.export.take();
+        if !save {
+            return;
+        }
+        let filter = crate::ui::filepicker::Filter {
+            name: "PDF",
+            extensions: &["pdf"],
+        };
+        let name = report::file_name(&self.label);
+        let Some(path) = crate::ui::filepicker::save_file("Save as PDF", &name, Some(filter), None) else {
+            self.export = kept;
+            return;
+        };
+        let message = kept.map(|e| e.message).unwrap_or_default();
+        self.exported = match self.pdf(&parts, &message).map(|file| std::fs::write(&path, file)) {
+            Some(Ok(())) => {
+                let path = path.to_string_lossy();
+                (crate::i18n::tr_fmt("Saved to {path}", &[("path", &path)]), false)
+            }
+            Some(Err(e)) => (
+                crate::i18n::tr_fmt("The PDF could not be saved: {error}", &[("error", &e.to_string())]),
+                true,
+            ),
+            None => (String::new(), false),
+        };
+    }
+
+    /// The review on paper, as it is open now.
+    fn pdf(&self, parts: &report::Parts, message: &str) -> Option<Vec<u8>> {
+        let labels = self.comparing.labels();
+        let logs = self.main_log().map(|m| self.comparing.logs(m, &labels));
+        let company = crate::net::http::get_bytes(&self.server, "/api/branding/logo");
+        // asked at the moment of saving, so the switch in Settings holds at once
+        let unstamped = crate::net::http::get_json(&self.server, "/api/config")
+            .is_ok_and(|v| !crate::settings::model::pdf_version_of(&crate::app::unwrap_config(&v)));
+        let version = if unstamped { "" } else { corvus_core::version::version() };
+        let content = report::Content {
+            name: &self.label,
+            message,
+            data: self.data.as_ref()?,
+            notes: &self.notes,
+            own: (&self.plotting.diagrams, self.plotting.view),
+            logs: logs.unwrap_or_default(),
+            compared: (&self.comparing.diagrams, self.comparing.view),
+            track: self.comparing.tracks.drawn.as_ref(),
+            company: company.as_deref(),
+        };
+        Some(report::build(&content, parts, version))
+    }
+
+    /// The open log as the comparison takes it.
+    fn main_log(&self) -> Option<Log<'_>> {
+        Some(Log {
+            label: &self.label,
+            data: self.data.as_ref()?,
+            details: self.details.as_ref()?,
+            notes: &self.notes,
+            shift: 0.0,
+            slot: 0,
+        })
     }
 
     /// Drops what was read, and abandons a read still in flight.
@@ -138,6 +278,9 @@ impl Review {
         self.load = None;
         self.data = None;
         self.note = (String::new(), false);
+        self.drop_details();
+        self.plotting = Plotting::default();
+        self.tab = Tab::Review;
         self.label.clear();
         self.open.clear();
         self.notes_open = false;
@@ -145,6 +288,7 @@ impl Review {
 
     fn start(&mut self, label: &str, work: impl FnOnce() -> Result<Value, String> + Send + 'static) {
         self.data = None;
+        self.drop_details();
         self.open.clear();
         self.notes_open = false;
         self.label = label.to_string();
@@ -152,61 +296,27 @@ impl Review {
         self.load = Some(Pending::spawn(&egui::Context::default(), work));
     }
 
-    /// A ULog from the download folder.
+    /// An on-board log from the download folder.
     pub fn load_log(&mut self, name: &str) {
         self.pick = name.to_string();
-        let (server, path) = (
-            self.server.clone(),
-            format!("/api/logs/review?file={}", http::encode_component(name)),
-        );
-        self.start(name, move || {
-            http::get_json_wait(&server, &path, Duration::from_secs(300))
-        });
+        self.read(Source::Saved(name.to_string()));
     }
 
     /// A tlog Corvus recorded.
     pub fn load_tlog(&mut self, name: &str) {
-        let (server, path) = (
-            self.server.clone(),
-            format!("/api/logs/tlog-review?file={}", http::encode_component(name)),
-        );
-        self.start(name, move || {
-            http::get_json_wait(&server, &path, Duration::from_secs(300))
-        });
+        self.read(Source::Tlog(name.to_string()));
     }
 
-    /// A ULog from anywhere on this computer: the bytes are posted, so the
-    /// backend never names a path of its own accord.
+    /// An on-board log from anywhere on this computer.
     pub fn load_file(&mut self, raw: &str) {
         let raw = raw.trim().trim_matches('"');
-        let path = raw.strip_prefix("~/").map_or(raw.to_string(), |r| {
-            format!("{}/{r}", std::env::var("HOME").unwrap_or_default())
-        });
-        let name = std::path::Path::new(&path)
-            .file_name()
-            .map_or(String::new(), |n| n.to_string_lossy().into_owned());
-        let server = self.server.clone();
-        let label = if name.is_empty() {
-            "the selected log".to_string()
-        } else {
-            name.clone()
-        };
-        self.start(&label, move || {
-            let bytes = std::fs::read(&path).map_err(|_| "Could not send that file".to_string())?;
-            let url = format!(
-                "/api/logs/review/upload{}",
-                if name.is_empty() {
-                    String::new()
-                } else {
-                    format!("?name={}", http::encode_component(&name))
-                }
-            );
-            let v = http::post_bytes(&server, &url, &bytes, Duration::from_secs(600))?;
-            if v.get("ok").and_then(Value::as_bool) == Some(false) {
-                return Err(v.get("error").and_then(Value::as_str).unwrap_or("Rejected").to_string());
-            }
-            Ok(v)
-        });
+        self.read(Source::File(crate::ui::filepicker::expand_home(raw)));
+    }
+
+    fn read(&mut self, source: Source) {
+        let (server, from) = (self.server.clone(), source.clone());
+        self.start(&source.label(), move || from.ask(&server, "review", ""));
+        self.source = Some(source);
     }
 
     /// Whether a review is on the page.
@@ -214,11 +324,17 @@ impl Review {
         self.data.is_some()
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
         if let Some(r) = self.load.as_ref().and_then(Pending::take) {
             self.load = None;
             match r {
-                Ok(v) => self.data = Some(ReviewData::from_json(&v)),
+                Ok(v) => {
+                    self.data = Some(ReviewData::from_json(&v));
+                    if let Some(source) = self.source.clone() {
+                        let server = self.server.clone();
+                        self.details_load = Some(Pending::spawn(ctx, move || source.ask(&server, "explore", "")));
+                    }
+                }
                 Err(e) => {
                     self.note = (
                         if e.is_empty() {
@@ -230,6 +346,99 @@ impl Review {
                     );
                 }
             }
+        }
+        if let Some(r) = self.details_load.as_ref().and_then(Pending::take) {
+            self.details_load = None;
+            match r {
+                Ok(v) => {
+                    let details = Details::from_json(&v);
+                    let (server, path) = (self.server.clone(), format!("/api/logs/notes?id={}", details.id));
+                    self.notes_load = Some(Pending::spawn(ctx, move || http::get_json(&server, &path)));
+                    self.details = Some(details);
+                }
+                Err(e) => self.details_error = e,
+            }
+        }
+        if let Some(r) = self.notes_load.as_ref().and_then(Pending::take) {
+            self.notes_load = None;
+            match r {
+                Ok(v) => {
+                    self.notes = signals::notes_from(&v);
+                    self.notes_error.clear();
+                }
+                Err(e) => self.notes_error = e,
+            }
+        }
+        if self.details_load.is_some() || self.notes_load.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn change_notes(&mut self, ctx: &egui::Context, mut change: Value) {
+        let Some(details) = &self.details else {
+            return;
+        };
+        change["id"] = details.id.as_str().into();
+        change["log"] = self.label.as_str().into();
+        let server = self.server.clone();
+        self.notes_load = Some(Pending::spawn(ctx, move || {
+            http::post_json(&server, "/api/logs/notes", &change)
+        }));
+    }
+
+    /// A moment was chosen in a plot: the note there is written next.
+    fn place(&mut self, at: (f64, f64)) {
+        self.placing = false;
+        self.draft = Some(Draft {
+            id: None,
+            from: at.0,
+            to: at.1,
+            text: String::new(),
+        });
+    }
+
+    fn pressed(&mut self, ctx: &egui::Context, act: Pressed) {
+        let find = |id: i64| self.notes.iter().find(|n| n.id == id).cloned();
+        match act {
+            Pressed::Add => self.placing = !self.placing,
+            Pressed::Edit(id) => {
+                self.draft = find(id).map(|n| Draft {
+                    id: Some(n.id),
+                    from: n.from,
+                    to: n.to,
+                    text: n.text,
+                });
+            }
+            Pressed::Remove(id) => self.change_notes(ctx, json!({"remove": id})),
+            Pressed::Compare(id) => {
+                let Some(n) = find(id) else { return };
+                let mut comparing = std::mem::take(&mut self.comparing);
+                if let Some(main) = self.main_log() {
+                    comparing.focus(&main, notes::surroundings(&n));
+                }
+                self.comparing = comparing;
+                self.tab = Tab::Compare;
+            }
+        }
+    }
+
+    fn note_dialog(&mut self, ctx: &egui::Context) {
+        let Some(draft) = self.draft.as_mut() else {
+            return;
+        };
+        match notes::dialog(ctx, draft) {
+            Some(true) => {
+                let d = self.draft.take();
+                if let Some(d) = d {
+                    let mut note = json!({"from": d.from, "to": d.to, "text": d.text.trim()});
+                    if let Some(id) = d.id {
+                        note["id"] = id.into();
+                    }
+                    self.change_notes(ctx, json!({"note": note}));
+                }
+            }
+            Some(false) => self.draft = None,
+            None => {}
         }
     }
 }
@@ -257,7 +466,7 @@ impl AnalysisPage {
         imagery: &Imagery,
     ) {
         let _ = units;
-        self.review.poll();
+        self.review.poll(ui.ctx());
         let loading = self.review.load.is_some();
         if loading {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
@@ -266,136 +475,16 @@ impl AnalysisPage {
             self.set_view(if tlog { View::Tlog } else { View::Tiles });
             return;
         }
-        // the picker card
-        let slot = card::reserve(ui.painter());
-        let top = f.y;
-        let mut inner = Form::new(f.x + 19.0, top + 19.0, f.w - 38.0);
-        let (_, th) = form::head_title(
-            ui,
-            Pos2::new(inner.x, inner.y),
-            if tlog { "Telemetry Review" } else { "Flight Review" },
-        );
-        inner.y += th + 10.0;
-        form::box_note(
-            ui,
-            &mut inner,
-            if tlog {
-                "What Corvus heard over the link, plotted. Lower rate than a ULog and without motor or per-IMU data, but it exists for every session, including the ones where the ULog never came off the aircraft, and it is the only log that can show the radio link itself."
-            } else {
-                "Pick a downloaded ULog, or open one from anywhere on this computer. Corvus reads it locally (nothing leaves this machine) and plots the handful of things that decide whether a flight was healthy."
-            },
-            Tone::Plain,
-        );
-        let mut go: Option<String> = None;
-        let mut file: Option<String> = None;
-        if !tlog {
-            inner.skip(10.0);
-            let saved = self.saved();
-            let choices: Vec<Choice> = if saved.is_empty() {
-                vec![Choice::new("", "No downloaded logs yet")]
-            } else {
-                saved
-                    .iter()
-                    .map(|s| {
-                        let g = |k: &str| s.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-                        Choice::new(
-                            s.get("name").and_then(Value::as_str).unwrap_or(""),
-                            format!(
-                                "{}  \u{b7}  {}  \u{b7}  {}",
-                                s.get("name").and_then(Value::as_str).unwrap_or(""),
-                                model::format_stamp(g("mtime"), false, self.offset),
-                                model::format_size(g("size"))
-                            ),
-                        )
-                    })
-                    .collect()
-            };
-            let usable = !saved.is_empty() && !loading;
-            let b = Button::new("Review", Variant::Primary).icon("activity").enabled(usable);
-            let bw = b.width(ui);
-            let sel = Rect::from_min_size(
-                Pos2::new(inner.x, inner.y),
-                Vec2::new(inner.w - bw - 8.0, form::control_h()),
-            );
-            let current = if saved
-                .iter()
-                .any(|s| s.get("name").and_then(Value::as_str) == Some(self.review.pick.as_str()))
-            {
-                self.review.pick.clone()
-            } else {
-                saved
-                    .first()
-                    .and_then(|s| s.get("name").and_then(Value::as_str))
-                    .unwrap_or("")
-                    .to_string()
-            };
-            if let Some(v) = kit::select(
-                ui,
-                sel,
-                &choices,
-                &current,
-                "",
-                false,
-                "Downloaded ULog to review",
-                "reviewfile",
-            ) {
-                self.review.pick = v;
-            } else if self.review.pick != current {
-                self.review.pick = current.clone();
-            }
-            let bh = b.height();
-            if b.show(
-                ui,
-                Rect::from_min_size(
-                    Pos2::new(sel.right() + 8.0, inner.y + (form::control_h() - bh) / 2.0),
-                    Vec2::new(bw, bh),
-                ),
-                "reviewgo",
-            ) {
-                go = Some(self.review.pick.clone());
-            }
-            inner.y += form::control_h() + 6.0;
-            let browse = Button::new("Open a .ulg from this computer", Variant::Ghost)
-                .icon("folder-open")
-                .small()
-                .enabled(!loading);
-            let bw2 = browse.width(ui);
-            let bh2 = browse.height();
-            if browse.show(
-                ui,
-                Rect::from_min_size(Pos2::new(inner.x, inner.y), Vec2::new(bw2, bh2)),
-                "reviewbrowse",
-            ) {
-                let filter = crate::ui::filepicker::Filter {
-                    name: "ULog",
-                    extensions: &["ulg"],
-                };
-                if let Some(p) = crate::ui::filepicker::pick_file("Open a flight log", Some(filter), None) {
-                    file = Some(p.to_string_lossy().into_owned());
-                }
-            }
-            inner.y += bh2;
-        }
-        inner.skip(10.0);
-        let (note, err) = if loading {
-            (format!("Reading {}\u{2026}", self.review.label), false)
-        } else {
-            self.review.note.clone()
+        // the picker card; the Compare tile's also offers the recordings, as
+        // the comparison itself does
+        let compare = self.view == View::Compare;
+        let title = match (tlog, compare) {
+            (true, _) => "Telemetry Review",
+            (false, true) => "Compare flights",
+            (false, false) => "Flight Review",
         };
-        let color = if err { style::critical() } else { style::text_2() };
-        let g = kit::wrapped_weight(ui, &note, 11.5, Weight::W400, color, inner.w, 1.5);
-        let gh = g.size().y.max(16.0);
-        ui.painter().galley(Pos2::new(inner.x, inner.y), g, color);
-        inner.y += gh;
-        let rect = Rect::from_min_max(Pos2::new(f.x, top), Pos2::new(f.x + f.w, inner.y + 19.0));
-        card::fill(ui.painter(), slot, rect, Look::Page);
-        f.y = rect.bottom() + 12.0;
-
-        if let Some(name) = go.filter(|n| !n.is_empty()) {
-            self.review.load_log(&name);
-        }
-        if let Some(p) = file {
-            self.review.load_file(&p);
+        if !(compare && self.review.data.is_some()) {
+            self.picker_card(ui, f, tlog, compare, title, loading);
         }
         // what was read
         if loading {
@@ -432,11 +521,290 @@ impl AnalysisPage {
             return;
         }
         if self.review.data.is_some() {
-            self.draw_review(ui, f, imagery);
+            self.tabs_row(ui, f);
+            match self.review.tab {
+                Tab::Review => self.draw_review(ui, f, imagery),
+                Tab::Plot => self.draw_plot(ui, f),
+                Tab::Compare => self.draw_compare(ui, f, imagery),
+            }
+            self.review.note_dialog(ui.ctx());
+            self.review.export_dialog(ui.ctx());
         }
     }
 
+    /// The card a log is chosen on.
+    fn picker_card(&mut self, ui: &mut egui::Ui, f: &mut Form, tlog: bool, compare: bool, title: &str, loading: bool) {
+        let slot = card::reserve(ui.painter());
+        let top = f.y;
+        let mut inner = Form::new(f.x + 19.0, top + 19.0, f.w - 38.0);
+        let (_, th) = form::head_title(ui, Pos2::new(inner.x, inner.y), title);
+        inner.y += th + 10.0;
+        // read once; with a log open the room belongs to the log
+        if self.review.data.is_none() {
+            let (short, long) = if tlog {
+                (
+                    "What Corvus heard over the link, plotted.",
+                    "What Corvus heard over the link, plotted. Lower rate than a ULog and without motor or per-IMU data, but it exists for every session, including the ones where the ULog never came off the aircraft, and it is the only log that can show the radio link itself.",
+                )
+            } else if compare {
+                (
+                    "Open the first flight log. The others are added next.",
+                    "Pick a downloaded flight log or a recorded tlog, or open a log from anywhere on this computer. It opens on the Compare tab, where up to three more logs join it.",
+                )
+            } else {
+                (
+                    "Open a flight log. It is read on this computer only.",
+                    "Pick a downloaded flight log (PX4 ULog or ArduPilot DataFlash), or open one from anywhere on this computer. Corvus reads it locally (nothing leaves this machine) and plots the handful of things that decide whether a flight was healthy.",
+                )
+            };
+            // thinner than `form::box_note`: it is only ever one line
+            let g = kit::wrapped_weight(ui, short, 12.0, Weight::W400, style::text_2(), inner.w - 50.0, 1.55);
+            let r = inner.rect(g.size().y + 12.0);
+            card::paint(ui.painter(), r, Look::Tone(Tone::Plain));
+            let at = Pos2::new(r.left() + 15.0 + g.size().x + 14.0, r.center().y);
+            ui.painter().galley(r.min + Vec2::new(15.0, 6.0), g, style::text_2());
+            inner.y = r.bottom();
+            crate::ui::popover::info(ui, at, title, long, "reviewinfo");
+            inner.skip(10.0);
+        }
+        let mut go: Option<String> = None;
+        let mut file: Option<String> = None;
+        if !tlog {
+            let mut saved = self.saved();
+            let recordings = if compare { self.tlogs() } else { Vec::new() };
+            saved.extend(recordings.iter().cloned());
+            let choices: Vec<Choice> = if saved.is_empty() {
+                vec![Choice::new("", "No downloaded logs yet")]
+            } else {
+                saved
+                    .iter()
+                    .map(|s| {
+                        let g = |k: &str| s.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+                        Choice::new(
+                            s.get("name").and_then(Value::as_str).unwrap_or(""),
+                            format!(
+                                "{}  \u{b7}  {}  \u{b7}  {}",
+                                s.get("name").and_then(Value::as_str).unwrap_or(""),
+                                if g("started") != 0.0 {
+                                    model::format_stamp(g("started"), true, self.offset)
+                                } else {
+                                    model::format_stamp(g("mtime"), false, self.offset)
+                                },
+                                model::format_size(g("size"))
+                            ),
+                        )
+                    })
+                    .collect()
+            };
+            let usable = !saved.is_empty() && !loading;
+            let (go_text, go_icon) = if compare {
+                ("Compare", "layers")
+            } else {
+                ("Review", "activity")
+            };
+            let b = Button::new(go_text, Variant::Primary).icon(go_icon).enabled(usable);
+            let bw = b.width(ui);
+            let sel = Rect::from_min_size(
+                Pos2::new(inner.x, inner.y),
+                Vec2::new(inner.w - bw - 8.0, form::control_h()),
+            );
+            let current = if saved
+                .iter()
+                .any(|s| s.get("name").and_then(Value::as_str) == Some(self.review.pick.as_str()))
+            {
+                self.review.pick.clone()
+            } else {
+                saved
+                    .first()
+                    .and_then(|s| s.get("name").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_string()
+            };
+            if let Some(v) = kit::select(
+                ui,
+                sel,
+                &choices,
+                &current,
+                "",
+                false,
+                "Downloaded flight log to review",
+                "reviewfile",
+            ) {
+                self.review.pick = v;
+            } else if self.review.pick != current {
+                self.review.pick = current.clone();
+            }
+            let bh = b.height();
+            if b.show(
+                ui,
+                Rect::from_min_size(
+                    Pos2::new(sel.right() + 8.0, inner.y + (form::control_h() - bh) / 2.0),
+                    Vec2::new(bw, bh),
+                ),
+                "reviewgo",
+            ) {
+                go = Some(self.review.pick.clone());
+            }
+            inner.y += form::control_h() + 6.0;
+            let browse = Button::new("Open a .ulg or .bin from this computer", Variant::Ghost)
+                .icon("folder-open")
+                .small()
+                .enabled(!loading);
+            let bw2 = browse.width(ui);
+            let bh2 = browse.height();
+            if browse.show(
+                ui,
+                Rect::from_min_size(Pos2::new(inner.x, inner.y), Vec2::new(bw2, bh2)),
+                "reviewbrowse",
+            ) {
+                let filter = crate::ui::filepicker::Filter {
+                    name: "Flight log",
+                    extensions: &["ulg", "bin", "ULG", "BIN"],
+                };
+                if let Some(p) = crate::ui::filepicker::pick_file("Open a flight log", Some(filter), None) {
+                    file = Some(p.to_string_lossy().into_owned());
+                }
+            }
+            inner.y += bh2;
+        }
+        let (note, err) = if loading {
+            (format!("Reading {}\u{2026}", self.review.label), false)
+        } else {
+            self.review.note.clone()
+        };
+        if !note.is_empty() {
+            inner.skip(10.0);
+            let color = if err { style::critical() } else { style::text_2() };
+            let g = kit::wrapped_weight(ui, &note, 11.5, Weight::W400, color, inner.w, 1.5);
+            let gh = g.size().y.max(16.0);
+            ui.painter().galley(Pos2::new(inner.x, inner.y), g, color);
+            inner.y += gh;
+        }
+        // the ghost button brings its own padding
+        let pad = if !tlog && note.is_empty() { 8.0 } else { 19.0 };
+        let rect = Rect::from_min_max(Pos2::new(f.x, top), Pos2::new(f.x + f.w, inner.y + pad));
+        card::fill(ui.painter(), slot, rect, Look::Page);
+        f.y = rect.bottom() + 12.0;
+
+        if let Some(name) = go.filter(|n| !n.is_empty()) {
+            let recorded = |s: &Value| s.get("name").and_then(Value::as_str) == Some(name.as_str());
+            if compare && self.tlogs().iter().any(recorded) {
+                self.review.pick = name.clone();
+                self.review.load_tlog(&name);
+            } else {
+                self.review.load_log(&name);
+            }
+        }
+        if let Some(p) = file {
+            self.review.load_file(&p);
+        }
+    }
+
+    /// The switch between the views of the open log.
+    fn tabs_row(&mut self, ui: &mut egui::Ui, f: &mut Form) {
+        let segs = [
+            Segment::new("Review").icon("activity"),
+            Segment::new("Plot").icon("chart-spline"),
+            Segment::new("Compare").icon("layers"),
+        ];
+        let current = match self.review.tab {
+            Tab::Review => 0,
+            Tab::Plot => 1,
+            Tab::Compare => 2,
+        };
+        let opts = segmented::Opts::FILTER;
+        let (strip, pressed) = segmented::show(ui, Pos2::new(f.x, f.y), &segs, current, "reviewtab", opts);
+        if let Some(i) = pressed {
+            self.review.tab = [Tab::Review, Tab::Plot, Tab::Compare][i];
+        }
+        let r = &mut self.review;
+        if report::button(ui, f.x + f.w, strip.center().y) {
+            let compared = r.comparing.ready();
+            r.export = Some(Export::new(
+                !r.notes.is_empty(),
+                !r.plotting.diagrams.is_empty(),
+                compared,
+            ));
+        }
+        f.y = strip.bottom() + 12.0;
+        if !r.exported.0.is_empty() {
+            let tone = if r.exported.1 { Tone::Warn } else { Tone::Plain };
+            form::box_note(ui, f, &r.exported.0, tone);
+            f.y += 12.0;
+        }
+    }
+
+    /// Whether the log's signals are here; says so when they are not.
+    fn details_ready(&self, ui: &mut egui::Ui, f: &mut Form) -> bool {
+        if self.review.details.is_some() {
+            return true;
+        }
+        let (text, tone) = if self.review.details_error.is_empty() {
+            ("Reading what this log holds\u{2026}", Tone::Plain)
+        } else {
+            (self.review.details_error.as_str(), Tone::Warn)
+        };
+        form::box_note(ui, f, text, tone);
+        f.y += 12.0;
+        false
+    }
+
+    fn notes_card(&mut self, ui: &mut egui::Ui, f: &mut Form) {
+        if self.review.details.is_none() {
+            return;
+        }
+        let r = &self.review;
+        if let Some(act) = notes::card(ui, f, &r.notes, r.placing, &r.notes_error) {
+            self.review.pressed(ui.ctx(), act);
+        }
+    }
+
+    fn draw_plot(&mut self, ui: &mut egui::Ui, f: &mut Form) {
+        if !self.details_ready(ui, f) {
+            return;
+        }
+        let r = &mut self.review;
+        let marks = signals::marks(&r.notes);
+        let (mut arm, mut placed) = (false, None);
+        if let (Some(data), Some(details), Some(source)) = (&r.data, &r.details, &r.source) {
+            let placing = r.placing;
+            (arm, placed) = r
+                .plotting
+                .show(ui, f, data, details, &r.server, source, &marks, placing);
+        }
+        if arm {
+            r.placing = !r.placing;
+        }
+        if let Some(at) = placed {
+            r.place(at);
+        }
+        self.notes_card(ui, f);
+    }
+
+    fn draw_compare(&mut self, ui: &mut egui::Ui, f: &mut Form, imagery: &Imagery) {
+        if !self.details_ready(ui, f) {
+            return;
+        }
+        let names = |list: Vec<Value>| -> Vec<String> {
+            let name = |v: &Value| v.get("name").and_then(Value::as_str).map(String::from);
+            list.iter().filter_map(name).collect()
+        };
+        let (saved, tlogs) = (names(self.saved()), names(self.tlogs()));
+        let r = &mut self.review;
+        let mut comparing = std::mem::take(&mut r.comparing);
+        if let (Some(main), Some(source)) = (r.main_log(), &r.source) {
+            comparing.show(ui, f, main, source, &r.server, &saved, &tlogs, imagery);
+        }
+        r.comparing = comparing;
+    }
+
     fn draw_review(&mut self, ui: &mut egui::Ui, f: &mut Form, imagery: &Imagery) {
+        let marks = signals::marks(&self.review.notes);
+        let notable = self.review.details.is_some();
+        let placing = self.review.placing;
+        let mut note_press = None;
+        let mut placed: Option<(f64, f64)> = None;
+        let mut arm = false;
         let Some(data) = self.review.data.as_mut() else {
             return;
         };
@@ -652,6 +1020,9 @@ impl AnalysisPage {
         card::fill(ui.painter(), slot, rect, Look::Page);
         f.y = rect.bottom() + 12.0;
 
+        if notable {
+            note_press = notes::card(ui, f, &self.review.notes, placing, &self.review.notes_error);
+        }
         // the plots, group by group
         let vh = ui.ctx().content_rect().height();
         let mut seen: Vec<usize> = Vec::new();
@@ -682,13 +1053,39 @@ impl AnalysisPage {
                 .collect();
             for i in idxs {
                 seen.push(i);
-                plot_card(ui, f, data, i, vh, &self.review.server, imagery);
+                let did = plot_card(
+                    ui,
+                    f,
+                    data,
+                    i,
+                    vh,
+                    &self.review.server,
+                    imagery,
+                    &marks,
+                    placing,
+                    notable,
+                );
+                arm |= did.0;
+                placed = placed.or(did.1);
             }
         }
         // a plot in no group is still drawn
         for i in 0..data.plots.len() {
             if !seen.contains(&i) {
-                plot_card(ui, f, data, i, vh, &self.review.server, imagery);
+                let did = plot_card(
+                    ui,
+                    f,
+                    data,
+                    i,
+                    vh,
+                    &self.review.server,
+                    imagery,
+                    &marks,
+                    placing,
+                    notable,
+                );
+                arm |= did.0;
+                placed = placed.or(did.1);
             }
         }
         // the aircraft's own messages
@@ -699,6 +1096,15 @@ impl AnalysisPage {
             if !self.review.open.remove(&i) {
                 self.review.open.insert(i);
             }
+        }
+        if let Some(act) = note_press {
+            self.review.pressed(ui.ctx(), act);
+        }
+        if arm {
+            self.review.placing = !placing;
+        }
+        if let Some(at) = placed {
+            self.review.place(at);
         }
         if toggle_notes {
             self.review.notes_open = !self.review.notes_open;
@@ -799,7 +1205,10 @@ fn finding_row(ui: &mut egui::Ui, f: &mut Form, fnd: &Value, open: bool) -> bool
 }
 
 /// One plot in its card. A track with an origin also has the Chart /
-/// Satellite switch in the head (`appendPlot`, `trackMapView`).
+/// Satellite switch in the head (`appendPlot`, `trackMapView`), a time plot
+/// the button that sets a note. Returns whether that was pressed, and the
+/// moment chosen.
+#[allow(clippy::too_many_arguments)]
 fn plot_card(
     ui: &mut egui::Ui,
     f: &mut Form,
@@ -808,47 +1217,26 @@ fn plot_card(
     vh: f32,
     server: &crate::net::http::Server,
     imagery: &Imagery,
-) {
+    marks: &[Mark],
+    placing: bool,
+    notable: bool,
+) -> (bool, Option<(f64, f64)>) {
+    let mut did = (false, None);
     let p = data.plots[i].clone();
     let slot = card::reserve(ui.painter());
     let top = f.y;
     let mut inner = Form::new(f.x + 19.0, top + 19.0, f.w - 38.0);
     let mappable = trackmap::mappable(&p);
     if mappable {
-        let segs = [
-            Segment::new("Chart").icon("chart-spline"),
-            Segment::new("Satellite").icon("satellite"),
-        ];
-        let seg_w = segmented::width(ui, &segs, &segmented::Opts::FILTER);
-        let title = style::galley(ui, &p.title.to_uppercase(), 13.0, Weight::W600, style::text_2(), 0.6);
-        let (tw, th) = (title.size().x, title.size().y + 9.0);
-        let seg_h = 3.0 * 2.0 + 2.0 + 5.0 * 2.0 + 11.0 * 1.21;
-        let wraps = tw + 12.0 + seg_w > inner.w;
-        let row_h = if wraps { th } else { th.max(seg_h) };
-        form::head_title(ui, Pos2::new(inner.x, inner.y + (row_h - th) / 2.0), &p.title);
-        let (seg_at, used) = if wraps {
-            (Pos2::new(inner.x, inner.y + th + 12.0), th + 12.0 + seg_h)
-        } else {
-            (
-                Pos2::new(inner.x + inner.w - seg_w, inner.y + (row_h - seg_h) / 2.0),
-                row_h,
-            )
-        };
         let view = &mut data.views[i];
-        let (_, pressed) = segmented::show(
-            ui,
-            seg_at,
-            &segs,
-            usize::from(view.satellite),
-            &format!("trackview{i}"),
-            segmented::Opts::FILTER,
-        );
-        if let Some(n) = pressed {
-            view.satellite = n == 1;
+        if let Some(on) = tracks::head(ui, &mut inner, &p.title, view.satellite, &format!("trackview{i}")) {
+            view.satellite = on;
         }
-        inner.y += used + 8.0;
     } else {
         let (_, th) = form::head_title(ui, Pos2::new(inner.x, inner.y), &p.title);
+        if notable && p.is_time() {
+            did.0 = notes::plot_button(ui, inner.x + inner.w, inner.y + th / 2.0 - 4.0, placing, i);
+        }
         inner.y += th + 8.0;
     }
     let h = if p.equal { 460.0f32.min(vh * 0.7) } else { 268.0 };
@@ -863,33 +1251,17 @@ fn plot_card(
             map.show(ui, rect, i);
         }
         inner.y += h;
-        let key = map.key();
-        if !key.is_empty() {
-            inner.skip(8.0);
-            let (mut kx, mut ky) = (inner.x, inner.y);
-            let mut line_h = 0.0f32;
-            for (slot, name) in key {
-                let g = style::galley(ui, name, 11.0, Weight::W400, style::text_2(), 0.0);
-                let w = 8.0 + 5.0 + g.size().x;
-                if kx > inner.x && kx + w > inner.x + inner.w {
-                    kx = inner.x;
-                    ky += line_h + 4.0;
-                }
-                line_h = g.size().y;
-                ui.painter().rect_filled(
-                    Rect::from_min_size(Pos2::new(kx, ky + (line_h - 8.0) / 2.0), Vec2::splat(8.0)),
-                    2,
-                    plot::series_color(slot),
-                );
-                ui.painter().galley(Pos2::new(kx + 13.0, ky), g, style::text_2());
-                kx += w + 14.0;
-            }
-            inner.y = ky + line_h;
-        }
+        tracks::key(ui, &mut inner, &map.key(), false);
     } else {
         if ui.is_rect_visible(rect) {
             let bands = if p.is_time() { data.bands.clone() } else { Vec::new() };
-            plot::show(ui, rect, &p, &bands, &mut data.states[i], i);
+            let time = p.is_time();
+            let extras = Extras {
+                marks: if time { marks } else { &[] },
+                placing: placing && time,
+                ..Extras::default()
+            };
+            did.1 = plot::show(ui, rect, &p, &bands, &mut data.states[i], i, &extras).placed;
         }
         inner.y += h;
     }
@@ -900,6 +1272,18 @@ fn plot_card(
     let r = Rect::from_min_max(Pos2::new(f.x, top), Pos2::new(f.x + f.w, inner.y + 19.0));
     card::fill(ui.painter(), slot, r, Look::Page);
     f.y = r.bottom() + 12.0;
+    did
+}
+
+/// The colour of a message's severity.
+pub fn message_color(level: &str) -> egui::Color32 {
+    match level {
+        "warning" => style::warning(),
+        "critical" | "error" | "emergency" | "alert" => style::critical(),
+        "info" => style::nav(),
+        "notice" => style::healthy(),
+        _ => style::text_3(),
+    }
 }
 
 /// The aircraft's own commentary with a severity filter.
@@ -956,13 +1340,7 @@ fn messages_card(ui: &mut egui::Ui, f: &mut Form, messages: &[Value], filter: &s
             let mut y = top + 3.0;
             for m in &shown {
                 let level = m.get("level").and_then(Value::as_str).unwrap_or("info");
-                let lc = match level {
-                    "warning" => style::warning(),
-                    "critical" | "error" | "emergency" | "alert" => style::critical(),
-                    "info" => style::nav(),
-                    "notice" => style::healthy(),
-                    _ => style::text_3(),
-                };
+                let lc = message_color(level);
                 let mut x = left + 5.0;
                 if let Some(t) = m.get("t").and_then(Value::as_f64) {
                     let g = style::galley_mono(ui, &model::clock_text(t), 9.5, style::text_3());

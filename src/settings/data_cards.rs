@@ -160,6 +160,21 @@ impl SettingsPage {
             if let Some(id) = picked {
                 self.write(ui.ctx(), json!({ "review": { "sensitivity": id } }), true);
             }
+            let on = model::pdf_version_of(&self.cfg);
+            let mut stamp = None;
+            form::card(ui, f, "PDF report", |ui, f| {
+                stamp = form::switch(
+                    ui,
+                    f,
+                    "pdfversion",
+                    "Version number in the footer",
+                    "The Corvus GCS version that made the report, at the foot of every page.",
+                    on,
+                );
+            });
+            if let Some(v) = stamp {
+                self.write(ui.ctx(), json!({ "review": { "pdf_version": v } }), true);
+            }
         });
         form::section(ui, f, "Export and import", |ui, f| {
             let mut hit = None;

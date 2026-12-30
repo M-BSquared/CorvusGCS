@@ -606,12 +606,17 @@ const SENSITIVITIES: [&str; 3] = ["relaxed", "normal", "strict"];
 
 fn coerce_review(raw: &Value) -> Option<Map> {
     let raw = raw.as_object()?;
-    let v = raw.get("sensitivity")?.as_str()?.trim().to_lowercase();
-    SENSITIVITIES.contains(&v.as_str()).then(|| {
-        let mut m = Map::new();
-        m.insert("sensitivity".into(), v.into());
-        m
-    })
+    let mut m = Map::new();
+    if let Some(v) = raw.get("sensitivity").and_then(Value::as_str) {
+        let v = v.trim().to_lowercase();
+        if SENSITIVITIES.contains(&v.as_str()) {
+            m.insert("sensitivity".into(), v.into());
+        }
+    }
+    if let Some(v) = raw.get("pdf_version").and_then(Value::as_bool) {
+        m.insert("pdf_version".into(), v.into());
+    }
+    nonempty(m)
 }
 
 fn coerce_block(key: &str, raw: &Value, coercers: &Coercers) -> Option<Map> {
