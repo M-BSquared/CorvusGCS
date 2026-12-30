@@ -7,8 +7,6 @@
 use std::io;
 use std::os::unix::io::RawFd;
 
-use crate::link::transport::wait_writable;
-
 fn check(rc: libc::c_int) -> io::Result<libc::c_int> {
     if rc < 0 {
         Err(io::Error::last_os_error())
@@ -216,26 +214,20 @@ pub fn flush_input(fd: RawFd) {
     }
 }
 
-/// pyserial's blocking `write`: all of it, waiting whenever the driver's
-/// buffer is full.
-pub fn write_all(fd: RawFd, mut buf: &[u8]) -> io::Result<usize> {
-    let total = buf.len();
-    while !buf.is_empty() {
-        let rc = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            match err.kind() {
-                io::ErrorKind::Interrupted => continue,
-                io::ErrorKind::WouldBlock => {
-                    wait_writable(fd, -1.0);
-                    continue;
-                }
-                _ => return Err(err),
-            }
-        }
-        buf = &buf[rc as usize..];
+/// Drops what the driver holds and has not sent.
+pub fn flush_output(fd: RawFd) {
+    // SAFETY: a descriptor the caller holds open.
+    unsafe {
+        libc::tcflush(fd, libc::TCOFLUSH);
     }
-    Ok(total)
+}
+
+/// Gives back the lock of `lock_exclusive`.
+pub fn unlock(fd: RawFd) {
+    // SAFETY: a descriptor the caller holds open.
+    unsafe {
+        libc::flock(fd, libc::LOCK_UN);
+    }
 }
 
 pub fn set_rtscts(fd: RawFd, enable: bool) -> io::Result<()> {
