@@ -6,9 +6,11 @@
 //! thread belongs to [`service::LogService`] and is joined in `stop`.
 
 pub mod dataflash;
+pub mod explore;
 pub mod flight_review;
 pub mod link;
 pub mod localtime;
+pub mod notes;
 pub mod pytext;
 mod routes;
 pub mod service;

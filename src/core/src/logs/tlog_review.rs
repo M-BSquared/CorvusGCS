@@ -17,7 +17,7 @@ use super::flight_review::{
 };
 use crate::dialect::{dialect_for_id, Stack};
 use crate::json::num;
-use crate::link::plain::frame::{Event, Parser};
+use crate::link::plain::frame::{Event, Frame, Parser};
 use crate::link::plain::{Message, Value as Mv};
 use crate::protocol::common::{py_max, py_min, py_sum};
 
@@ -424,11 +424,69 @@ fn dominant_system(blob: &[u8], start: usize) -> (Option<u8>, i64) {
     (first_max(&ids), frames)
 }
 
+/// Seconds since the start of a recording from the vehicle's boot clock, kept
+/// running over a reboot.
+#[derive(Default)]
+struct BootClock {
+    epoch: Option<f64>,
+    last_boot: Option<f64>,
+    now: Option<f64>,
+}
+
+impl BootClock {
+    /// Takes a boot time. Returns the moment before a reboot it reveals.
+    fn step(&mut self, boot: f64) -> Option<f64> {
+        let mut reboot = None;
+        if self.epoch.is_none() {
+            self.epoch = Some(boot);
+        } else if self.last_boot.is_some_and(|l| boot < l - REBOOT_GAP_S) {
+            let at = self.now.unwrap_or(0.0);
+            self.epoch = Some(boot - at);
+            reboot = Some(at);
+        }
+        self.last_boot = Some(boot);
+        self.now = Some(py_max(0.0, boot - self.epoch.unwrap_or(boot)));
+        reboot
+    }
+}
+
+/// Every frame of the vehicle a recording is about, at its time on the
+/// review's axis; 0 before the vehicle first told its clock.
+pub fn each_frame(blob: &[u8], mut on: impl FnMut(f64, &Frame, &Message)) -> Result<(), TlogError> {
+    if blob.len() > MAX_TLOG_BYTES {
+        return Err(TlogError("that recording is too large to review".into()));
+    }
+    let (_, start) = parse_header(blob);
+    let (system, _) = dominant_system(blob, start.min(blob.len()));
+    let mut clock = BootClock::default();
+    let mut parser = Parser::new();
+    for chunk in blob[start.min(blob.len())..].chunks(CHUNK_BYTES) {
+        for event in parser.feed(chunk) {
+            let Event::Frame(frame) = event else {
+                continue;
+            };
+            if system.is_some_and(|s| frame.sysid != s) {
+                continue;
+            }
+            let Ok(message) = frame.message() else {
+                continue;
+            };
+            let msg = Msg {
+                m: &message,
+                system: frame.sysid,
+            };
+            if let Some(boot) = clock_of(&msg) {
+                clock.step(boot);
+            }
+            on(clock.now.unwrap_or(0.0), &frame, &message);
+        }
+    }
+    Ok(())
+}
+
 fn walk(blob: &[u8], start: usize, system: Option<u8>) -> Recording {
     let mut rec = Recording::default();
-    let mut epoch: Option<f64> = None;
-    let mut clock: Option<f64> = None;
-    let mut last_boot: Option<f64> = None;
+    let mut clock = BootClock::default();
     let mut mode_name_now: Option<String> = None;
     let mut mode_start = 0.0f64;
     let mut armed_since: Option<f64> = None;
@@ -458,20 +516,14 @@ fn walk(blob: &[u8], start: usize, system: Option<u8>) -> Recording {
             rec.count_type(kind);
 
             if let Some(boot) = clock_of(&msg) {
-                if epoch.is_none() {
-                    epoch = Some(boot);
-                } else if last_boot.is_some_and(|l| boot < l - REBOOT_GAP_S) {
-                    epoch = Some(boot - clock.filter(|c| *c != 0.0).unwrap_or(0.0));
-                    let at = clock.filter(|c| *c != 0.0).unwrap_or(0.0);
+                let previous = clock.now;
+                if let Some(at) = clock.step(boot) {
                     rec.reboots.push(at);
                     if armed_since.is_some() {
                         rec.armed_reboots.push(at);
                     }
                 }
-                last_boot = Some(boot);
-                let previous = clock;
-                let now = py_max(0.0, boot - epoch.unwrap_or(boot));
-                clock = Some(now);
+                let now = clock.now.unwrap_or(0.0);
                 if let Some(p) = previous {
                     if now > p {
                         note_interval(&mut rec, p, now - p);
@@ -479,7 +531,7 @@ fn walk(blob: &[u8], start: usize, system: Option<u8>) -> Recording {
                 }
                 rec.duration = py_max(rec.duration, now);
             }
-            let Some(now) = clock else {
+            let Some(now) = clock.now else {
                 if kind == "STATUSTEXT" {
                     let m = statustext(&msg, 0.0);
                     rec.messages.push(m);
