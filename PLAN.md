@@ -199,9 +199,12 @@ CI has no Python job left (`rust-gui`, `rust-windows`, the three bundle jobs,
   ArduPilot), whether PX4's orbit counts its turns, the ring route that stands in for an orbit on
   ArduPilot, and DO_GIMBAL_MANAGER_PITCHYAW, which PX4 may refuse from a station that did not take
   control of the gimbal (DO_GIMBAL_MANAGER_CONFIGURE is not on the command list).
-* P2 See the MCP card and the permissions dialog of Settings on screen, and AI Chat with a real
-  model. Seen: the chat with a scripted model, its question dialog, the drawings on both maps. Drawings show on the Home map only, not
+* P2 See AI Chat with a real model. Seen: the MCP card, the permissions dialog, the chat with a
+  scripted model, its question dialog, the drawings on both maps. Drawings show on the Home map only, not
   in the planner, and end with the program.
+* P2 The tools of `mcp/bench.rs` and `mcp/station.rs` are held to scripted vehicles. **Verify** on
+  real equipment: calibration, autotune and the shell on PX4 1.16 to 1.18, calibration, autotune and
+  the motor test on ArduPilot, a command over SSH, a SiK radio and an RTK receiver.
 * P3 Give the plugin crates a `plugin.json` and replace the table in
   `registry.rs` by `include_str!`.
 * P1 Plugin repositories (src/README.md, "Plugins as libraries"): see one through. No plugin has

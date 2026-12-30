@@ -30,7 +30,7 @@ pub const CONTROL_MAX_S: f64 = 5.0;
 
 /// The permissions added after the Python program's catalog was frozen. The
 /// fixtures hold the first ten and nothing else, so tests compare those.
-pub const EXTENSIONS: [&str; 11] = [
+pub const EXTENSIONS: [&str; 18] = [
     "tak_read",
     "tak_send",
     "tak_setup",
@@ -42,6 +42,13 @@ pub const EXTENSIONS: [&str; 11] = [
     "logs",
     "logs_write",
     "logs_download",
+    "settings_read",
+    "settings",
+    "maps",
+    "connections",
+    "setup",
+    "motors",
+    "shell",
 ];
 
 /// The switches that are not a permission, with what they are when the file
@@ -55,7 +62,7 @@ const SWITCHES: [(&str, bool); 4] = [
     ("assistant_ask", true),
 ];
 
-pub const PERMISSIONS: [Permission; 21] = [
+pub const PERMISSIONS: [Permission; 28] = [
     Permission {
         id: "telemetry",
         label: "Read telemetry and status",
@@ -240,6 +247,69 @@ pub const PERMISSIONS: [Permission; 21] = [
         id: "logs_download",
         label: "Download logs from the vehicle",
         hint: "List the logs on the vehicle and download them to this computer. It cannot erase them.",
+        writes: true,
+        asks: true,
+        default_on: false,
+        default_confirm: true,
+    },
+    Permission {
+        id: "settings_read",
+        label: "Read settings and connections",
+        hint: "The settings of Corvus, the links, forwarding, cameras, offline maps and the names of the saved SSH connections. Passwords, keys and these permissions are never shown.",
+        writes: false,
+        asks: false,
+        default_on: true,
+        default_confirm: false,
+    },
+    Permission {
+        id: "settings",
+        label: "Change settings and cameras",
+        hint: "Change the settings of Corvus one at a time, and add, change or remove cameras. Passwords, keys, folders and these permissions stay out of reach.",
+        writes: false,
+        asks: true,
+        default_on: true,
+        default_confirm: true,
+    },
+    Permission {
+        id: "maps",
+        label: "Offline maps",
+        hint: "Download map areas to this computer, rename them, cancel a download and delete areas.",
+        writes: false,
+        asks: true,
+        default_on: true,
+        default_confirm: true,
+    },
+    Permission {
+        id: "connections",
+        label: "Links and forwarding",
+        hint: "Open and close links, choose the vehicle you fly, and pass the telemetry on to other programs. With commands allowed there, those programs can fly the vehicle.",
+        writes: true,
+        asks: true,
+        default_on: false,
+        default_confirm: true,
+    },
+    Permission {
+        id: "setup",
+        label: "Set up the vehicle",
+        hint: "Calibrate sensors, start the autotune, assign motors to outputs, restart the autopilot, and change RTK, Remote ID and telemetry radios.",
+        writes: true,
+        asks: true,
+        default_on: false,
+        default_confirm: true,
+    },
+    Permission {
+        id: "motors",
+        label: "Motor test",
+        hint: "Spin one motor at a time while the vehicle is disarmed. Take the propellers off first.",
+        writes: true,
+        asks: true,
+        default_on: false,
+        default_confirm: true,
+    },
+    Permission {
+        id: "shell",
+        label: "SSH and PX4 shell",
+        hint: "Run commands on a companion computer over a saved SSH connection, restart it or shut it down, and run commands in the PX4 shell while disarmed. A command can do anything there, past every other permission.",
         writes: true,
         asks: true,
         default_on: false,

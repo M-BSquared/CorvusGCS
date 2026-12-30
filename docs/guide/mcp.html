@@ -224,7 +224,7 @@
   <thead><tr><th>Switch</th><th>Tools</th></tr></thead>
   <tbody>
     <tr><td>Read telemetry and status</td><td><code>get_telemetry</code> (short, by group, or watched for up to 20 seconds), <code>get_vehicle_state</code> (everything), <code>list_vehicles</code>, <code>get_capabilities</code>, <code>list_flight_modes</code>, <code>download_mission</code>, <code>get_geofence</code>, <code>list_saved_missions</code>, <code>get_saved_mission</code>, <code>wait_for</code> (until it is airborne, has arrived, has landed and so on, at most 30 seconds per call), <code>resolve_place</code>, <code>measure</code>, <code>plan_pattern</code> (a preview on the map, nothing is sent)</td></tr>
-    <tr><td>Read parameters</td><td><code>list_parameters</code>, <code>get_parameters</code>, <code>download_parameters</code></td></tr>
+    <tr><td>Read parameters</td><td><code>list_parameters</code>, <code>get_parameters</code>, <code>download_parameters</code>, <code>get_setup_page</code> (a setup page with its parameters and what their values mean)</td></tr>
     <tr><td>Change parameters</td><td><code>set_parameter</code>, only for names the connected firmware reported</td></tr>
     <tr><td>Missions</td><td><code>upload_mission_plan</code> (the plan in the mission planner), <code>upload_mission</code>, <code>start_mission</code>, <code>clear_mission</code>, <code>resume_mission</code>, <code>set_mission_item</code>, <code>save_mission</code>, <code>fly_pattern</code> (grid, spiral, circle or line). Starting a mission arms the vehicle.</td></tr>
     <tr><td>Arm and disarm</td><td><code>arm</code>, <code>disarm</code></td></tr>
@@ -236,6 +236,13 @@
     <tr><td>Read and show flight logs</td><td><code>list_flight_logs</code>, <code>summarize_flight_logs</code>, <code>review_flight_log</code>, <code>list_log_signals</code>, <code>read_log_signals</code>, <code>read_log_messages</code>, <code>read_log_parameters</code>, <code>compare_flight_logs</code>, <code>find_crash_cause</code>, <code>show_flight_logs</code>, <code>list_plot_templates</code>. On from the start. The logs hold where you flew.</td></tr>
     <tr><td>Log templates and notes</td><td><code>save_plot_template</code>, <code>delete_plot_template</code>, <code>add_log_note</code>, <code>remove_log_note</code>. On from the start, and it asks you first. The logs themselves are never changed.</td></tr>
     <tr><td>Download logs from the vehicle</td><td><code>list_vehicle_logs</code>, <code>download_vehicle_logs</code>. No tool can erase a log.</td></tr>
+    <tr><td>Read settings and connections</td><td><code>list_settings</code>, <code>list_connections</code>, <code>list_offline_maps</code>. On from the start. Passwords, keys and these switches are never shown.</td></tr>
+    <tr><td>Change settings and cameras</td><td><code>change_setting</code>, <code>edit_camera</code>. On from the start, and it asks you first.</td></tr>
+    <tr><td>Offline maps</td><td><code>download_offline_map</code>, <code>edit_offline_map</code> (rename, cancel, delete). On from the start, and it asks you first.</td></tr>
+    <tr><td>Links and forwarding</td><td><code>connect_vehicle</code>, <code>disconnect_vehicle</code>, <code>select_vehicle</code>, <code>set_forwarding</code>. Forwarding with commands allowed lets other programs fly the vehicle.</td></tr>
+    <tr><td>Set up the vehicle</td><td><code>calibrate</code>, <code>set_autotune</code>, <code>assign_motor</code>, <code>reboot_vehicle</code>, <code>set_rtk</code>, <code>set_remote_id</code>, <code>configure_radio</code></td></tr>
+    <tr><td>Motor test</td><td><code>test_motor</code>, one motor, disarmed, for at most 10 seconds. Take the propellers off first.</td></tr>
+    <tr><td>SSH and PX4 shell</td><td><code>run_companion_command</code>, <code>run_vehicle_shell</code>. A command can do anything there, past every other switch.</td></tr>
     <tr><td>Change the geofence</td><td><code>set_geofence</code>, <code>clear_geofence</code></td></tr>
     <tr><td>Camera and gimbal</td><td><code>look_at</code>, <code>stop_looking</code>, <code>point_gimbal</code>, <code>take_photo</code>, <code>set_photo_distance</code>. What the autopilot does not know is refused with the reason.</td></tr>
     <tr><td>Direct control</td><td><code>manual_control</code>, <code>set_velocity</code>, <code>stop_control</code></td></tr>
@@ -263,7 +270,8 @@
 <p>
   Every switch that changes something has <strong>Ask me first</strong> below
   it. It starts on for parameters, missions, arming, flight commands, direct
-  control, the geofence, the camera and other commands. With it on, a call from the client opens a
+  control, the geofence, the camera, settings, offline maps, links, the setup of
+  the vehicle, the motor test, the shells and other commands. With it on, a call from the client opens a
   dialog in Corvus with the client's name and what it wants to do, and nothing
   is sent until you press <strong>Allow</strong>. <strong>Refuse</strong>, or
   45 seconds without an answer, tells the client no. A call that needs your
@@ -360,6 +368,31 @@
   another log for the client and puts a line on the notification board instead.
 </p>
 
+<h2 id="settings-setup">Settings and setup</h2>
+<p>
+  The client can also change Corvus itself and help you set up a vehicle. You
+  can say, for example:
+</p>
+<ul>
+  <li>"Show speeds in km/h and use the dark blue theme." The question says what changes from what to what, and the window follows at once.</li>
+  <li>"Download the map five kilometres around me for tomorrow." The question says how many tiles that is.</li>
+  <li>"Calibrate the compass with me." It starts the calibration, reads what the autopilot says and tells you how to turn the vehicle.</li>
+  <li>"Which motor is number 3?" It spins that motor after you allowed it. Take the propellers off first.</li>
+  <li>"Look at why the camera program on the Pi does not start." It runs commands over a connection saved in the SSH tab. You see each command whole before it runs.</li>
+</ul>
+<p>
+  <strong>Stop</strong> on the map also stops a motor test and cancels a
+  calibration the client started. The PX4 shell and the motor test are refused
+  while the vehicle is armed. A command on a companion computer that already
+  runs is not ended by Stop.
+</p>
+<p>
+  Some things stay yours alone, whatever you allow: passwords, API keys and
+  tokens, these switches, the folders, firmware, installing plugins, and the
+  calibration of the ESCs and of the radio control. If a password is saved for
+  an RTK caster, the client cannot change the address it is sent to.
+</p>
+
 <h2 id="planner">Planning missions</h2>
 <p>
   <code>plan_mission</code> puts a route into the <a href="mission.html">mission planner</a>:
@@ -410,7 +443,9 @@
 </table>
 </div>
 <p>
-  When Corvus asks you about a plugin's tool, the question shows what it is called with.
+  AI Chat takes at most 128 tools at once. If the plugins bring more than fit,
+  it goes without a few rare ones, such as the radio settings. When Corvus asks
+  you about a plugin's tool, the question shows what it is called with.
   A plugin's tools run in the
   Corvus window, so they exist only while one is open. How to write one is in
   <a href="plugins.html#mcp">Tools for an AI client</a>.
@@ -454,6 +489,7 @@
     <li><a href="#drawings">Drawings</a></li>
     <li><a href="#telemetry">Asking for telemetry</a></li>
     <li><a href="#logs">Asking about flight logs</a></li>
+    <li><a href="#settings-setup">Settings and setup</a></li>
     <li><a href="#planner">Planning missions</a></li>
     <li><a href="#showing">Showing places and pages</a></li>
     <li><a href="#plugins">Plugin tools</a></li>

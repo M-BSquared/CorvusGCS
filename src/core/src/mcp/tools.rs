@@ -300,6 +300,8 @@ fn build() -> Vec<Tool> {
     .chain(super::more::tools())
     .chain(super::simple::tools())
     .chain(super::logs::tools())
+    .chain(super::station::tools())
+    .chain(super::bench::tools())
     .collect()
 }
 
@@ -452,6 +454,8 @@ pub fn is_extension(name: &str) -> bool {
     super::more::NAMES.contains(&name)
         || super::simple::NAMES.contains(&name)
         || super::logs::NAMES.contains(&name)
+        || super::station::NAMES.contains(&name)
+        || super::bench::NAMES.contains(&name)
         || name.starts_with("tak_")
 }
 

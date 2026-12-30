@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
@@ -183,6 +184,7 @@ impl Module for VehicleModule {
         reg.post("/api/mavlink/rtl", api_mavlink_rtl);
         reg.post("/api/mavlink/reboot", api_mavlink_reboot);
         reg.post("/api/mavlink/shell/send", api_mavlink_shell_send);
+        reg.post("/api/mavlink/shell/run", api_mavlink_shell_run);
         reg.post("/api/mavlink/shell/close", api_mavlink_shell_close);
         reg.post("/api/mavlink/manual", api_mavlink_manual);
         reg.post("/api/mavlink/sethome", api_mavlink_sethome);
@@ -1126,6 +1128,43 @@ fn api_mavlink_shell_send(core: &Core, req: &Request) -> Response {
         error
     };
     Response::not_ok(if error.contains("not connected") { 503 } else { 409 }, &error)
+}
+
+/// The longest line [`api_mavlink_shell_run`] takes: it has to stand whole in a question.
+pub const SHELL_LINE_MAX: usize = 200;
+const SHELL_RUN_LIMIT: Duration = Duration::from_secs(15);
+
+/// Runs one line and answers with what it printed. Refused unless the vehicle is
+/// known to be disarmed, since a shell gets past every other check.
+fn api_mavlink_shell_run(core: &Core, req: &Request) -> Response {
+    let line = req
+        .payload()
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if line.is_empty() || line.len() > SHELL_LINE_MAX || !line.chars().all(|c| (' '..='~').contains(&c)) {
+        return Response::not_ok(
+            400,
+            &format!("command must be one line of at most {SHELL_LINE_MAX} plain ASCII characters"),
+        );
+    }
+    let Some(svc) = service(core) else {
+        return unavailable("not connected");
+    };
+    let h = svc.active();
+    if h.store.get("connected") != Some(json!(true)) {
+        return unavailable("not connected");
+    }
+    if h.store.get("armed") != Some(json!(false)) {
+        return Response::not_ok(409, "The shell is closed to commands while the vehicle is armed.");
+    }
+    match h.bridge.shell_run(line, SHELL_RUN_LIMIT, &|| core.is_stopping()) {
+        Ok(out) => Response::json(json!({
+            "ok": true, "output": out.output(), "complete": out.complete(), "cut": out.cut(),
+        })),
+        Err(why) => Response::not_ok(409, &why),
+    }
 }
 
 fn api_mavlink_shell_close(core: &Core, _req: &Request) -> Response {

@@ -165,6 +165,8 @@ struct Shared {
     questions: Vec<Question>,
     closed: Vec<String>,
     notes: Vec<(String, String)>,
+    /// A client changed a setting.
+    settings: bool,
 }
 
 /// The MCP half of the window.
@@ -226,6 +228,7 @@ fn take_event(shared: &Mutex<Shared>, e: &Value) {
                 g.notes.push(("warning".into(), text.to_string()));
             }
         }
+        Some("settings") => g.settings = true,
         // What the client itself has to tell the operator.
         Some("say") => {
             let text = e.get("text").and_then(Value::as_str).unwrap_or("");
@@ -311,6 +314,11 @@ impl Mcp {
             };
             let _ = http::post_json(&server, "/api/mcp/result", &body);
         });
+    }
+
+    /// Whether a client changed a setting since this was last asked.
+    pub fn take_settings_changed(&self) -> bool {
+        self.shared.lock().is_ok_and(|mut g| std::mem::take(&mut g.settings))
     }
 
     /// What the server refused, for the board.

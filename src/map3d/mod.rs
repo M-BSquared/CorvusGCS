@@ -385,6 +385,16 @@ impl Map3d {
         m
     }
 
+    /// Reads the saved choices again, after something else changed them.
+    pub fn reread_settings(&mut self) {
+        self.user_set_choice = false;
+        self.user_set_full = false;
+        self.user_set_trees = false;
+        self.user_set_flight = false;
+        let s = self.server.clone();
+        self.saved = Some(Pending::spawn(&self.ctx, move || http::get_json(&s, "/api/config")));
+    }
+
     /// A second view of the map `main` shows, reading the world from its
     /// caches. It starts no fetching of its own and asks for no settings:
     /// those are `main`'s.

@@ -358,6 +358,18 @@ pub(super) fn api_calibrate(core: &Core, req: &Request) -> Response {
     Response::not_ok(status_of(&error), &error)
 }
 
+/// What runs and what was said about it, for a client that has no console.
+pub(super) fn api_calibrate_status(core: &Core, _req: &Request) -> Response {
+    let Some(h) = active(core) else {
+        return Response::json(json!({"connected": false, "calibration": "", "messages": []}));
+    };
+    let (sensor, messages) = h.bridge.calibration_status();
+    Response::json(json!({
+        "connected": h.store.get("connected") == Some(json!(true)),
+        "calibration": sensor, "messages": messages,
+    }))
+}
+
 pub(super) fn api_calibrate_position(core: &Core, req: &Request) -> Response {
     let position = match req.payload().get("position") {
         Some(Value::String(s)) => s.trim().to_lowercase(),

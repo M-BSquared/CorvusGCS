@@ -72,6 +72,89 @@ pub struct SubId(u64);
 pub struct ShellEngine {
     limits: ShellLimits,
     st: Mutex<State>,
+    /// Held while one command is run to its end.
+    running: Mutex<()>,
+}
+
+/// The most of one command's output that is kept.
+const OUTPUT_MAX: usize = 16 * 1024;
+const LINE_MAX: usize = 1024;
+
+fn is_prompt(line: &str) -> bool {
+    matches!(line.trim(), "nsh>" | "pxh>")
+}
+
+/// Whether the shell waits for a command, going by what it printed.
+pub fn at_prompt(printed: &str) -> bool {
+    let mut reader = Transcript::default();
+    reader.feed(printed);
+    is_prompt(&reader.line)
+}
+
+/// What one command printed: the lines between its echo and the next prompt,
+/// without the colours and cursor moves.
+#[derive(Debug, Default, Clone)]
+pub struct Transcript {
+    command: String,
+    line: String,
+    output: String,
+    escape: Option<bool>,
+    echoed: bool,
+    cut: bool,
+}
+
+impl Transcript {
+    pub fn of(command: &str) -> Transcript {
+        Transcript {
+            command: command.to_string(),
+            ..Transcript::default()
+        }
+    }
+
+    pub fn feed(&mut self, text: &str) {
+        for c in text.chars() {
+            match (self.escape, c) {
+                (Some(false), '[') => self.escape = Some(true),
+                (Some(false), _) => self.escape = None,
+                (Some(true), '@'..='~') => self.escape = None,
+                (Some(true), _) => {}
+                (None, '\u{1b}') => self.escape = Some(false),
+                (None, '\n') => self.end_line(),
+                (None, c) if c.is_control() && c != '\t' => {}
+                (None, c) => {
+                    if self.line.len() < LINE_MAX {
+                        self.line.push(c);
+                    }
+                }
+            }
+        }
+    }
+
+    fn end_line(&mut self) {
+        let line = std::mem::take(&mut self.line);
+        if !self.echoed {
+            self.echoed = line.trim_end().ends_with(&self.command);
+        } else if self.output.len() + line.len() < OUTPUT_MAX {
+            self.output.push_str(line.trim_end());
+            self.output.push('\n');
+        } else {
+            self.cut = true;
+        }
+    }
+
+    /// Whether the prompt came back after the command.
+    pub fn complete(&self) -> bool {
+        self.echoed && is_prompt(&self.line)
+    }
+
+    /// Whether more was printed than is kept.
+    pub fn cut(&self) -> bool {
+        self.cut
+    }
+
+    pub fn output(&self) -> &str {
+        self.output.trim_end()
+    }
 }
 
 fn dev_shell() -> i64 {
@@ -97,7 +180,22 @@ impl ShellEngine {
                 subs: Vec::new(),
                 next_sub: 0,
             }),
+            running: Mutex::new(()),
         }
+    }
+
+    /// The right to run one command to its end, or why not now.
+    pub fn one_command(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        match self.running.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => Err("Another command is still running in the shell.".into()),
+        }
+    }
+
+    /// Whether a terminal shows the stream.
+    pub fn watched(&self) -> bool {
+        !self.state().subs.is_empty()
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -315,5 +413,36 @@ impl ShellEngine {
         for line in lines {
             host.console("SHELL", &line, "info");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_commands_output_is_what_stands_between_its_echo_and_the_next_prompt() {
+        let mut t = Transcript::of("ver sw");
+        t.feed("\r\nNuttShell (NSH) NuttX-11.0.0\r\nnsh> \x1b[K");
+        assert!(!t.complete(), "the banner's prompt is not the end");
+        t.feed("ver sw\r\nPX4 version: \x1b[32m1.17.0\x1b[0m");
+        t.feed("\r\nOS: NuttX\r\nns");
+        assert!(!t.complete());
+        t.feed("h> ");
+        assert!(t.complete() && !t.cut());
+        assert_eq!(t.output(), "PX4 version: 1.17.0\nOS: NuttX");
+        assert!(at_prompt("nsh> ver sw\r\nx\r\nnsh> ") && !at_prompt("nsh> top\r\nPID"));
+    }
+
+    #[test]
+    fn a_command_that_never_ends_does_not_fill_the_memory() {
+        let mut t = Transcript::of("top");
+        t.feed("nsh> top\r\n");
+        for _ in 0..5_000 {
+            t.feed("a line of a list that goes on\r\n");
+        }
+        t.feed(&"x".repeat(100_000));
+        assert!(!t.complete() && t.cut());
+        assert!(t.output().len() <= OUTPUT_MAX && t.line.len() <= LINE_MAX);
     }
 }

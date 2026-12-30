@@ -62,6 +62,7 @@ impl Module for SetupSchemasModule {
         reg.post("/api/motors/assign", control_routes::api_motors_assign);
         reg.post("/api/rc/calibrate", control_routes::api_rc_calibrate);
         reg.post("/api/calibrate", control_routes::api_calibrate);
+        reg.get("/api/calibrate/status", control_routes::api_calibrate_status);
         reg.post("/api/calibrate/position", control_routes::api_calibrate_position);
         reg.post("/api/calibrate/cancel", control_routes::api_calibrate_cancel);
         reg.post("/api/autotune", control_routes::api_autotune);

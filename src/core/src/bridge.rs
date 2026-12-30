@@ -15,9 +15,9 @@
 //! list, the forwarder, auto connect and the planner behind `mission.py`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use corvus_link::plain::connection::{open, Connection, Options};
 use corvus_link::plain::defs::constant_or;
@@ -722,6 +722,7 @@ impl Shared {
     }
 
     fn console_publish(&self, name: &str, text: &str, level: &str) {
+        self.engines.setup.heard(name, text);
         let entry = crate::protocol::missions::ConsoleEntry {
             name: name.into(),
             text: text.into(),
@@ -1977,7 +1978,7 @@ use crate::protocol::missions::{ConsoleSub, DownloadedItem, MissionEngine, Missi
 use crate::protocol::params::{Entry, ParamEngine, ParamHost, Status};
 use crate::protocol::remote_id::{RemoteIdEngine, RemoteIdHost};
 use crate::protocol::setup::{SetupEngine, SetupHost};
-use crate::protocol::shell::{ShellEngine, ShellHost, ShellLimits};
+use crate::protocol::shell::{at_prompt as shell_at_prompt, ShellEngine, ShellHost, ShellLimits, Transcript};
 use crate::protocol::RequestHost;
 
 type ParamListener = Box<dyn Fn(&Status) + Send + Sync>;
@@ -2559,6 +2560,60 @@ impl Bridge {
     pub fn shell_write(&self, text: &str) -> bool {
         let _gate = self.shared.op_lock.lock();
         self.shared.engines.shell.write(self.shared.as_ref(), text)
+    }
+
+    /// Runs one line in the shell and returns what it printed, at most `limit`
+    /// long. A shell that was not open before is ended again.
+    pub fn shell_run(&self, line: &str, limit: Duration, stopping: &dyn Fn() -> bool) -> Result<Transcript, String> {
+        let shell = &self.shared.engines.shell;
+        let _one = shell.one_command()?;
+        let backlog = shell.backlog();
+        if !backlog.is_empty() && !shell_at_prompt(&backlog) {
+            return Err("A program is running in the shell.".into());
+        }
+        let heard = Arc::new((Mutex::new(Transcript::of(line)), Condvar::new()));
+        let sink = Arc::clone(&heard);
+        let (id, _) = shell.add_sub(move |text| {
+            sink.0.lock().unwrap_or_else(|e| e.into_inner()).feed(text);
+            sink.1.notify_all();
+        });
+        let sent = self.shell_write(&format!("{line}\n"));
+        let until = Instant::now() + limit;
+        let mut transcript = heard.0.lock().unwrap_or_else(|e| e.into_inner());
+        while sent && !transcript.complete() && !stopping() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let wait = left.min(Duration::from_millis(200));
+            transcript = heard
+                .1
+                .wait_timeout(transcript, wait)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        let out = transcript.clone();
+        drop(transcript);
+        shell.remove_sub(id);
+        if !sent {
+            let why = self.last_error();
+            return Err(if why.is_empty() {
+                "The shell did not take the command.".into()
+            } else {
+                why
+            });
+        }
+        if backlog.is_empty() && !shell.watched() {
+            self.shell_stop();
+        } else if !out.complete() {
+            self.shell_write("\x03");
+        }
+        Ok(out)
+    }
+
+    pub fn calibration_status(&self) -> (String, Vec<String>) {
+        let setup = &self.shared.engines.setup;
+        (setup.active_calibration(), setup.calibration_said())
     }
 
     pub fn shell_stop(&self) {

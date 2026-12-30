@@ -61,7 +61,7 @@ pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 pub const INSTRUCTIONS: &str = "Corvus GCS is a ground control station connected to a real vehicle (PX4 or ArduPilot). Every tool acts on that vehicle through the station, with the checks the operator's own buttons have. The operator decides which tools you have and may have to approve a call in Corvus first; a refused call says why. Read get_vehicle_state before acting, and check the result of every command. Heights are metres above home unless a tool says otherwise. Direct control lasts only for the duration you give; the vehicle holds when you stop sending.";
 
 /// What the AI Chat plugin of this Corvus is told besides.
-pub const ASSISTANT_INSTRUCTIONS: &str = "You sit in the operator's own window. Call a tool instead of describing what could be done. Questions about the vehicle: get_telemetry. Showing a place, a direction or an area: draw_marker, draw_line, draw_circle or draw_area, and show_on_map to move the map there. A route: plan_mission or plan_survey puts it into the operator's mission planner and sends nothing; edit_mission_item changes it; upload_mission_plan sends it when the operator wants it flown. Places can be given relative to the vehicle or home (from, north_m, east_m, forward_m, right_m, bearing_deg, distance_m), so do not work out coordinates yourself. After a flight command use wait_for to see that it happened. What the operator has not allowed outright is asked of them when you call it; a refusal is their answer, do not try another way. Flight logs need no vehicle. The last flights: summarize_flight_logs gives their numbers with how interesting each one is and why; take the ones that stand out, or the ones the operator means, and call compare_flight_logs. Why a flight ended: find_crash_cause, then read the signals it names around the impact with read_log_signals before you name a cause, and say what is measured and what you conclude. After an answer about logs show it with show_flight_logs: the signals and the seconds your answer is about. Never call something a crash that find_crash_cause does not.";
+pub const ASSISTANT_INSTRUCTIONS: &str = "You sit in the operator's own window. Call a tool instead of describing what could be done. Questions about the vehicle: get_telemetry. Showing a place, a direction or an area: draw_marker, draw_line, draw_circle or draw_area, and show_on_map to move the map there. A route: plan_mission or plan_survey puts it into the operator's mission planner and sends nothing; edit_mission_item changes it; upload_mission_plan sends it when the operator wants it flown. Places can be given relative to the vehicle or home (from, north_m, east_m, forward_m, right_m, bearing_deg, distance_m), so do not work out coordinates yourself. After a flight command use wait_for to see that it happened. What the operator has not allowed outright is asked of them when you call it; a refusal is their answer, do not try another way. Flight logs need no vehicle. The last flights: summarize_flight_logs gives their numbers with how interesting each one is and why; take the ones that stand out, or the ones the operator means, and call compare_flight_logs. Why a flight ended: find_crash_cause, then read the signals it names around the impact with read_log_signals before you name a cause, and say what is measured and what you conclude. After an answer about logs show it with show_flight_logs: the signals and the seconds your answer is about. Never call something a crash that find_crash_cause does not. Corvus itself: list_settings names what can be changed and its values, then change_setting; list_connections, connect_vehicle and set_forwarding for links; download_offline_map before a flight without internet. The vehicle on the bench: read get_setup_page first and change parameters with set_parameter; calibrate goes step by step with the operator, who has to move the vehicle. Never call test_motor before the operator has said that the propellers are off. Prefer a tool to run_vehicle_shell and run_companion_command. Firmware, plugins, passwords, keys and what you are allowed to do are the operator's alone: open the page for them with open_page.";
 
 /// Runs one Corvus endpoint: `(method, path, body)` to `(status, body)`.
 pub type Dispatch = Arc<dyn Fn(&str, &str, Option<Map>) -> (u16, Value) + Send + Sync>;
@@ -193,7 +193,7 @@ fn with_arguments(title: &str, args: &Map) -> String {
 }
 
 /// Characters that show nothing or change the direction of the text around them.
-fn is_invisible(c: char) -> bool {
+pub(super) fn is_invisible(c: char) -> bool {
     matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
@@ -412,7 +412,16 @@ struct State {
     control: Option<Control>,
     /// What programs were allowed until they sign off.
     grants: Vec<Grant>,
+    /// What a client set going on the workbench, for Stop to end.
+    bench: Bench,
     stopping: bool,
+}
+
+#[derive(Default)]
+struct Bench {
+    /// Until when a motor may turn.
+    motor_until: f64,
+    calibrating: bool,
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -669,6 +678,7 @@ impl McpService {
         self.deny_all("The operator stopped the AI client.");
         drop(changing);
         self.end_control("stopped by the operator");
+        self.end_bench();
         self.log(
             "MCP: the operator took every permission that changes the vehicle away",
             "warning",
@@ -727,7 +737,7 @@ impl McpService {
         lock(&self.listeners).retain(|(i, _)| *i != id);
     }
 
-    fn emit(&self, event: Value) {
+    pub(super) fn emit(&self, event: Value) {
         let listeners: Vec<Listener> = lock(&self.listeners).iter().map(|(_, f)| f.clone()).collect();
         for f in listeners {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&event))).is_err() {
@@ -919,6 +929,9 @@ impl McpService {
                 }));
             }
         }
+        if who == Caller::Assistant {
+            leave_out_rare(&mut out);
+        }
         out
     }
 
@@ -946,6 +959,38 @@ impl McpService {
         for q in streams {
             q.put(Some(note.clone()));
         }
+    }
+
+    /// A client is about to spin a motor for this long.
+    pub(super) fn motor_test_until(&self, seconds: f64) {
+        // The command itself may take some seconds to be answered.
+        let until = self.now() + seconds + 10.0;
+        lock(&self.state).bench.motor_until = until;
+    }
+
+    pub(super) fn set_calibrating(&self, on: bool) {
+        lock(&self.state).bench.calibrating = on;
+    }
+
+    /// Stops the motor and the calibration a client set going.
+    fn end_bench(&self) {
+        let now = self.now();
+        let bench = std::mem::take(&mut lock(&self.state).bench);
+        let end = |on: bool, path: &str, what: &str| {
+            if !on {
+                return;
+            }
+            match self.api("POST", path, None, None) {
+                Ok(_) => self.log(&format!("MCP: {what} stopped by the operator"), "warning", true),
+                Err(ToolError(e)) => self.log(&format!("MCP: could not stop the {what}: {e}"), "error", true),
+            }
+        };
+        end(bench.motor_until > now, "/api/motors/test/stop", "motor test");
+        let armed = || {
+            self.api("GET", "/api/state", None, None)
+                .is_ok_and(|s| s["armed"] == json!(true))
+        };
+        end(bench.calibrating && !armed(), "/api/calibrate/cancel", "calibration");
     }
 
     fn changed(&self) {
@@ -1263,7 +1308,20 @@ impl McpService {
                 return Some(self.refused(name, "vehicle must be an id from list_vehicles"));
             }
         }
+        // What cannot be done is said before the operator is asked about it.
+        let asked = tool.and_then(|t| {
+            super::station::question(self, t.name, args).or_else(|| super::bench::question(self, t.name, args))
+        });
+        let asked = match asked {
+            Some(Err(ToolError(why))) => {
+                self.remember(name, false);
+                return Some(tool_result(&Value::String(why), true));
+            }
+            Some(Ok(text)) => Some(text),
+            None => None,
+        };
         let summary = match (&tool, &plugin_tool) {
+            _ if asked.is_some() => asked.unwrap_or_default(),
             (Some(t), _) => (t.summary)(args).unwrap_or_else(|| name.to_string()),
             (None, Some(p)) => with_arguments(p["title"].as_str().unwrap_or(name), args),
             _ => name.to_string(),
@@ -1288,7 +1346,13 @@ impl McpService {
         {
             ask = false;
         }
-        if ask && tool.is_some_and(|t| t.name == "stop_control") {
+        let stops = |t: &Tool| match t.name {
+            "stop_control" => true,
+            "test_motor" => super::bench::is_motor_stop(args),
+            "calibrate" => super::bench::is_cancel(args),
+            _ => false,
+        };
+        if ask && tool.is_some_and(stops) {
             ask = false;
         }
         if ask && grant.as_ref().is_some_and(|g| self.granted(&settings, g)) {
@@ -1325,7 +1389,15 @@ impl McpService {
             self.log(&format!("MCP {client}: {summary}{where_}"), "cmd", false);
         }
         let outcome = match (&tool, &plugin_tool) {
-            (Some(t), _) => self.run(t, args, who),
+            (Some(t), _) => {
+                let out = self.run(t, args, who);
+                // Stop may have been pressed while the motor was being told to turn.
+                if t.permission == "motors" && McpService::level_of(&self.settings(), t.permission, who) == "off" {
+                    self.motor_test_until(0.0);
+                    self.end_bench();
+                }
+                out
+            }
             (None, Some(p)) => self.call_plugin(p, args, who),
             _ => unreachable!("a tool was found above"),
         };
@@ -1945,9 +2017,72 @@ impl StreamQueue {
     }
 }
 
+/// How many tools AI Chat is handed. A chat server may refuse a longer list whole.
+const ASSISTANT_TOOLS_MAX: usize = 128;
+
+/// What AI Chat goes without first when the plugins bring more tools than fit:
+/// done rarely, and with a page of the window for it.
+const RARE: [&str; 24] = [
+    "configure_radio",
+    "set_remote_id",
+    "assign_motor",
+    "set_rtk",
+    "edit_camera",
+    "tak_remove_connection",
+    "tak_add_connection",
+    "tak_configure",
+    "tak_set_connection",
+    "remove_log_note",
+    "delete_plot_template",
+    "edit_offline_map",
+    "set_photo_distance",
+    "set_forwarding",
+    "select_vehicle",
+    "disconnect_vehicle",
+    "connect_vehicle",
+    "tak_delete_contact",
+    "tak_send_shape",
+    "tak_send_circle",
+    "resume_mission",
+    "set_mission_item",
+    "upload_mission",
+    "set_autotune",
+];
+
+fn leave_out_rare(tools: &mut Vec<Value>) {
+    for name in RARE {
+        if tools.len() <= ASSISTANT_TOOLS_MAX {
+            return;
+        }
+        tools.retain(|t| t["name"] != name);
+    }
+    tools.truncate(ASSISTANT_TOOLS_MAX);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugins_push_rare_tools_out_of_the_chat_and_not_past_the_limit() {
+        let built_in: Vec<Value> = tools::builtin().iter().map(|t| json!({"name": t.name})).collect();
+        for name in RARE {
+            assert!(built_in.iter().any(|t| t["name"] == name), "{name} is no tool");
+        }
+        let with = |plugins: usize| {
+            let mut all = built_in.clone();
+            all.extend((0..plugins).map(|i| json!({"name": format!("plugin_{i}")})));
+            leave_out_rare(&mut all);
+            all
+        };
+        let has = |all: &[Value], name: &str| all.iter().any(|t| t["name"] == name);
+        assert_eq!(with(0), built_in);
+        let some = with(14);
+        assert_eq!(some.len(), ASSISTANT_TOOLS_MAX);
+        assert!(has(&some, "plugin_13") && has(&some, "test_motor"));
+        assert!(!has(&some, "configure_radio") && has(&some, "set_autotune"));
+        assert_eq!(with(300).len(), ASSISTANT_TOOLS_MAX);
+    }
 
     fn asked(args: Value) -> String {
         with_arguments("Run in the PX4 shell", args.as_object().unwrap())

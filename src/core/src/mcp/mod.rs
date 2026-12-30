@@ -12,12 +12,14 @@
 //!
 //! [`McpModule`] is the one line an area adds to the core.
 
+mod bench;
 pub mod engine;
 pub mod geo;
 mod logs;
 mod more;
 pub mod settings;
 mod simple;
+mod station;
 pub mod tools;
 
 use std::sync::{Arc, Mutex};

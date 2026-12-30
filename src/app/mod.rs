@@ -47,6 +47,8 @@ struct App {
     welcome: crate::welcome::Welcome,
     caps: crate::data::capabilities::Cache,
     mcp: crate::mcp::Mcp,
+    /// The config, asked for again after an AI client changed a setting.
+    config_again: Option<crate::net::bg::Pending<Result<Value, String>>>,
     drawings: crate::mcp::drawings::Drawings,
     update: crate::update::Update,
     updates_on: bool,
@@ -151,6 +153,14 @@ impl App {
             self.map.set_source(ctx, &e.base_layer);
         }
         ctx.set_zoom_factor(e.scale);
+        self.map.look = e.track;
+        self.topbar_hidden = e.topbar_hidden;
+        self.rangefinder = e.rangefinder;
+        self.flight.split = e.takeoff_land_split;
+        self.flight.shrink = e.flight_bar_shrink;
+        self.hud.nose_up = e.compass_nose_up;
+        popout::set_in_app(e.windows_in_app);
+        popout::set_solid_terminals(e.solid_terminals);
         self.units = e.units;
         self.mission_page = e.mission_page;
         self.setup.betaflight_always = e.betaflight_always;
@@ -170,6 +180,13 @@ impl App {
                 self.plugin_updates_checked = false;
             }
         }
+    }
+
+    fn ask_config_again(&mut self, ctx: &egui::Context) {
+        let s = self.server.clone();
+        self.config_again = Some(crate::net::bg::Pending::spawn(ctx, move || {
+            http::get_json(&s, "/api/config")
+        }));
     }
 
     /// What the map's camera button asked of the camera windows.
@@ -270,6 +287,19 @@ impl App {
         }
         if self.settings.take_reset() {
             self.forget_station(ctx);
+        }
+        if self.mcp.take_settings_changed() {
+            self.ask_config_again(ctx);
+        }
+        if let Some(answer) = self.config_again.as_ref().and_then(|p| p.take()) {
+            self.config_again = None;
+            if let Ok(v) = answer {
+                if self.settings.adopt(ctx, unwrap_config(&v)) {
+                    self.map.reread_settings();
+                } else {
+                    self.ask_config_again(ctx);
+                }
+            }
         }
         if let Some(e) = self.settings.take_effects() {
             self.apply_effects(ctx, e);
@@ -1219,6 +1249,7 @@ pub fn run(
                 ),
                 caps: Default::default(),
                 mcp: crate::mcp::Mcp::start(server.clone(), &ctx),
+                config_again: None,
                 drawings: crate::mcp::drawings::Drawings::start(server.clone(), &ctx),
                 update: crate::update::Update::new(),
                 topbar_hidden: settings::Effects::of(&config).topbar_hidden,

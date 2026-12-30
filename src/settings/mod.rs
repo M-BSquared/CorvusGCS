@@ -242,6 +242,18 @@ impl SettingsPage {
         self.get(ctx, "version", "/api/version");
     }
 
+    /// Takes over a config that something else changed. False while a change
+    /// made here is still on its way: that one is newer than `config`.
+    pub fn adopt(&mut self, ctx: &egui::Context, config: Value) -> bool {
+        self.poll(ctx);
+        if self.calls.iter().any(|c| matches!(c.tag, Tag::Config(..))) {
+            return false;
+        }
+        self.cfg = config;
+        self.sync_effects();
+        true
+    }
+
     /// Opens on a pill by its id (the `--page settings:map` flag).
     /// Opens the Data pill with the Import dialog over it (the first start
     /// page's "Import settings").
@@ -643,6 +655,25 @@ mod tests {
         page.cfg = json!({"language": "fr"});
         page.sync_effects();
         assert_eq!(page.take_effects().map(|e| e.language), Some("fr".to_string()));
+    }
+
+    #[test]
+    fn a_config_changed_elsewhere_is_taken_over_but_not_past_a_change_made_here() {
+        let ctx = egui::Context::default();
+        let mut page = SettingsPage::new(Server::local(1), &json!({"ui": {"units": {"speed": "kmh"}}}));
+        let other = json!({"ui": {"units": {"speed": "kmh", "length": "ft"}, "flight_hud": false}});
+        assert!(page.adopt(&ctx, other.clone()));
+        assert_eq!(page.cfg, other, "the next change of a unit here keeps both");
+        assert_eq!(
+            page.take_effects().map(|e| (e.units.length.id, e.flight_hud)),
+            Some(("ft", false))
+        );
+        page.write(&ctx, model::patch("ui", "hud_square", json!(true)), false);
+        if page.adopt(&ctx, json!({})) {
+            assert!(page.calls.is_empty());
+        } else {
+            assert_eq!(page.cfg["ui"]["hud_square"], true);
+        }
     }
 
     #[test]

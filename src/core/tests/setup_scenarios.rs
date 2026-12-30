@@ -299,3 +299,28 @@ fn every_scenario_ends_where_the_python_setup_code_ends() {
         failures.join("\n\n")
     );
 }
+
+#[test]
+fn a_refused_second_calibration_leaves_the_words_of_the_running_one() {
+    // The first is accepted, the second denied.
+    let host = Fake::new(&json!({"name": "two", "results": {"241": [0, 2]}}));
+    let engine = SetupEngine::new();
+    assert!(engine.calibrate(&host, "gyro"));
+    engine.heard("STATUSTEXT", "[cal] calibration started: 2 gyro");
+    assert!(!engine.calibrate(&host, "level"));
+    engine.heard("STATUSTEXT", "[cal] progress <20>");
+    assert_eq!(engine.active_calibration(), "gyro");
+    assert_eq!(
+        engine.calibration_said(),
+        ["[cal] calibration started: 2 gyro", "[cal] progress <20>"]
+    );
+}
+
+#[test]
+fn nothing_is_kept_after_a_calibration_that_never_started() {
+    let host = Fake::new(&json!({"name": "denied", "default_result": 2}));
+    let engine = SetupEngine::new();
+    assert!(!engine.calibrate(&host, "gyro"));
+    engine.heard("STATUSTEXT", "Low battery");
+    assert!(engine.calibration_said().is_empty());
+}

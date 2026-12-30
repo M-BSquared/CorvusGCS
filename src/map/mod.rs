@@ -452,6 +452,13 @@ impl Map {
         crate::map3d::gpu::request_release();
     }
 
+    /// The 3D map, when it was opened, takes over settings changed elsewhere.
+    pub fn reread_settings(&mut self) {
+        if let Some(t) = &mut self.three {
+            t.reread_settings();
+        }
+    }
+
     /// The 3D view and the source catalogue, for the panel that sets it up.
     pub fn three_settings(&mut self, ctx: &egui::Context) -> (&mut Map3d, &Value) {
         self.ensure_three(ctx);

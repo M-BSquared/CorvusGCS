@@ -9,6 +9,7 @@
 //! the mode an ArduPilot autotune returns to, the motors tested); the bridge
 //! is asked for the round trips, the store and the mode change.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use corvus_link::plain::defs::constant_or;
@@ -23,6 +24,8 @@ pub const CALIBRATION_CANCEL_ACK_S: f64 = 5.0;
 /// A spinning motor with no timeout is a hazard: every test carries a bounded
 /// timeout the vehicle counts down itself, so a dropped link cannot leave one running.
 pub const MOTOR_TEST_MAX_DURATION_S: f64 = 10.0;
+/// The console lines kept about one calibration.
+const CALIBRATION_LINES: usize = 40;
 
 /// What the setup commands ask of the bridge they run on.
 pub trait SetupHost: Send + Sync {
@@ -66,6 +69,10 @@ fn accepted() -> i64 {
 #[derive(Default)]
 struct State {
     active_calibration: String,
+    /// What was said about the calibration started last, the newest at the end.
+    calibration_said: VecDeque<String>,
+    /// Since the last start was sent, not since it was acknowledged: PX4 speaks first.
+    calibration_heard: bool,
     autotune_return_mode: String,
     motors_tested: Vec<i64>,
     /// A run ended by a mode change or a lost link, not by the command's own
@@ -93,6 +100,26 @@ impl SetupEngine {
     /// magnetometer fit with a different command than everything else.
     pub fn active_calibration(&self) -> String {
         self.state().active_calibration.clone()
+    }
+
+    /// What the autopilot and Corvus said since the last calibration started.
+    pub fn calibration_said(&self) -> Vec<String> {
+        self.state().calibration_said.iter().cloned().collect()
+    }
+
+    /// Keeps a console line when a calibration was started and it may be about it.
+    pub fn heard(&self, source: &str, text: &str) {
+        if source != "CALIBRATE" && source != "STATUSTEXT" {
+            return;
+        }
+        let mut state = self.state();
+        if source == "STATUSTEXT" && !state.calibration_heard {
+            return;
+        }
+        if state.calibration_said.len() >= CALIBRATION_LINES {
+            state.calibration_said.pop_front();
+        }
+        state.calibration_said.push_back(text.chars().take(200).collect());
     }
 
     pub fn autotune_return_mode(&self) -> String {
@@ -138,8 +165,21 @@ impl SetupEngine {
         if !host.connection_ready() {
             return host.command_failure(&format!("Calibrate {sensor}"), -2);
         }
+        let (before, heard) = {
+            let mut state = self.state();
+            let before = std::mem::take(&mut state.calibration_said);
+            (before, std::mem::replace(&mut state.calibration_heard, true))
+        };
         let result = host.send_command(plan.command, &plan.params, 5.0, 0, false, &[]);
         if result != accepted() {
+            // One that runs goes on, so what it said comes back, before the reason for the refusal.
+            let mut state = self.state();
+            let since = std::mem::replace(&mut state.calibration_said, before);
+            state.calibration_said.extend(since);
+            let over = state.calibration_said.len().saturating_sub(CALIBRATION_LINES);
+            state.calibration_said.drain(..over);
+            state.calibration_heard = heard;
+            drop(state);
             return host.command_failure(&format!("Calibrate {sensor}"), result);
         }
         self.state().active_calibration = sensor.to_string();
