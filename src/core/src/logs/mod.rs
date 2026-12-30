@@ -1,10 +1,11 @@
-//! The logs area of the core: the ULog reader, the telemetry recording
+//! The logs area of the core: the ULog and DataFlash readers, the telemetry recording
 //! reader, both reviews, the log service and the routes of `routes/logs.py`.
 //!
 //! [`LogsModule`] publishes [`Logs`] as a service and registers the routes of
 //! `routes/logs.py` and the log review upload of `server.py`. The log worker
 //! thread belongs to [`service::LogService`] and is joined in `stop`.
 
+pub mod dataflash;
 pub mod flight_review;
 pub mod link;
 pub mod localtime;

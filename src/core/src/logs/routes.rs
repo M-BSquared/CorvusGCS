@@ -162,7 +162,7 @@ fn pick(configured: &str, name: &str, suffixes: &[&str], unconfigured: &str, unk
     if !target.starts_with(&directory) {
         return Pick::Refused(Response::not_ok(400, unknown));
     }
-    let text = target.to_string_lossy();
+    let text = target.to_string_lossy().to_ascii_lowercase();
     if !suffixes.iter().any(|s| text.ends_with(s)) || !target.is_file() {
         return Pick::Refused(Response::not_ok(404, unknown));
     }

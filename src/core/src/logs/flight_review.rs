@@ -1,6 +1,7 @@
 //! Flight Review (`flight_review.py`): a ULog reduced to the plots that
 //! answer "was that flight healthy?", the findings above them and the flight
-//! modes behind them.
+//! modes behind them. An ArduPilot DataFlash log arrives here as the same
+//! topics ([`super::dataflash`]) and is judged by the same rules.
 //!
 //! The arithmetic follows the Python line by line (the same order of
 //! operations, `round` as Python rounds, `sum` of floats as Python 3.12 sums
@@ -13,7 +14,8 @@ use std::sync::Mutex;
 
 use serde_json::{json, Map, Value};
 
-use super::ulog::{read, Col, ULog, UlogError};
+use super::dataflash;
+use super::ulog::{Col, ULog, UlogError, DATAFLASH_MAGIC};
 use crate::json::num;
 use crate::protocol::common::{py_max, py_min, py_round, py_sum};
 
@@ -639,6 +641,14 @@ impl<'a> Ctx<'a> {
         Ctx { log, base }
     }
 
+    /// A sentence about the autopilot, naming the one that wrote this log.
+    fn stack_text(&self, text: &str) -> String {
+        match &self.log.dataflash {
+            Some(d) => text.replace("PX4", d.stack),
+            None => text.to_string(),
+        }
+    }
+
     pub fn log_start(&self) -> i128 {
         self.base
     }
@@ -922,7 +932,7 @@ impl<'a> Ctx<'a> {
             "m/s² · rad/s",
             series,
             "Sensors",
-            note("Read against the thrust plot: a level that climbs with throttle is a propeller or motor problem, not a tuning one. PX4 treats roughly 30 as the point to act on and 60 as the point the estimator suffers."),
+            note(&self.stack_text("Read against the thrust plot: a level that climbs with throttle is a propeller or motor problem, not a tuning one. PX4 treats roughly 30 as the point to act on and 60 as the point the estimator suffers.")),
         )
     }
 
@@ -2074,7 +2084,13 @@ impl<'a> Ctx<'a> {
         if span == 0 {
             return Vec::new();
         }
-        let name = |state: i128| table(state).map_or_else(|| format!("Mode {state}"), str::to_string);
+        let name = |state: i128| {
+            let named = match &self.log.dataflash {
+                Some(d) => d.mode_names.get(&state).cloned(),
+                None => table(state).map(str::to_string),
+            };
+            named.unwrap_or_else(|| format!("Mode {state}"))
+        };
         let mut spans: Vec<Mode> = Vec::new();
         let mut current: Option<i128> = None;
         let mut start = times[0];
@@ -2276,6 +2292,10 @@ impl<'a> Ctx<'a> {
         let (times, values) = self.raw0("vehicle_status", "failure_detector_status");
         let mut flagged: Vec<&'static str> = Vec::new();
         let mut first = None;
+        let known: &[(i128, &'static str)] = match &self.log.dataflash {
+            Some(_) => &dataflash::FAILURE_BITS,
+            None => &FAILURE_BITS,
+        };
         for (index, value) in values.iter().enumerate() {
             let bits = value.trunc() as i128;
             if bits == 0 {
@@ -2284,7 +2304,7 @@ impl<'a> Ctx<'a> {
             if first.is_none() {
                 first = Some(times[index]);
             }
-            for (mask, label) in FAILURE_BITS {
+            for &(mask, label) in known {
                 if bits & mask != 0 && !flagged.contains(&label) {
                     flagged.push(label);
                 }
@@ -2511,7 +2531,11 @@ impl<'a> Ctx<'a> {
         if !flagged.is_empty() {
             add.add(
                 "critical",
-                &format!("PX4's failure detector fired: {}", flagged.join(", ")),
+                &if self.log.dataflash.is_some() {
+                    format!("ArduPilot's own checks fired: {}", flagged.join(", "))
+                } else {
+                    format!("PX4's failure detector fired: {}", flagged.join(", "))
+                },
                 "That is the autopilot's own verdict on the airframe, reached in flight from more than this log holds, not a threshold crossed in this file. Whatever else is on this page, start here.",
                 flagged_at,
             );
@@ -2612,7 +2636,7 @@ impl<'a> Ctx<'a> {
                 add.add(
                     "note",
                     &format!("The estimator reset its state {total} time(s) in flight"),
-                    &format!("{detail} One or two are part of an ordinary flight: PX4 aligns its heading again once the aircraft is clear of the ground."),
+                    &self.stack_text(&format!("{detail} One or two are part of an ordinary flight: PX4 aligns its heading again once the aircraft is clear of the ground.")),
                     Some(first),
                 );
             }
@@ -2660,7 +2684,9 @@ impl<'a> Ctx<'a> {
         }
 
         if let Some(actuators) = by_id("actuators") {
-            if actuators["unit"] != "normalised" {
+            // The outputs of a DataFlash log without motors are servos, which
+            // have no reason to agree.
+            if actuators["unit"] != "normalised" && self.log.dataflash.is_none() {
                 let mut peaks: Vec<(String, f64, f64)> = Vec::new();
                 for s in actuators["series"].as_array().into_iter().flatten() {
                     let finite: Vec<f64> = ys(s).into_iter().flatten().collect();
@@ -2708,7 +2734,7 @@ impl<'a> Ctx<'a> {
                     add.add(
                         "warning",
                         &format!("CPU held above {}% for {} s (peak {}%)", f(limits.cpu_pct, 0), f(heavy, 0), f(worst_cpu, 0)),
-                        "At that load PX4 starts missing control-loop deadlines. Turn down a logging or telemetry stream rate before the next flight.",
+                        &self.stack_text("At that load PX4 starts missing control-loop deadlines. Turn down a logging or telemetry stream rate before the next flight."),
                         Some(heavy_at),
                     );
                 }
@@ -2725,12 +2751,21 @@ impl<'a> Ctx<'a> {
             );
         }
 
+        if let Some(dropped) = self.log.dataflash.as_ref().map(|d| d.dropped).filter(|d| *d > 0) {
+            add.add(
+                "note",
+                &format!("The logger dropped {dropped} record(s)"),
+                "The logger could not keep up with the card. Those records are missing data rather than quiet flight, so a gap in a plot says nothing about the aircraft.",
+                None,
+            );
+        }
+
         if self.log.truncated {
             if self.armed_at_end() == Some(false) {
                 add.add(
                     "note",
                     "The log ends mid-record after the aircraft disarmed",
-                    "The file was never closed, which is what pulling the battery does while PX4 is still logging. Everything up to the cut is shown, and the flight itself had already ended.",
+                    &self.stack_text("The file was never closed, which is what pulling the battery does while PX4 is still logging. Everything up to the cut is shown, and the flight itself had already ended."),
                     None,
                 );
             } else {
@@ -2745,12 +2780,16 @@ impl<'a> Ctx<'a> {
 
         self.message_findings(armed, &mut add);
 
-        if let Some(recovery) = modes.iter().find(|m| RECOVERY_MODES.contains(&m.mode.as_str())) {
+        let recovers = |mode: &str| match &self.log.dataflash {
+            Some(d) => d.recovery_modes.iter().any(|m| m == mode),
+            None => RECOVERY_MODES.contains(&mode),
+        };
+        if let Some(recovery) = modes.iter().find(|m| recovers(&m.mode)) {
             if failsafe_s < 0.5 {
                 add.add(
                     "note",
                     &format!("The aircraft flew {}", recovery.mode),
-                    "PX4 also selects that for itself on a failsafe. Nothing else in this log says a failsafe fired, so if the pilot did not ask for it, the reason is in the messages below.",
+                    &self.stack_text("PX4 also selects that for itself on a failsafe. Nothing else in this log says a failsafe fired, so if the pilot did not ask for it, the reason is in the messages below."),
                     Some(recovery.start),
                 );
             }
@@ -3157,7 +3196,7 @@ impl<'a> Ctx<'a> {
         let mut flown: Vec<String> = modes.iter().map(|m| m.mode.clone()).collect();
         flown.sort();
         flown.dedup();
-        let summary = json!({
+        let mut summary = json!({
             "name": name,
             "duration_s": num(round_to(duration_v, 1)),
             "start_utc": log.start_timestamp,
@@ -3173,6 +3212,28 @@ impl<'a> Ctx<'a> {
             "modes_flown": flown,
             "sensitivity": sensitivity,
         });
+        if let Some(d) = &log.dataflash {
+            let dash = |s: String| if s.is_empty() { "\u{2014}".to_string() } else { s };
+            summary["airframe"] = d.vehicle.as_str().into();
+            summary["topics"] = json!(d.messages);
+            summary["facts"] = json!([
+                ["Duration", format!("{} s", f(duration_v, 0))],
+                [
+                    "Armed",
+                    if armed.is_empty() {
+                        "not armed".to_string()
+                    } else {
+                        format!("{} s", f(armed_total, 0))
+                    }
+                ],
+                ["Airframe", dash(d.vehicle.clone())],
+                [
+                    "Firmware",
+                    dash(info("ver_sw").split(" (").next().unwrap_or("").to_string())
+                ],
+                ["Board", dash(info("ver_hw"))],
+            ]);
+        }
         let groups: Vec<&str> = GROUP_ORDER
             .iter()
             .copied()
@@ -3199,9 +3260,16 @@ const CACHE_ENTRIES: usize = 2;
 
 type CacheKey = (String, u64, i128, String);
 
-static CACHE: Mutex<Vec<(CacheKey, std::sync::Arc<Value>)>> = Mutex::new(Vec::new());
+/// A review and the time stamp its seconds count from.
+#[derive(Clone)]
+pub struct Reviewed {
+    pub data: std::sync::Arc<Value>,
+    pub base: i128,
+}
 
-fn cache_get(key: &CacheKey) -> Option<std::sync::Arc<Value>> {
+static CACHE: Mutex<Vec<(CacheKey, Reviewed)>> = Mutex::new(Vec::new());
+
+fn cache_get(key: &CacheKey) -> Option<Reviewed> {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let at = cache.iter().position(|(k, _)| k == key)?;
     let entry = cache.remove(at);
@@ -3210,7 +3278,7 @@ fn cache_get(key: &CacheKey) -> Option<std::sync::Arc<Value>> {
     Some(hit)
 }
 
-fn cache_put(key: CacheKey, data: std::sync::Arc<Value>) {
+fn cache_put(key: CacheKey, data: Reviewed) {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|(k, _)| *k != key);
     cache.push((key, data));
@@ -3237,30 +3305,62 @@ impl From<UlogError> for ReviewError {
     }
 }
 
+/// Reads either stack's on-board log; the first bytes say which it is.
+fn read_log(blob: &[u8]) -> Result<ULog, UlogError> {
+    if blob.starts_with(DATAFLASH_MAGIC) {
+        return dataflash::read(blob);
+    }
+    super::ulog::read(blob, Some(&REVIEW_TOPICS))
+}
+
 pub fn review_log(log: &ULog, name: &str, sensitivity: &str) -> Value {
     Ctx::new(log).review(name, sensitivity)
 }
 
-/// Reviews a ULog handed over as its own bytes (an upload), cached by digest.
+fn reviewed(log: &ULog, name: &str, sensitivity: &str) -> Reviewed {
+    let ctx = Ctx::new(log);
+    Reviewed {
+        data: std::sync::Arc::new(ctx.review(name, sensitivity)),
+        base: ctx.log_start(),
+    }
+}
+
+/// Reviews a log handed over as its own bytes (an upload), cached by digest.
 pub fn review_bytes(blob: &[u8], name: &str, sensitivity: &str) -> Result<std::sync::Arc<Value>, ReviewError> {
+    reviewed_bytes(blob, name, sensitivity).map(|r| r.data)
+}
+
+/// `review_bytes` with the base of its time axis.
+pub fn reviewed_bytes(blob: &[u8], name: &str, sensitivity: &str) -> Result<Reviewed, ReviewError> {
     let sensitivity = normalize_sensitivity_str(sensitivity);
     let digest = content_digest(blob);
-    let key: CacheKey = (format!("sha1:{digest}"), blob.len() as u64, 0, sensitivity.to_string());
+    // the review carries the name, so the same bytes renamed are another entry
+    let key: CacheKey = (
+        format!("sha1:{digest}:{name}"),
+        blob.len() as u64,
+        0,
+        sensitivity.to_string(),
+    );
     if let Some(hit) = cache_get(&key) {
         return Ok(hit);
     }
-    let log = read(blob, Some(&REVIEW_TOPICS))?;
-    let data = std::sync::Arc::new(review_log(&log, name, sensitivity));
+    let log = read_log(blob)?;
+    let data = reviewed(&log, name, sensitivity);
     cache_put(key, data.clone());
     Ok(data)
 }
 
-/// Reviews the ULog at `path`, reusing a recent result for the same file.
+/// Reviews the log at `path`, reusing a recent result for the same file.
 pub fn review_file(
     path: &std::path::Path,
     name: &str,
     sensitivity: &str,
 ) -> Result<std::sync::Arc<Value>, ReviewError> {
+    reviewed_file(path, name, sensitivity).map(|r| r.data)
+}
+
+/// `review_file` with the base of its time axis.
+pub fn reviewed_file(path: &std::path::Path, name: &str, sensitivity: &str) -> Result<Reviewed, ReviewError> {
     use std::io::Read;
     let label = if name.is_empty() {
         path.file_name()
@@ -3293,8 +3393,8 @@ pub fn review_file(
     std::fs::File::open(path)
         .and_then(|f| f.take(super::ulog::MAX_FILE_BYTES as u64 + 1).read_to_end(&mut blob))
         .map_err(|e| ReviewError::Io(super::pytext::os_error_text(&e, Some(path))))?;
-    let log = read(&blob, Some(&REVIEW_TOPICS))?;
-    let data = std::sync::Arc::new(review_log(&log, &label, sensitivity));
+    let log = read_log(&blob)?;
+    let data = reviewed(&log, &label, sensitivity);
     if let Some(key) = key {
         cache_put(key, data.clone());
     }

@@ -319,6 +319,32 @@ fn ap_table(mav_type: i64) -> Table {
     }
 }
 
+/// The MAV_TYPE behind an ArduPilot on-board log, which carries no heartbeat:
+/// the build type of its VER record (`APM_BUILD_*`), else the firmware's name.
+pub fn ardupilot_log_mav_type(build: i64, firmware: &str) -> Option<i64> {
+    match build {
+        1 => return Some(10),
+        2 => return Some(2),
+        3 => return Some(1),
+        4 => return Some(5),
+        7 => return Some(12),
+        12 => return Some(7),
+        13 => return Some(4),
+        _ => {}
+    }
+    [
+        ("Copter V", 2),
+        ("Plane V", 1),
+        ("Rover V", 10),
+        ("Sub V", 12),
+        ("AntennaTracker V", 5),
+        ("Blimp V", 7),
+    ]
+    .iter()
+    .find(|(name, _)| firmware.contains(name))
+    .map(|(_, kind)| *kind)
+}
+
 fn ap_names(mav_type: i64) -> Vec<&'static str> {
     ap_table(mav_type).iter().map(|(_, n)| *n).collect()
 }

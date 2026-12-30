@@ -64,6 +64,13 @@ pub const MAX_LOG_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 pub const BUSY_STATES: [&str; 3] = ["listing", "downloading", "erasing"];
 pub const LOG_SUFFIXES: [&str; 2] = [".ulg", ".bin"];
 
+/// Is this the name of an on-board log? A card written by ArduPilot spells
+/// the suffix in capitals.
+pub fn is_log_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    LOG_SUFFIXES.iter().any(|s| name.ends_with(s))
+}
+
 /// The waits of the protocol, in seconds. A test shortens them.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
@@ -344,7 +351,7 @@ impl LogService {
         let mut out: Vec<(f64, Value)> = Vec::new();
         for item in names.flatten() {
             let name = item.file_name().to_string_lossy().into_owned();
-            if !LOG_SUFFIXES.iter().any(|s| name.ends_with(s)) {
+            if !is_log_name(&name) {
                 continue;
             }
             let path = Path::new(&directory).join(&name);

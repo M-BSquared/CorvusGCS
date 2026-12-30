@@ -1,9 +1,8 @@
 //! A minimal ULog reader (`ulog.py`): the header, the definitions, the
 //! topics a review asks for, the log messages and the dropouts.
 //!
-//! An ArduPilot DataFlash log reaches this reader too (it lands in the same
-//! folder) and is refused with the sentence Python gives, because it is a
-//! different container.
+//! An ArduPilot DataFlash log is a different container and is refused here with
+//! the sentence Python gave. The review asks [`super::dataflash`] for it first.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -272,6 +271,8 @@ pub struct ULog {
     /// topic -> multi id -> field -> values
     pub data: BTreeMap<String, BTreeMap<u8, HashMap<String, Col>>>,
     pub truncated: bool,
+    /// Set when the topics were laid out from an ArduPilot DataFlash log.
+    pub dataflash: Option<super::dataflash::Dataflash>,
 }
 
 impl ULog {
@@ -522,6 +523,30 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// A file cut short (power lost mid write) is not an error: everything up to
 /// the cut is returned with `truncated` set.
 pub fn read(blob: &[u8], topics: Option<&[&str]>) -> Result<ULog, UlogError> {
+    check_header(blob)?;
+    let mut log = ULog {
+        start_timestamp: u64_at(blob, 8).unwrap_or(0),
+        ..ULog::default()
+    };
+    let wanted: Option<std::collections::HashSet<&str>> = topics.map(|t| t.iter().copied().collect());
+
+    let mut layouts: HashMap<String, Arc<Layout>> = HashMap::new();
+    let mut subscriptions: HashMap<u16, Sink> = HashMap::new();
+    let truncated = each_message(blob, |msg_type, body| {
+        let _ = handle(
+            &mut log,
+            &mut layouts,
+            &mut subscriptions,
+            wanted.as_ref(),
+            msg_type,
+            body,
+        );
+    });
+    log.truncated = truncated;
+    Ok(log)
+}
+
+fn check_header(blob: &[u8]) -> Result<(), UlogError> {
     if blob.len() > MAX_FILE_BYTES {
         return Err(UlogError("log is too large to review".into()));
     }
@@ -536,14 +561,11 @@ pub fn read(blob: &[u8], topics: Option<&[&str]>) -> Result<ULog, UlogError> {
         }
         return Err(UlogError("not a ULog file".into()));
     }
-    let mut log = ULog {
-        start_timestamp: u64_at(blob, 8).unwrap_or(0),
-        ..ULog::default()
-    };
-    let wanted: Option<std::collections::HashSet<&str>> = topics.map(|t| t.iter().copied().collect());
+    Ok(())
+}
 
-    let mut layouts: HashMap<String, Arc<Layout>> = HashMap::new();
-    let mut subscriptions: HashMap<u16, Sink> = HashMap::new();
+/// Hands every message to `on`; true when the last one was cut short.
+fn each_message(blob: &[u8], mut on: impl FnMut(u8, &[u8])) -> bool {
     let total = blob.len();
     let mut offset = HEADER_BYTES;
 
@@ -553,21 +575,86 @@ pub fn read(blob: &[u8], topics: Option<&[&str]>) -> Result<ULog, UlogError> {
         let body_start = offset + 3;
         let body_end = body_start + size;
         if body_end > total {
-            log.truncated = true;
-            break;
+            return true;
         }
-        let body = &blob[body_start..body_end];
         offset = body_end;
-        let _ = handle(
-            &mut log,
-            &mut layouts,
-            &mut subscriptions,
-            wanted.as_ref(),
-            msg_type,
-            body,
-        );
+        on(msg_type, &blob[body_start..body_end]);
     }
-    Ok(log)
+    false
+}
+
+/// One instance of a topic, without its data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopicInfo {
+    pub name: String,
+    pub multi_id: u8,
+    pub count: u64,
+    /// The numeric fields and how many elements each has.
+    pub fields: Vec<(String, usize)>,
+}
+
+/// What a log holds: its topics, without decoding their data, and the
+/// parameters the vehicle flew with.
+pub fn catalog(blob: &[u8]) -> Result<(Vec<TopicInfo>, BTreeMap<String, f64>), UlogError> {
+    check_header(blob)?;
+    let mut formats: HashMap<String, Format> = HashMap::new();
+    let mut topics: Vec<TopicInfo> = Vec::new();
+    let mut ids: HashMap<u16, usize> = HashMap::new();
+    let mut params = BTreeMap::new();
+    each_message(blob, |kind, body| match kind {
+        b'F' => {
+            let (name, fields) = parse_format(&lossy(body));
+            formats.insert(name, fields);
+        }
+        b'A' => {
+            let (Some(&multi_id), Some(id)) = (body.first(), u16_at(body, 1)) else {
+                return;
+            };
+            let name = lossy(slice(body, 3, usize::MAX));
+            if let Some(at) = topics.iter().position(|t| t.name == name && t.multi_id == multi_id) {
+                ids.insert(id, at);
+                return;
+            }
+            let Some((flat, _)) = formats.get(&name).and_then(|f| build_layout(f, &formats, "", 0).ok()) else {
+                return;
+            };
+            let fields = flat
+                .into_iter()
+                .filter(|f| f.prim != Prim::Char && f.name != "timestamp" && !is_padding(&f.name))
+                .map(|f| (f.name, f.count))
+                .collect();
+            ids.insert(id, topics.len());
+            topics.push(TopicInfo {
+                name,
+                multi_id,
+                count: 0,
+                fields,
+            });
+        }
+        b'D' => {
+            if let Some(at) = u16_at(body, 0).and_then(|id| ids.get(&id)) {
+                topics[*at].count += 1;
+            }
+        }
+        // `Q` carries the firmware's defaults, not what was set.
+        b'P' => {
+            let Some(&len) = body.first() else { return };
+            let key = lossy(slice(body, 1, 1 + usize::from(len)));
+            let Some((kind, name)) = key.split_once(' ') else {
+                return;
+            };
+            let value = match read_value(kind, slice(body, 1 + usize::from(len), usize::MAX)) {
+                Some(Scalar::Int(i)) => i as f64,
+                Some(Scalar::Float(f)) => f,
+                _ => return,
+            };
+            params.insert(name.to_string(), value);
+        }
+        _ => {}
+    });
+    topics.retain(|t| t.count > 0 && !t.fields.is_empty());
+    topics.sort_by(|a, b| (&a.name, a.multi_id).cmp(&(&b.name, b.multi_id)));
+    Ok((topics, params))
 }
 
 fn handle(
