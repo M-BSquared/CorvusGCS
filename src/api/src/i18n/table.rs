@@ -143,6 +143,8 @@ impl Table {
             if bare.trim().is_empty() {
                 continue;
             }
+            // `tr_fmt` asks for the text with its holes, which no pattern has to vouch for
+            exact.insert(key.clone(), value.clone());
             let suffix = key[last..].to_string();
             source.push_str(&regex::escape(&suffix));
             source.push('$');
@@ -305,6 +307,13 @@ mod tests {
             t.lookup("The approach is too steep, so the upload is refused. Lower it."),
             Some("The approach is too steep, deshalb wird das Hochladen abgelehnt. Lower it.".into())
         );
+    }
+
+    #[test]
+    fn a_text_is_found_with_its_holes() {
+        let t = table(&[("{from} to {to}", "{from} bis {to}")]);
+        assert_eq!(t.lookup("{from} to {to}"), Some("{from} bis {to}".into()));
+        assert_eq!(t.lookup("from here to there"), None);
     }
 
     #[test]
