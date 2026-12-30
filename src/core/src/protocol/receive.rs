@@ -90,6 +90,10 @@ const MAV_TYPE: &[(i64, &str)] = &[
     (19, "VTOL_DUOROTOR"),
     (20, "VTOL_QUADROTOR"),
     (21, "VTOL_TILTROTOR"),
+    (22, "VTOL_FIXEDROTOR"),
+    (23, "VTOL_TAILSITTER"),
+    (24, "VTOL_TILTWING"),
+    (25, "VTOL_RESERVED5"),
 ];
 
 /// One received frame: the message (or the bytes of one this dialect does not
@@ -148,6 +152,11 @@ pub trait ReceiveHost: Send + Sync {
     fn connection_ready(&self) -> bool;
     fn send(&self, msg: Message) -> Result<bool, String>;
     fn lock(&self) -> &PriorityLock;
+    /// How long after an ACCEPTED the vehicle may still refuse this command
+    /// (`Dialect::early_ack_settle_s`), 0 when the first answer is the answer.
+    fn early_ack_settle_s(&self, _command: i64) -> f64 {
+        0.0
+    }
     fn wait_event(&self, event: &Event, timeout: f64) -> bool {
         event.wait(timeout)
     }
@@ -435,6 +444,9 @@ struct PendingAck {
 #[derive(Default)]
 struct PendingInner {
     result: Option<i64>,
+    /// How many final results came: PX4 before v1.18 may accept a mode
+    /// change in its receiver and refuse it in its commander.
+    answers: u32,
     interim_result: Option<i64>,
     in_progress: bool,
 }
@@ -739,12 +751,22 @@ impl ReceivePath {
             inner.interim_result = Some(result);
         } else {
             inner.result = Some(result);
+            inner.answers += 1;
             drop(inner);
             pending.event.set();
         }
     }
 
     fn dispatch_state(&self, host: &dyn ReceiveHost, frame: &Frame, msg: &Message, name: &str) {
+        // A camera or a companion under the vehicle's system id has an
+        // attitude and a battery of its own; those are not the aircraft's.
+        let of_the_aircraft = matches!(
+            name,
+            "GLOBAL_POSITION_INT" | "ATTITUDE" | "VFR_HUD" | "GPS_RAW_INT" | "SYS_STATUS" | "EXTENDED_SYS_STATE"
+        );
+        if of_the_aircraft && !self.is_from_autopilot(host, frame) {
+            return;
+        }
         match name {
             "HEARTBEAT" => self.handle_heartbeat(host, frame, msg),
             "GLOBAL_POSITION_INT" => {
@@ -830,6 +852,10 @@ impl ReceivePath {
                     .ok()
                     .and_then(|i| GPS_FIX.get(i))
                     .map_or_else(|| format!("FIX_{fix_type}"), |f| (*f).to_string());
+                // 255 is "not known", not a sky full of satellites.
+                let satellites = Some(int_attr(msg, "satellites_visible", 0))
+                    .filter(|n| *n != 255)
+                    .unwrap_or(0);
                 let eph = int_attr(msg, "eph", 0);
                 let hdop = if eph != 65535 && eph > 0 {
                     eph as f64 / 100.0
@@ -846,7 +872,7 @@ impl ReceivePath {
                     host,
                     vec![
                         ("gps_fix", json!(fix)),
-                        ("gps_satellites", json!(int_attr(msg, "satellites_visible", 0))),
+                        ("gps_satellites", json!(satellites)),
                         ("gps_hdop", json!(py_round(hdop, 1))),
                         ("gps_vdop", json!(py_round(vdop, 1))),
                         ("gps_h_acc", json!(gps_accuracy_m(int_attr(msg, "h_acc", 0)))),
@@ -870,7 +896,11 @@ impl ReceivePath {
                     0.0
                 };
                 let reported = if remaining != -1 { remaining } else { -1 };
-                let prearm = prearm_ok(msg);
+                let marked = prearm_ok(msg);
+                let prearm = marked.or_else(|| {
+                    let says_it = host.dialect().readiness_in_health_only(host.firmware_version());
+                    says_it.then(|| int_attr(msg, "onboard_control_sensors_health", 0) & PREARM_BIT != 0)
+                });
                 let mut battery = host.battery_fields(voltage, current, reported);
                 let source = battery
                     .get("battery_source")
@@ -886,7 +916,10 @@ impl ReceivePath {
                 fields.insert("gps_health".into(), json!(sensor_health(msg, GPS_SENSOR_BIT)));
                 fields.extend(battery);
                 host.store_update(fields);
-                host.note_prearm_state(prearm);
+                // In the air the health bit is about arming in this mode, not
+                // about a fault: nothing to ask the vehicle for.
+                let flying = marked.is_none() && host.armed_now();
+                host.note_prearm_state(prearm.filter(|_| !flying));
             }
             "BATTERY_STATUS" => host.handle_battery_status(msg),
             "SYSTEM_TIME" => {
@@ -1134,9 +1167,31 @@ impl ReceivePath {
     /// over (a second calibration, a second takeoff target).
     fn await_final_ack(&self, host: &dyn ReceiveHost, pending: &PendingAck, timeout: f64) -> i64 {
         if host.wait_event(&pending.event, timeout) {
-            return pending.inner().result.unwrap_or(-1);
+            return self.answer(host, pending);
         }
         constant_or("MAV_RESULT_IN_PROGRESS", 5)
+    }
+
+    /// What ended a wait: the vehicle's result, or an abort that is waiting
+    /// for this command to get out of its way.
+    fn answer(&self, host: &dyn ReceiveHost, pending: &PendingAck) -> i64 {
+        let result = pending.inner().result;
+        result.unwrap_or(if host.lock().abort_waits_behind() { -3 } else { -1 })
+    }
+
+    /// An ACCEPTED that is not the last word yet: the vehicle's own refusal
+    /// may follow within `settle` seconds, and it is the one that counts.
+    fn settle_early_ack(&self, host: &dyn ReceiveHost, pending: &PendingAck, settle: f64) -> i64 {
+        {
+            let inner = pending.inner();
+            if inner.answers > 1 {
+                return inner.result.unwrap_or(-1);
+            }
+            // Under the inner lock, so an answer that lands now sets it again.
+            pending.event.clear();
+        }
+        host.wait_event(&pending.event, settle);
+        pending.inner().result.unwrap_or(-1)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1232,6 +1287,8 @@ impl ReceivePath {
         let link = host.link_generation();
         let pending = PendingAck::new(accept_in_progress, interim);
         self.st().pending_acks.insert(command, Arc::clone(&pending));
+        let wake = Arc::clone(&pending);
+        host.lock().on_abort(Some(Box::new(move || wake.event.set())));
         let outcome = (|| -> i64 {
             for attempt in 0..=retries {
                 if link != host.link_generation() || !host.connection_ready() {
@@ -1252,7 +1309,16 @@ impl ReceivePath {
                     return -2;
                 }
                 if host.wait_event(&pending.event, timeout) {
-                    return pending.inner().result.unwrap_or(-1);
+                    let result = self.answer(host, &pending);
+                    let settle = host.early_ack_settle_s(command);
+                    if result == constant_or("MAV_RESULT_ACCEPTED", 0) && settle > 0.0 {
+                        return self.settle_early_ack(host, &pending, settle);
+                    }
+                    return result;
+                }
+                // An abort that came just before the waker was in place.
+                if host.lock().abort_waits_behind() {
+                    return -3;
                 }
                 let (interim_result, in_progress) = {
                     let inner = pending.inner();
@@ -1271,6 +1337,7 @@ impl ReceivePath {
             }
             -1
         })();
+        host.lock().on_abort(None);
         let mut st = self.st();
         if st.pending_acks.get(&command).is_some_and(|p| Arc::ptr_eq(p, &pending)) {
             st.pending_acks.remove(&command);

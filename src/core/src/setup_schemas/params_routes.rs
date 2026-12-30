@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Map, Value};
 
 use super::param_metadata::ParamMetadataCache;
-use super::routes::handles;
+use super::routes::{handles, target};
 use crate::bridge::Bridge;
 use crate::buffer::Sink;
 use crate::core::Core;
@@ -200,9 +200,10 @@ fn api_params(core: &Core, _req: &Request) -> Response {
     }))
 }
 
-fn api_params_download(core: &Core, _req: &Request) -> Response {
-    let Some(h) = handles(core) else {
-        return refuse(503, "not connected");
+fn api_params_download(core: &Core, req: &Request) -> Response {
+    let h = match target(core, req) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     if h.bridge.request_param_list() {
         return Response::json(json!({"ok": true, "state": "downloading"}));
@@ -226,8 +227,9 @@ fn api_set(core: &Core, req: &Request) -> Response {
     let Some(value) = number(payload.get("value")) else {
         return refuse(400, "value must be a number");
     };
-    let Some(h) = handles(core) else {
-        return refuse(503, "not connected");
+    let h = match target(core, req) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     if h.bridge.set_param(&name, value) {
         return Response::json(json!({"ok": true}));
@@ -275,8 +277,9 @@ fn api_verify(core: &Core, req: &Request) -> Response {
         };
         clean.push((name.to_string(), value));
     }
-    let Some(h) = handles(core) else {
-        return refuse(503, "not connected");
+    let h = match target(core, req) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     match h.bridge.verify_params(&clean, &read) {
         Some(mut result) => {
@@ -321,8 +324,9 @@ fn api_upload(core: &Core, req: &Request) -> Response {
         };
         clean.push((name, value));
     }
-    let Some(h) = handles(core) else {
-        return refuse(503, "not connected");
+    let h = match target(core, req) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     let count = clean.len();
     if h.bridge.start_param_upload(clean) {

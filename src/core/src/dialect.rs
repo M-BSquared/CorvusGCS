@@ -636,6 +636,37 @@ fn actuator_test(motor: i64, value: f64, timeout_s: f64) -> CommandPlan {
     )
 }
 
+/// The place of each motor in ArduPilot's test order, by frame class and type
+/// (`AP_MotorsMatrix.cpp`, the last column of every motor table, Copter 4.6).
+/// DO_MOTOR_TEST names that place, not the motor.
+fn ap_test_order(class: i64, kind: i64) -> Option<&'static [i64]> {
+    Some(match (class, kind) {
+        (1, 0 | 6 | 16) => &[2, 4, 1, 3],
+        (1, 1 | 2 | 3 | 4 | 5 | 17) => &[1, 3, 4, 2],
+        (1, 12 | 18) => &[2, 1, 3, 4],
+        (1, 13) => &[1, 4, 3, 2],
+        (1, 14 | 19) => &[1, 2, 3, 4],
+        (2, 0) => &[1, 4, 5, 2, 6, 3],
+        (2, 1 | 3) => &[2, 5, 6, 3, 1, 4],
+        (2, 13) => &[1, 6, 5, 4, 3, 2],
+        (2, 14) => &[1, 2, 3, 4, 5, 6],
+        (3, 0 | 1 | 3) => &[1, 5, 2, 4, 8, 6, 7, 3],
+        (3, 2) => &[7, 3, 6, 4, 8, 2, 1, 5],
+        (3, 15) => &[5, 1, 6, 8, 4, 2, 3, 7],
+        (3, 13) => &[1, 8, 7, 6, 5, 4, 3, 2],
+        (3, 14) => &[1, 2, 3, 4, 5, 6, 7, 8],
+        (4, 0..=3) => &[1, 7, 5, 3, 8, 2, 4, 6],
+        (4, 14) => &[1, 2, 3, 4, 5, 6, 7, 8],
+        (4, 12 | 18) => &[3, 1, 5, 7, 4, 2, 6, 8],
+        (5, 10) => &[1, 2, 3, 4, 5, 6],
+        (5, 11) => &[3, 1, 5, 4, 2, 6],
+        (5, _) => &[2, 5, 6, 4, 1, 3],
+        (12, 0 | 1) => &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        (14, 0 | 1 | 14) => &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        _ => return None,
+    })
+}
+
 fn do_motor_test(motor: i64, throttle_pct: f64, timeout_s: f64) -> CommandPlan {
     CommandPlan::new(
         constant_or("MAV_CMD_DO_MOTOR_TEST", 209),
@@ -896,6 +927,12 @@ impl Dialect {
             Stack::ArduPilot => &["PreArm: ", "Arm: "],
             Stack::Generic | Stack::Betaflight => &["Preflight Fail: ", "PreArm: "],
         }
+    }
+
+    /// PX4 since v1.14 reports "can be armed" in the health bits of SYS_STATUS
+    /// alone and never marks the check as present or enabled.
+    pub fn readiness_in_health_only(&self, firmware: Option<(i64, i64, i64)>) -> bool {
+        self.stack == Stack::Px4 && firmware.is_some_and(|(major, minor, _)| (major, minor) >= (1, 14))
     }
 
     pub fn prearm_report_complete(&self) -> bool {
@@ -1368,6 +1405,21 @@ impl Dialect {
         }
     }
 
+    /// How long after an ACCEPTED this stack may still refuse `command`, 0
+    /// when the first answer is the last. PX4 before v1.18 acknowledges a mode
+    /// change in its MAVLink receiver, before the commander has looked at it;
+    /// the commander's own answer follows a few milliseconds later.
+    pub fn early_ack_settle_s(&self, command: i64, firmware: Option<(i64, i64, i64)>) -> f64 {
+        let early = self.stack == Stack::Px4
+            && command == constant_or("MAV_CMD_DO_SET_MODE", 176)
+            && firmware.is_none_or(|(major, minor, _)| (major, minor) < (1, 18));
+        if early {
+            0.5
+        } else {
+            0.0
+        }
+    }
+
     /// Spins one motor on the bench: PX4 through the actuator test (it has no
     /// DO_MOTOR_TEST handler), everyone else through DO_MOTOR_TEST.
     pub fn motor_test(&self, motor: i64, throttle_pct: f64, duration_s: f64) -> CommandPlan {
@@ -1382,6 +1434,29 @@ impl Dialect {
             Stack::Px4 => actuator_test(motor, f64::NAN, 0.0),
             _ => do_motor_test(motor, 0.0, 0.0),
         }
+    }
+
+    /// The parameters that say which motor a motor test number spins, `None`
+    /// where the number is the motor's own. A plane keeps the frame of its lift
+    /// motors under names of its own; a rover has the same two names with other
+    /// meanings, and its numbers are throttle and steering.
+    pub fn motor_frame_params(&self, mav_type: i64) -> Option<[&'static str; 2]> {
+        match (self.stack, vehicle_class(mav_type)) {
+            (Stack::ArduPilot, VehicleClass::Copter) => Some(["FRAME_CLASS", "FRAME_TYPE"]),
+            (Stack::ArduPilot, VehicleClass::Plane) => Some(["Q_FRAME_CLASS", "Q_FRAME_TYPE"]),
+            _ => None,
+        }
+    }
+
+    /// What this vehicle calls `motor` in a motor test, with the frame class and
+    /// type of `motor_frame_params`; `None` where the order is not known.
+    pub fn motor_test_number(&self, motor: i64, mav_type: i64, frame: Option<(i64, i64)>) -> Option<i64> {
+        if self.motor_frame_params(mav_type).is_none() {
+            return Some(motor);
+        }
+        let (class, kind) = frame?;
+        let index = usize::try_from(motor - 1).ok()?;
+        ap_test_order(class, kind)?.get(index).copied()
     }
 
     /// The flight mode that is the autotune on this vehicle, or "".
@@ -1557,4 +1632,55 @@ pub enum LiveMode {
     Flat(i64),
     /// Anything else (a text, a float): never adopted.
     Other,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_motor_test_names_the_motor_the_way_the_stack_does() {
+        let ap = dialect_for_stack(Stack::ArduPilot);
+        let on = |frame| (1..=4).map(|m| ap.motor_test_number(m, 2, frame)).collect::<Vec<_>>();
+        assert_eq!(on(Some((1, 1))), [Some(1), Some(3), Some(4), Some(2)], "Quad X");
+        assert_eq!(on(Some((1, 0))), [Some(2), Some(4), Some(1), Some(3)], "Quad Plus");
+        assert_eq!(ap.motor_test_number(1, 2, None), None, "the frame was not read");
+        assert_eq!(
+            ap.motor_test_number(1, 2, Some((7, 0))),
+            None,
+            "a tricopter is not a matrix"
+        );
+        assert_eq!(
+            dialect_for_stack(Stack::Px4).motor_test_number(3, 2, Some((1, 1))),
+            Some(3)
+        );
+        for kind in 0..5 {
+            // A rover's FRAME_CLASS 1 is no Quad, and 2 is its steering.
+            assert_eq!(ap.motor_test_number(2, 10, Some((1, kind))), Some(2));
+        }
+        assert_eq!(ap.motor_frame_params(10), None);
+        assert_eq!(ap.motor_frame_params(1), Some(["Q_FRAME_CLASS", "Q_FRAME_TYPE"]));
+        for class in 0..20 {
+            for kind in 0..25 {
+                let Some(order) = ap_test_order(class, kind) else {
+                    continue;
+                };
+                let mut sorted = order.to_vec();
+                sorted.sort_unstable();
+                assert_eq!(sorted, (1..=order.len() as i64).collect::<Vec<_>>(), "{class}/{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn readiness_and_early_answers_depend_on_the_px4_version() {
+        let px4 = dialect_for_stack(Stack::Px4);
+        assert!(px4.readiness_in_health_only(Some((1, 16, 0))));
+        assert!(!px4.readiness_in_health_only(Some((1, 13, 3))) && !px4.readiness_in_health_only(None));
+        let mode = constant_or("MAV_CMD_DO_SET_MODE", 176);
+        assert!(px4.early_ack_settle_s(mode, Some((1, 17, 0))) > 0.0 && px4.early_ack_settle_s(mode, None) > 0.0);
+        assert_eq!(px4.early_ack_settle_s(mode, Some((1, 18, 0))), 0.0);
+        assert_eq!(px4.early_ack_settle_s(400, Some((1, 16, 0))), 0.0);
+        assert_eq!(dialect_for_stack(Stack::ArduPilot).early_ack_settle_s(mode, None), 0.0);
+    }
 }

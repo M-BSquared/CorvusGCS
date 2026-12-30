@@ -93,6 +93,9 @@ impl Module for TakModule {
                 eprintln!("tak: the identity was not saved: {e}");
             }
         }
+        if let Some(hub) = core.service::<crate::hub::StoreHub>() {
+            self.service.follow(hub);
+        }
         self.service.start(settings, core.store())
     }
 

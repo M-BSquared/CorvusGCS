@@ -84,7 +84,20 @@ pub const RECONNECT_MIN_S: f64 = 0.1;
 /// `DO_AUTOTUNE_ENABLE` only when spoken to, so the tune's progress needs
 /// the command re-sent at a regular interval (the PX4 user guide's own
 /// polling cadence).
-pub const AUTOTUNE_POLL_S: f64 = 2.0;
+pub const AUTOTUNE_POLL_S: f64 = 0.5;
+
+/// How old the last sign of a running tune may be for the poll to go on. PX4
+/// shows the end of a tune for 2 s; after that the same command, which is
+/// also the start command, would start a new one in flight.
+const AUTOTUNE_PROOF_S: f64 = 1.4;
+
+/// A second sender on a UDP port that has been silent this long (an old
+/// address of the vehicle) is no longer sent to. The only one always is.
+const UDP_CLIENT_TIMEOUT_S: f64 = 10.0;
+
+/// How long a reconnect waits for the aircraft it flew once another one on
+/// the same link has been heard.
+const FLOWN_VEHICLE_WAIT_S: f64 = 4.0;
 const HEARTBEAT_WARN_TIMEOUT_SERIAL: f64 = 6.0;
 const HEARTBEAT_WARN_TIMEOUT_UDP: f64 = 3.0;
 const HEARTBEAT_DROP_TIMEOUT_SERIAL: f64 = 15.0;
@@ -270,6 +283,11 @@ struct State {
     last_error: String,
     reconnect_attempt: i64,
     autotune_poll_at: f64,
+    /// When the vehicle last said that the tune runs.
+    autotune_heard_at: f64,
+    /// The connection and the system it last flew, so a reconnect looks for
+    /// the same aircraft before it takes another one on the same link.
+    flown: Option<(String, u8)>,
 }
 
 /// The bridge's state and the host its engines ask.
@@ -313,7 +331,16 @@ pub struct Bridge {
     shared: Arc<Shared>,
 }
 
+/// Said when a motor test may spin another motor than the one named.
+pub const MOTOR_ORDER_UNKNOWN: &str =
+    "The test order of this frame is not known to Corvus: another motor than the one named may spin";
+
 impl Bridge {
+    /// Are both handles on the same link?
+    pub fn same_as(&self, other: &Bridge) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     pub fn new(store: Arc<VehicleStateStore>, config: BridgeConfig) -> Bridge {
         let initial_usb = detect_serial_is_usb(&config.connection);
         Bridge {
@@ -349,6 +376,8 @@ impl Bridge {
                     last_error: String::new(),
                     reconnect_attempt: 1,
                     autotune_poll_at: 0.0,
+                    autotune_heard_at: 0.0,
+                    flown: None,
                 }),
                 threads: Mutex::new(Threads::default()),
                 lifecycle: Mutex::new(()),
@@ -411,7 +440,10 @@ impl Bridge {
         sh.store.set_disconnected();
         ReceiveHost::cancel_mission_upload(sh.as_ref());
         sh.receive.cancel_pending_commands(sh.as_ref());
-        if let Some(conn) = sh.conn.write().unwrap_or_else(|e| e.into_inner()).take() {
+        // Taken in a statement of its own: closing may wait for the device, and
+        // nobody who asks for the connection must wait with it.
+        let conn = sh.conn.write().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(conn) = conn {
             conn.close();
             sh.generation.fetch_add(1, Ordering::SeqCst);
         }
@@ -450,6 +482,9 @@ impl Bridge {
         validate_connection(connection)?;
         if self.shared.connection() != connection {
             self.shared.fleet_tracker.forget();
+            // Another connection may lead to another aircraft with the same
+            // system id: its place, version and warnings are not this one's.
+            self.shared.store.forget_vehicle();
         }
         let is_usb = detect_serial_is_usb(connection);
         self.shared.serial_is_usb.store(is_usb, Ordering::Relaxed);
@@ -784,7 +819,8 @@ impl Shared {
             self.receive.cancel_pending_commands(self.as_ref());
             // Close this cycle's tlog so a reconnect opens a fresh file.
             self.tlog.stop_tlog(self.as_ref());
-            if let Some(conn) = self.conn.write().unwrap_or_else(|e| e.into_inner()).take() {
+            let conn = self.conn.write().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(conn) = conn {
                 conn.close();
                 self.generation.fetch_add(1, Ordering::SeqCst);
             }
@@ -853,6 +889,7 @@ impl Shared {
         let mut opts = Options {
             source_system: GCS_SYSTEM_ID,
             source_component: GCS_COMPONENT_ID,
+            udp_timeout: UDP_CLIENT_TIMEOUT_S,
             ..Options::default()
         };
         let device = if self.is_serial() {
@@ -905,9 +942,17 @@ impl Shared {
         self.send_gcs_heartbeat();
         self.start_gcs_heartbeat();
         self.log_line("info", "Waiting for heartbeat …");
-        let Some((system, component, hb)) = self.wait_vehicle_heartbeat(&opened, HEARTBEAT_WAIT_S, generation) else {
+        let flown = self
+            .st()
+            .flown
+            .clone()
+            .filter(|(on, _)| *on == conn_str)
+            .map(|(_, system)| system);
+        let Some((system, component, hb)) = self.wait_vehicle_heartbeat(&opened, HEARTBEAT_WAIT_S, generation, flown)
+        else {
             return Err("No heartbeat received".into());
         };
+        self.st().flown = Some((conn_str.clone(), system));
         {
             let mut st = self.st();
             st.target = (
@@ -947,6 +992,13 @@ impl Shared {
         if !previous.is_empty() && previous != vehicle_id {
             // Another aircraft than the one this store described.
             self.store.forget_vehicle();
+            if let Some(before) = flown.filter(|before| *before != system) {
+                let text = format!(
+                    "This link lost vehicle {before} and now flies vehicle {system}. Every command goes to vehicle {system}"
+                );
+                self.console_publish("LINK", &text, "warning");
+                self.store.merge_warning(&text, "critical", None, MAX_WARNINGS, None);
+            }
         }
         self.log_line(
             "info",
@@ -998,9 +1050,17 @@ impl Shared {
         conn: &Arc<Connection>,
         timeout: f64,
         generation: u64,
+        flown: Option<u8>,
     ) -> Option<(u8, u8, Message)> {
         let deadline = clock::monotonic() + timeout;
+        // Another aircraft than the one flown, and when it was first heard.
+        let mut other: Option<(f64, (u8, u8, Message))> = None;
         loop {
+            if let Some((_, found)) = other
+                .take_if(|(at, _)| clock::monotonic() - *at > FLOWN_VEHICLE_WAIT_S || clock::monotonic() >= deadline)
+            {
+                return Some(found);
+            }
             if self.stopping() || self.superseded(generation) {
                 return None;
             }
@@ -1014,7 +1074,11 @@ impl Shared {
                 Ok(frames) => frames,
                 Err(_) => return None,
             };
-            let nothing_came = got.is_empty();
+            // Empty does not mean silent: a read may end inside a frame, or
+            // hold only a message this build does not know.
+            if got.is_empty() && clock::monotonic() - from < 0.005 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             for r in got {
                 let Ok(msg) = r.message else { continue };
                 if msg.name() != "HEARTBEAT" {
@@ -1027,7 +1091,14 @@ impl Shared {
                     raw: None,
                 };
                 if is_vehicle_heartbeat(&frame) {
-                    return Some((r.frame.sysid, r.frame.compid, msg));
+                    let found = (r.frame.sysid, r.frame.compid, msg);
+                    if flown.is_none_or(|system| system == found.0) {
+                        return Some(found);
+                    }
+                    if other.is_none() {
+                        other = Some((clock::monotonic(), found));
+                    }
+                    continue;
                 }
                 self.log_line(
                     "info",
@@ -1036,11 +1107,6 @@ impl Shared {
                         r.frame.sysid, r.frame.compid
                     ),
                 );
-            }
-            // A transport that answers "nothing" the instant it is asked is
-            // not going to start answering differently.
-            if nothing_came && clock::monotonic() - from < wait_for / 2.0 {
-                return None;
             }
         }
     }
@@ -1146,8 +1212,15 @@ impl Shared {
             // The autotune poll rides the heartbeat for the same reason: it is
             // the bridge's own steady cadence and lifetime, and the tune is
             // silent unless the command keeps arriving.
-            self.autotune_poll_tick();
-            self.interruptible_sleep(1.0);
+            let next = clock::monotonic() + 1.0;
+            loop {
+                self.autotune_poll_tick();
+                let left = next - clock::monotonic();
+                if left <= 0.0 || self.stopping() || !self.running.load(Ordering::SeqCst) {
+                    break;
+                }
+                self.interruptible_sleep(left.min(AUTOTUNE_POLL_S));
+            }
         }
     }
 
@@ -1173,13 +1246,19 @@ impl Shared {
             .store
             .get("autotune_state")
             .is_some_and(|v| v.as_str() == Some("running"));
-        {
+        let silent = {
             let mut st = self.st();
             let now = clock::monotonic();
-            if !running || now - st.autotune_poll_at < AUTOTUNE_POLL_S {
+            // A little under the period, or a late wake would skip every other poll.
+            if !running || now - st.autotune_poll_at < AUTOTUNE_POLL_S * 0.8 {
                 return;
             }
             st.autotune_poll_at = now;
+            now - st.autotune_heard_at > AUTOTUNE_PROOF_S
+        };
+        if silent {
+            self.engines.setup.lose_autotune(self);
+            return;
         }
         let plan = dialect.autotune_plan(mav_type, true);
         if !plan.ok() {
@@ -1238,11 +1317,9 @@ impl Shared {
                 if !me.running.load(Ordering::SeqCst) || me.conn().is_none() {
                     return;
                 }
-                if me
-                    .store
-                    .get("px4_version")
-                    .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()))
-                {
+                // This connection's own answer: the store may still show the
+                // version from before the link dropped.
+                if me.st().firmware.is_some() {
                     return;
                 }
                 let nan = f64::NAN;
@@ -1688,6 +1765,18 @@ impl Shared {
 }
 
 impl ReceiveHost for Shared {
+    fn early_ack_settle_s(&self, command: i64) -> f64 {
+        let (dialect, firmware) = {
+            let st = self.st();
+            (st.dialect, st.firmware)
+        };
+        let settle = dialect.early_ack_settle_s(command, firmware);
+        if RequestsHost::is_slow_link(self) {
+            settle * 2.0
+        } else {
+            settle
+        }
+    }
     fn target(&self) -> (u8, u8) {
         self.st().target
     }
@@ -2079,6 +2168,9 @@ impl RequestHost for Shared {
 }
 
 impl ParamHost for Shared {
+    fn command_lock(&self) -> Option<&PriorityLock> {
+        Some(&self.op_lock)
+    }
     fn now(&self) -> f64 {
         clock::monotonic()
     }
@@ -2182,6 +2274,14 @@ impl FtpHost for Shared {
 }
 
 impl SetupHost for Shared {
+    fn frame(&self) -> Option<(i64, i64)> {
+        let names = {
+            let st = self.st();
+            st.dialect.motor_frame_params(st.mav_type)?
+        };
+        let whole = |name: &str| self.engines.params.entry(name).map(|e| e.value.round() as i64);
+        Some((whole(names[0])?, whole(names[1])?))
+    }
     fn connection_ready(&self) -> bool {
         self.link_ready()
     }
@@ -2228,6 +2328,9 @@ impl SetupHost for Shared {
             .send_command_and_wait(self, command, params, timeout, retries, accept_in_progress, interim)
     }
     fn update_autotune(&self, state: &str, progress: Option<i64>) {
+        if state == "running" {
+            self.st().autotune_heard_at = clock::monotonic();
+        }
         let mut update = vec![("autotune_state", json!(state))];
         if let Some(p) = progress {
             update.push(("autotune_progress", json!(p)));
@@ -2392,7 +2495,6 @@ impl Bridge {
 
     /// Reads the parameters back and writes again what did not stick.
     pub fn verify_params(&self, targets: &[(String, f64)], names: &[String]) -> Option<Value> {
-        let _gate = self.shared.op_lock.lock();
         let report = self
             .shared
             .engines
@@ -2729,7 +2831,34 @@ impl Bridge {
             .tuning_stream(self.shared.as_ref(), enabled, rate_hz)
     }
 
+    /// Reads the frame the motor numbers depend on, unless it is known. Here
+    /// and not under the command lock: it waits for the vehicle.
+    fn read_motor_frame(&self) {
+        let names = {
+            let st = self.shared.st();
+            st.dialect.motor_frame_params(st.mav_type)
+        };
+        if let Some(names) = names.filter(|_| SetupHost::frame(self.shared.as_ref()).is_none()) {
+            self.fetch_params(&names.map(str::to_string), 2.0, false);
+        }
+    }
+
+    /// Will a motor test spin the motor it names? Not on a frame whose test
+    /// order is not known.
+    pub fn motor_order_known(&self, motor: i64) -> bool {
+        let (dialect, mav_type) = {
+            let st = self.shared.st();
+            (st.dialect, st.mav_type)
+        };
+        let frame = SetupHost::frame(self.shared.as_ref());
+        dialect.motor_test_number(motor, mav_type, frame).is_some()
+    }
+
     pub fn motor_test(&self, motor: i64, throttle_pct: f64, duration_s: f64) -> bool {
+        self.read_motor_frame();
+        if !self.motor_order_known(motor) {
+            self.shared.console_publish("MOTOR", MOTOR_ORDER_UNKNOWN, "warning");
+        }
         self.shared
             .engines
             .setup
@@ -2895,6 +3024,18 @@ impl Bridge {
 
     pub fn start_mission(&self, count: i64) -> bool {
         self.shared.flight.start_mission(self.shared.as_ref(), count)
+    }
+
+    /// A point for `start_mission_since`, taken before the upload.
+    pub fn abort_mark(&self) -> u64 {
+        self.shared.op_lock.abort_mark()
+    }
+
+    /// Starts the mission unless an abort ran since `mark`.
+    pub fn start_mission_since(&self, count: i64, mark: u64) -> bool {
+        self.shared
+            .flight
+            .start_mission_since(self.shared.as_ref(), count, mark)
     }
 
     pub fn fly_to_points(&self, points: &Value) -> bool {

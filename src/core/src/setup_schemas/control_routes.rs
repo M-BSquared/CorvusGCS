@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use serde_json::{json, Map, Value};
 
 use super::fields::Values;
-use super::routes::{fetch, fresh, handles, is_ardupilot};
+use super::routes::{fetch, fresh, handles, is_ardupilot, target};
 use super::{ardupilot_motors, ardupilot_mounting, ardupilot_rc, motors, mounting, rc};
 use crate::bridge::Bridge;
 use crate::core::Core;
@@ -47,10 +47,6 @@ fn status_of_lowercase(error: &str) -> u16 {
     } else {
         409
     }
-}
-
-fn not_connected() -> Response {
-    Response::not_ok(503, "not connected")
 }
 
 fn active(core: &Core) -> Option<Handles> {
@@ -153,8 +149,9 @@ fn write_failure(applied: &[Value], bridge: &Bridge, failed: &str) -> Response {
 
 pub(super) fn api_motors_assign(core: &Core, req: &Request) -> Response {
     let payload = req.payload();
-    let Some(h) = handles(core) else {
-        return not_connected();
+    let h = match target(core, req) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     let ardupilot = is_ardupilot(&h);
     let max = if ardupilot {
@@ -292,8 +289,9 @@ pub(super) fn api_motors_assign(core: &Core, req: &Request) -> Response {
 
 pub(super) fn api_rc_calibrate(core: &Core, req: &Request) -> Response {
     let payload = req.payload();
-    let Some(h) = handles(core) else {
-        return not_connected();
+    let h = match target(core, req) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     if armed(&h) {
         return Response::json_status(
@@ -348,8 +346,9 @@ pub(super) fn api_calibrate(core: &Core, req: &Request) -> Response {
         Some(Value::String(s)) if CALIB_SENSORS.contains(&s.to_lowercase().as_str()) => s.to_lowercase(),
         _ => return Response::not_ok(400, "unknown calibration type"),
     };
-    let Some(h) = active(core) else {
-        return not_connected();
+    let h = match target(core, req) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     if h.bridge.calibrate(&sensor) {
         return Response::json(json!({"ok": true}));
@@ -378,8 +377,9 @@ pub(super) fn api_calibrate_position(core: &Core, req: &Request) -> Response {
     if !ACCELCAL_POSITIONS.contains(&position.as_str()) {
         return Response::not_ok(400, "unknown position");
     }
-    let Some(h) = active(core) else {
-        return not_connected();
+    let h = match target(core, req) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     if h.bridge.accel_calibration_position(&position) {
         return Response::json(json!({"ok": true}));
@@ -388,9 +388,10 @@ pub(super) fn api_calibrate_position(core: &Core, req: &Request) -> Response {
     Response::not_ok(status_of(&error), &error)
 }
 
-pub(super) fn api_calibrate_cancel(core: &Core, _req: &Request) -> Response {
-    let Some(h) = active(core) else {
-        return not_connected();
+pub(super) fn api_calibrate_cancel(core: &Core, req: &Request) -> Response {
+    let h = match target(core, req) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     if h.bridge.cancel_calibration() {
         return Response::json(json!({"ok": true}));
@@ -413,8 +414,9 @@ pub(super) fn api_autotune(core: &Core, req: &Request) -> Response {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Response::not_ok(400, "enabled must be boolean"),
     };
-    let Some(h) = active(core) else {
-        return not_connected();
+    let h = match target(core, req) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     if h.bridge.autotune(&axis, enabled) {
         return Response::json(json!({"ok": true}));
@@ -445,8 +447,9 @@ fn rate_stream(
         return Response::not_ok(400, "rate_hz must be between 1 and 50 Hz");
     }
     let rate_hz = rate as i64;
-    let Some(h) = active(core) else {
-        return not_connected();
+    let h = match target(core, req) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     if call(&h.bridge, enabled, rate_hz) {
         return Response::json(json!({"ok": true, "enabled": enabled, "rate_hz": rate_hz}));

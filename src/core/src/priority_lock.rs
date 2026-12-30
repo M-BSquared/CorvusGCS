@@ -25,12 +25,18 @@ struct State {
     aborts_waiting: usize,
     abort_count: u64,
     abort_log: VecDeque<(u64, ThreadId)>,
+    /// Whether the owner is itself counted in `aborts_waiting`.
+    owner_is_abort: bool,
 }
+
+/// Called when an abort starts to wait behind the command that holds the lock.
+type Waker = Box<dyn Fn() + Send>;
 
 #[derive(Default)]
 pub struct PriorityLock {
     state: Mutex<State>,
     changed: Condvar,
+    waker: Mutex<Option<Waker>>,
 }
 
 /// Held while a command runs; releases on drop.
@@ -66,6 +72,14 @@ impl PriorityLock {
             if s.abort_log.len() > ABORT_LOG {
                 s.abort_log.pop_front();
             }
+            if s.owner.is_some() {
+                // Outside the state lock: what is woken asks this lock back.
+                drop(s);
+                if let Some(wake) = self.waker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    wake();
+                }
+                s = self.state();
+            }
             while s.owner.is_some() {
                 s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
             }
@@ -76,6 +90,7 @@ impl PriorityLock {
         }
         s.owner = Some(me);
         s.depth = 1;
+        s.owner_is_abort = priority;
         Guard {
             lock: self,
             registered: priority,
@@ -96,6 +111,19 @@ impl PriorityLock {
     /// (a mission download over a radio) asks between steps and gives way.
     pub fn abort_waiting(&self) -> bool {
         self.state().aborts_waiting > 0
+    }
+
+    /// For the thread that holds the lock: does an abort wait behind it? Its
+    /// own does not count, a newer one does.
+    pub fn abort_waits_behind(&self) -> bool {
+        let s = self.state();
+        s.aborts_waiting > usize::from(s.owner_is_abort)
+    }
+
+    /// What to call when an abort starts to wait, so the command that holds
+    /// the lock can give way at once instead of at its next timeout.
+    pub fn on_abort(&self, wake: Option<Waker>) {
+        *self.waker.lock().unwrap_or_else(|e| e.into_inner()) = wake;
     }
 
     /// A point to ask `aborted_since` about later.

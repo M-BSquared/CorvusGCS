@@ -1350,8 +1350,14 @@ impl MissionEngine {
         });
         let listening = self.listen_for_mission_verdict(host, verdict.as_ref());
         let outcome = (|| -> Option<String> {
+            let asked_at = host.now();
             let ack = self.upload_mission(host, &wire, 0);
             if ack != constant_or("MAV_MISSION_ACCEPTED", 0) {
+                if ack == -1 && self.st().last_request > asked_at {
+                    // The vehicle took items and its last word was lost: which
+                    // of the two missions it holds now, nobody here knows.
+                    self.forget_vehicle_mission(host, "the mission on the vehicle is not known, read it back");
+                }
                 let result = if ack < 0 { ack } else { mission_ack_to_result(ack) };
                 host.command_failure("Mission upload", result);
                 return None;

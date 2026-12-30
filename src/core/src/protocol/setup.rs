@@ -60,6 +60,10 @@ pub trait SetupHost: Send + Sync {
     /// Does the vehicle offer this mode?
     fn has_mode(&self, mode: &str) -> bool;
     fn reset_parameter_cache(&self);
+    /// The frame class and type of `Dialect::motor_frame_params`, once read.
+    fn frame(&self) -> Option<(i64, i64)> {
+        None
+    }
 }
 
 fn accepted() -> i64 {
@@ -259,7 +263,10 @@ impl SetupEngine {
         if !host.connection_ready() {
             return host.command_failure(&format!("Motor test {motor}"), -2);
         }
-        let plan = host.dialect().motor_test(motor, throttle_pct, duration);
+        let number = host.dialect().motor_test_number(motor, host.mav_type(), host.frame());
+        let plan = host
+            .dialect()
+            .motor_test(number.unwrap_or(motor), throttle_pct, duration);
         let result = host.send_command(plan.command, &plan.params, 5.0, 0, false, &[]);
         if result != accepted() {
             return host.command_failure(&format!("Motor test {motor}"), result);
@@ -293,8 +300,9 @@ impl SetupEngine {
         let tested = order.clone();
         order.extend((1..9).filter(|m| !tested.contains(m)));
         let dialect = host.dialect();
+        let (mav, frame) = (host.mav_type(), host.frame());
         for motor in order {
-            let plan = dialect.motor_stop(motor);
+            let plan = dialect.motor_stop(dialect.motor_test_number(motor, mav, frame).unwrap_or(motor));
             let result = host.send_command(plan.command, &plan.params, 2.0, 0, false, &[]);
             if result != accepted() {
                 ok = false;
@@ -550,6 +558,16 @@ impl SetupEngine {
         host.update_autotune("failed", None);
         let text = known_result_text(result).map_or_else(|| format!("result={result}"), str::to_string);
         host.merge_warning(&format!("Autotune refused: {text}"), "warning");
+    }
+
+    /// The vehicle has said nothing about the tune for too long to ask again:
+    /// asking an autopilot that has finished starts the next tune.
+    pub fn lose_autotune(&self, host: &dyn SetupHost) {
+        self.state().autotune_stale = true;
+        host.update_autotune("", None);
+        let text = "Autotune: the vehicle stopped answering, so Corvus does not know whether the tune still runs. Watch the vehicle and take over with the sticks if needed";
+        host.console("AUTOTUNE", text, "warning");
+        host.merge_warning(text, "critical");
     }
 
     // ----------------------------------------------------------- reboot

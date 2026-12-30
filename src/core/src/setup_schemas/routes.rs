@@ -76,6 +76,16 @@ pub(super) fn handles(core: &Core) -> Option<Handles> {
     core.service::<VehicleService>().map(|svc| svc.active())
 }
 
+/// The vehicle a write acts on: the one the request names, else the one being
+/// flown. A page names the vehicle it was read from, so a write that arrives
+/// after a switch never lands on the other one.
+pub(super) fn target(core: &Core, req: &Request) -> Result<Handles, Response> {
+    match core.service::<VehicleService>() {
+        Some(svc) => crate::vehicle::target_of(&svc, req),
+        None => Err(Response::not_ok(503, "not connected")),
+    }
+}
+
 pub(super) fn is_ardupilot(h: &Handles) -> bool {
     h.store.snapshot().get("autopilot_stack").and_then(Value::as_str) == Some("ardupilot")
 }
