@@ -212,3 +212,66 @@ fn a_progress_readout_translates_and_orphan_prose_stays_english() {
         );
     });
 }
+
+/// Every finding, diagram, trace, unit and explanation of a review.
+fn review_texts(review: &Value, out: &mut std::collections::BTreeSet<String>) {
+    let mut add = |v: &Value| {
+        if let Some(t) = v.as_str().filter(|t| has_letter(t)) {
+            out.insert(t.to_string());
+        }
+    };
+    for f in review["findings"].as_array().into_iter().flatten() {
+        add(&f["text"]);
+        add(&f["detail"]);
+    }
+    for p in review["plots"].as_array().into_iter().flatten() {
+        for k in ["title", "group", "unit", "xlabel", "ylabel", "note"] {
+            add(&p[k]);
+        }
+        for s in p["series"].as_array().into_iter().flatten() {
+            add(&s["name"]);
+        }
+    }
+}
+
+fn reviews(v: &Value, out: &mut std::collections::BTreeSet<String>) {
+    match v {
+        Value::Object(m) if m.contains_key("plots") => review_texts(v, out),
+        Value::Object(m) => m.values().for_each(|v| reviews(v, out)),
+        Value::Array(a) => a.iter().for_each(|v| reviews(v, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn a_flight_review_is_translated_in_full() {
+    // units and names that read the same everywhere
+    let same = regex::Regex::new(
+        r"^(m|m/s|m/s\u{b2}|m/s\u{b2} \u{b7} rad/s|deg/s|rad/s|V|A|V / A|%|% / mAh|m / \u{b0}C|\u{b0}C|\u{b5}s|dB|m AMSL|fix|(ESC|IMU|Mag) \d+|Gyro [XYZ]|RC RSSI|[XYZ])$",
+    )
+    .unwrap();
+    let mut texts = std::collections::BTreeSet::new();
+    for e in std::fs::read_dir(repo_root().join("src/core/tests/data/logs")).unwrap() {
+        let path = e.unwrap().path();
+        if path.to_string_lossy().ends_with(".review.json") {
+            let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            reviews(&v, &mut texts);
+        }
+    }
+    assert!(texts.len() > 150, "{}", texts.len());
+    let mut absent = Vec::new();
+    for code in ["de", "dl", "fr"] {
+        with_language(code, || {
+            let active = current().unwrap();
+            for t in texts.iter().filter(|t| !same.is_match(t)) {
+                match active.translate(t) {
+                    None => absent.push(format!("{code}: {t}")),
+                    // a pattern that took only a part leaves English behind
+                    Some(out) if out.contains(" the ") => absent.push(format!("{code}, in part: {out}")),
+                    Some(_) => {}
+                }
+            }
+        });
+    }
+    assert!(absent.is_empty(), "not translated:\n{}", absent.join("\n"));
+}

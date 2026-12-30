@@ -836,7 +836,7 @@ impl AnalysisPage {
             let l = style::galley(ui, &k.to_uppercase(), 9.5, Weight::W700, style::text_3(), 0.6);
             let lh = l.size().y;
             ui.painter().galley(at, l, style::text_3());
-            let val = style::galley_mono(ui, v, 12.0, style::text_1());
+            let val = style::galley_mono(ui, &crate::i18n::tr(v), 12.0, style::text_1());
             ui.painter()
                 .galley(Pos2::new(at.x, at.y + lh + 2.0), val, style::text_1());
         }
