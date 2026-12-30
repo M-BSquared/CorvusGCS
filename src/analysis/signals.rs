@@ -112,6 +112,8 @@ pub struct Details {
     pub kind: String,
     pub base: i64,
     pub anchor: (f64, Anchor),
+    /// Start, takeoff, impact and end, those the log has.
+    pub moments: BTreeMap<String, f64>,
     pub signals: Vec<Signal>,
     pub raw: Vec<RawMessage>,
     pub params: BTreeMap<String, f64>,
@@ -175,6 +177,11 @@ impl Details {
                     _ => Anchor::Start,
                 },
             ),
+            moments: v
+                .get("moments")
+                .and_then(Value::as_object)
+                .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect())
+                .unwrap_or_default(),
             signals,
             raw,
             params: v
@@ -199,11 +206,12 @@ impl Details {
     /// Whether this log's `signal` and one of `other` under the same key can
     /// stand in one diagram.
     pub fn comparable(&self, signal: &Signal, other: &Details) -> bool {
-        match signal.scope {
-            Scope::All => true,
-            Scope::Stack => self.stack == other.stack,
-            Scope::Log => self.stack == other.stack && self.kind == other.kind,
-        }
+        let scope = match signal.scope {
+            Scope::All => "all",
+            Scope::Stack => "stack",
+            Scope::Log => "log",
+        };
+        corvus_core::logs::compare::comparable(scope, (&self.stack, &self.kind), (&other.stack, &other.kind))
     }
 }
 

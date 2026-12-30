@@ -85,6 +85,8 @@ pub struct Question {
     pub client: String,
     pub what: String,
     pub permission: String,
+    /// What a yes that holds for longer takes in; empty when it cannot hold.
+    pub covers: String,
     /// When it refuses itself.
     pub deadline: Instant,
 }
@@ -113,6 +115,11 @@ impl Question {
             },
             what: what.to_string(),
             permission: perm.to_string(),
+            covers: if e.get("remember") == Some(&Value::Bool(true)) {
+                s("covers").to_string()
+            } else {
+                String::new()
+            },
             deadline: now + Duration::from_secs_f64(secs),
         })
     }
@@ -125,6 +132,27 @@ impl Question {
 
     pub fn expired(&self, now: Instant) -> bool {
         now >= self.deadline
+    }
+}
+
+/// What the operator pressed, in the order of the buttons.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Reply {
+    Refuse,
+    Once,
+    Session,
+    Always,
+}
+
+impl Reply {
+    fn body(self, id: &str) -> Value {
+        let mut out = json!({"id": id, "allow": self != Reply::Refuse});
+        match self {
+            Reply::Session => out["remember"] = "session".into(),
+            Reply::Always => out["remember"] = "always".into(),
+            Reply::Refuse | Reply::Once => {}
+        }
+        out
     }
 }
 
@@ -300,10 +328,10 @@ impl Mcp {
         out
     }
 
-    fn answer(&self, id: &str, allow: bool) {
+    fn answer(&self, id: &str, reply: Reply) {
         let (server, id) = (self.server.clone(), id.to_string());
         std::thread::spawn(move || {
-            let _ = http::post_json(&server, "/api/mcp/confirm", &json!({"id": id, "allow": allow}));
+            let _ = http::post_json(&server, "/api/mcp/confirm", &reply.body(&id));
         });
     }
 
@@ -354,7 +382,7 @@ impl Mcp {
 
     fn ask(&mut self, ctx: &egui::Context, q: &Question, now: Instant) {
         let mut hit = None;
-        modal::show(ctx, "mcp-ask", Size::Sm, "AI client request", |ui, x, y, w| {
+        modal::show(ctx, "mcp-ask", Size::Md, "AI client request", |ui, x, y, w| {
             let mut y = y;
             let who = kit::wrapped(ui, &format!("{} asks to:", q.client), 12.0, style::text_2(), w);
             ui.painter().galley(Pos2::new(x, y), who.clone(), style::text_2());
@@ -374,6 +402,44 @@ impl Mcp {
             let left = kit::wrapped(ui, &q.left_text(now), 12.0, style::text_2(), w);
             ui.painter().galley(Pos2::new(x, y), left.clone(), style::text_2());
             y += left.size().y + 8.0;
+            if !q.covers.is_empty() {
+                // what else a longer yes lets through stands above the buttons that give it
+                ui.painter().hline(x..=x + w, y + 6.0, (1.0, style::border_soft()));
+                y += 16.0;
+                let head = kit::wrapped_weight(ui, "Without asking again", 12.0, Weight::W600, style::text_1(), w, 1.4);
+                ui.painter().galley(Pos2::new(x, y), head.clone(), style::text_1());
+                y += head.size().y + 3.0;
+                let text = crate::i18n::tr_fmt(
+                    "For {permission}: {covers}",
+                    &[
+                        ("permission", &crate::i18n::tr(&q.permission)),
+                        ("covers", &crate::i18n::tr(&q.covers)),
+                    ],
+                );
+                let what = kit::wrapped(ui, &text, 12.0, style::text_2(), w);
+                ui.painter().galley(Pos2::new(x, y), what.clone(), style::text_2());
+                y += what.size().y + 10.0;
+                let longer = [
+                    (
+                        Button::new("Allow for this session", Variant::Secondary),
+                        Reply::Session,
+                        "Until this program signs off, for AI Chat until Corvus closes",
+                    ),
+                    (
+                        Button::new("Always allow", Variant::Secondary),
+                        Reply::Always,
+                        "Until you take it back in Settings, Connections, MCP or press Stop on the map",
+                    ),
+                ];
+                let half = (w - 8.0) / 2.0;
+                for (i, (b, reply, title)) in longer.into_iter().enumerate() {
+                    let r = Rect::from_min_size(Pos2::new(x + i as f32 * (half + 8.0), y), Vec2::new(half, b.height()));
+                    if b.title(title).show(ui, r, ("mcplonger", i)) {
+                        hit = Some(reply);
+                    }
+                }
+                y += Button::new("", Variant::Secondary).height() + 2.0;
+            }
             let (h, bottom) = modal::actions(
                 ui,
                 x,
@@ -384,13 +450,13 @@ impl Mcp {
                     Button::new("Allow", Variant::Primary).icon("check"),
                 ],
             );
-            hit = h;
+            hit = hit.or(h.map(|i| if i == 1 { Reply::Once } else { Reply::Refuse }));
             bottom
         });
         // The dialog cannot be dismissed: only an answer, or the backend
         // giving up, closes it.
-        if let Some(i) = hit {
-            self.answer(&q.id, i == 1);
+        if let Some(reply) = hit {
+            self.answer(&q.id, reply);
             if let Ok(mut g) = self.shared.lock() {
                 g.questions.retain(|k| k.id != q.id);
             }
@@ -535,6 +601,28 @@ mod tests {
             ("An AI client", "land", "land")
         );
         assert!(Question::from_event(&json!({"tool": "x"}), now).is_none());
+    }
+
+    #[test]
+    fn an_answer_says_how_long_it_holds() {
+        let e =
+            json!({"id": "c1", "tool": "arm", "permission": "arm", "covers": "Disarming in the air stops the motors."});
+        let now = Instant::now();
+        assert_eq!(Question::from_event(&e, now).map(|q| q.covers), Some(String::new()));
+        let mut held = e.clone();
+        held["remember"] = json!(true);
+        let q = Question::from_event(&held, now).expect("a question");
+        assert_eq!(q.covers, "Disarming in the air stops the motors.");
+        assert_eq!(Reply::Once.body("c1"), json!({"id": "c1", "allow": true}));
+        assert_eq!(Reply::Refuse.body("c1"), json!({"id": "c1", "allow": false}));
+        assert_eq!(
+            Reply::Always.body("c1"),
+            json!({"id": "c1", "allow": true, "remember": "always"})
+        );
+        assert_eq!(
+            Reply::Session.body("c1"),
+            json!({"id": "c1", "allow": true, "remember": "session"})
+        );
     }
 
     #[test]

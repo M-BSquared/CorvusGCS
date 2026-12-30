@@ -554,6 +554,47 @@ fn ardupilot_prearm_event(reason: &str) -> Option<VehicleEvent> {
     (reason.trim().to_lowercase() == "motors emergency stopped").then(ap_stopped)
 }
 
+/// What an autopilot said about losing the vehicle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashSign {
+    Crash,
+    LostControl,
+    LostThrust,
+}
+
+fn sign_of(text: &str, table: &[(&str, CrashSign)]) -> Option<CrashSign> {
+    let lower = text.trim().to_lowercase();
+    table.iter().find(|(head, _)| lower.starts_with(head)).map(|(_, s)| *s)
+}
+
+fn px4_crash_sign(text: &str) -> Option<CrashSign> {
+    sign_of(
+        text,
+        &[
+            ("critical failure detected", CrashSign::LostControl),
+            ("attitude failure", CrashSign::LostControl),
+            ("flight termination", CrashSign::LostControl),
+            ("motor failure detected", CrashSign::LostThrust),
+        ],
+    )
+}
+
+/// Its status texts, and the entries of its log's error list as the review words them.
+fn ardupilot_crash_sign(text: &str) -> Option<CrashSign> {
+    sign_of(
+        text,
+        &[
+            ("crash: ", CrashSign::Crash),
+            ("crash detected", CrashSign::Crash),
+            ("crash check: crash detected", CrashSign::Crash),
+            ("crash check: loss of control", CrashSign::LostControl),
+            ("parachute: released", CrashSign::LostControl),
+            ("potential thrust loss", CrashSign::LostThrust),
+            ("thrust loss check: ", CrashSign::LostThrust),
+        ],
+    )
+}
+
 /// How a stack wants a guided takeoff staged. PX4 takes the command from any
 /// mode, reads the altitude as AMSL and arms after; ArduPilot reads it
 /// relative to home, refuses it outside GUIDED and while disarmed, so it goes
@@ -891,6 +932,15 @@ impl Dialect {
             Stack::Px4 => px4_vehicle_event(text),
             Stack::ArduPilot => ardupilot_vehicle_event(text),
             Stack::Generic | Stack::Betaflight => px4_vehicle_event(text).or_else(|| ardupilot_vehicle_event(text)),
+        }
+    }
+
+    /// What a line of the log says about a crash, in the words of this stack.
+    pub fn crash_sign(&self, text: &str) -> Option<CrashSign> {
+        match self.stack {
+            Stack::Px4 => px4_crash_sign(text),
+            Stack::ArduPilot => ardupilot_crash_sign(text),
+            Stack::Generic | Stack::Betaflight => px4_crash_sign(text).or_else(|| ardupilot_crash_sign(text)),
         }
     }
 

@@ -9,6 +9,7 @@ use corvus_core::mcp::geo;
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use serde_json::{json, Value};
 
+use crate::analysis::Shown;
 use crate::net::bg::Pending;
 use crate::net::http::{self, Server};
 use crate::net::stream::Stream;
@@ -31,6 +32,11 @@ struct Shared {
     changed: bool,
     show: Option<Show>,
     open: Option<String>,
+    logs: Option<Shown>,
+    /// The templates of the Plot view were changed.
+    templates: bool,
+    /// The logs whose notes were changed.
+    notes: Vec<String>,
     planner: Vec<Planned>,
 }
 
@@ -92,6 +98,15 @@ fn take_event(shared: &Mutex<Shared>, e: &Value) {
         Some("open") => {
             g.open = e.get("page").and_then(Value::as_str).map(str::to_string);
         }
+        Some("logs") => g.logs = Shown::from_event(e),
+        Some("plot_templates") => g.templates = true,
+        Some("log_notes") => {
+            if let Some(id) = e.get("id").and_then(Value::as_str) {
+                if !g.notes.iter().any(|n| n == id) {
+                    g.notes.push(id.to_string());
+                }
+            }
+        }
         Some("plan") => {
             if let (Some(seq), Some(plan)) = (e.get("seq").and_then(Value::as_u64), e.get("plan")) {
                 // only the newest counts
@@ -146,6 +161,19 @@ impl Drawings {
     /// The page the client asked to open.
     pub fn take_open(&self) -> Option<String> {
         self.shared.lock().ok()?.open.take()
+    }
+
+    /// The logs the client asked to see.
+    pub fn take_logs(&self) -> Option<Shown> {
+        self.shared.lock().ok()?.logs.take()
+    }
+
+    /// Whether the plot templates changed, and the logs whose notes did.
+    pub fn take_log_changes(&self) -> (bool, Vec<String>) {
+        self.shared.lock().map_or_else(
+            |_| Default::default(),
+            |mut g| (std::mem::take(&mut g.templates), std::mem::take(&mut g.notes)),
+        )
     }
 
     /// What the client did with the mission planner since the last call, in order.
@@ -397,6 +425,28 @@ mod tests {
         assert!((180.0..199.0).contains(&d), "the shaft ends inside the head: {d}");
         assert_eq!(shapes[0].color, Color32::from_rgb(0xFF, 0x5A, 0x52));
         assert_eq!(shapes_of(&[arrow("To the gate")]).len(), 3, "and a label");
+    }
+
+    #[test]
+    fn what_a_client_did_with_logs_is_handed_on_once() {
+        let d = Drawings {
+            server: Server::local(1),
+            shared: Arc::default(),
+            stream: None,
+            clearing: None,
+        };
+        for e in [
+            json!({"type": "logs", "files": [{"file": "a.ulg", "kind": "log"}], "view": "plot"}),
+            json!({"type": "plot_templates"}),
+            json!({"type": "log_notes", "id": "n1"}),
+            json!({"type": "log_notes", "id": "n1"}),
+        ] {
+            take_event(&d.shared, &e);
+        }
+        assert_eq!(d.take_logs().map(|s| s.files), Some(vec![("a.ulg".to_string(), false)]));
+        assert_eq!(d.take_log_changes(), (true, vec!["n1".to_string()]));
+        assert!(d.take_logs().is_none());
+        assert_eq!(d.take_log_changes(), (false, Vec::new()));
     }
 
     #[test]

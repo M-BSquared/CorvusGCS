@@ -155,7 +155,7 @@
   Corvus can hand an AI client such as OpenCode a set of tools: read the
   vehicle, its parameters and its mission, and, as far as you allow it, change
   parameters, fly missions and points, steer the vehicle directly, or draw on
-  your map. It does this through the Model Context Protocol (MCP), which most
+  your map. It can also read, compare and show your flight logs. It does this through the Model Context Protocol (MCP), which most
   coding and chat agents speak. The server for other programs is off until you
   switch it on, and you decide each kind of act on its own.
 </p>
@@ -233,6 +233,9 @@
     <tr><td>Draw on the map</td><td><code>draw_marker</code>, <code>draw_line</code>, <code>draw_circle</code>, <code>draw_area</code>, <code>draw_on_map</code> (several shapes at once), <code>list_drawings</code>, <code>remove_drawings</code>, <code>show_on_map</code>, <code>search_place</code>, <code>notify_operator</code>. On from the start: nothing of it reaches the vehicle. The place search sends the searched name to OpenStreetMap.</td></tr>
     <tr><td>Open pages</td><td><code>open_page</code>: bring a page of the window to the front, such as the mission planner, a setup page, a tab of the settings, the SSH tab, a plugin or the 3D map. It only opens it</td></tr>
     <tr><td>Plan in the mission planner</td><td><code>get_mission_plan</code>, <code>open_mission_plan</code>, <code>plan_mission</code>, <code>plan_survey</code>, <code>edit_mission_item</code>, <code>remove_mission_item</code>, <code>set_mission_plan</code>. On from the start: nothing of it reaches the vehicle.</td></tr>
+    <tr><td>Read and show flight logs</td><td><code>list_flight_logs</code>, <code>summarize_flight_logs</code>, <code>review_flight_log</code>, <code>list_log_signals</code>, <code>read_log_signals</code>, <code>read_log_messages</code>, <code>read_log_parameters</code>, <code>compare_flight_logs</code>, <code>find_crash_cause</code>, <code>show_flight_logs</code>, <code>list_plot_templates</code>. On from the start. The logs hold where you flew.</td></tr>
+    <tr><td>Log templates and notes</td><td><code>save_plot_template</code>, <code>delete_plot_template</code>, <code>add_log_note</code>, <code>remove_log_note</code>. On from the start, and it asks you first. The logs themselves are never changed.</td></tr>
+    <tr><td>Download logs from the vehicle</td><td><code>list_vehicle_logs</code>, <code>download_vehicle_logs</code>. No tool can erase a log.</td></tr>
     <tr><td>Change the geofence</td><td><code>set_geofence</code>, <code>clear_geofence</code></td></tr>
     <tr><td>Camera and gimbal</td><td><code>look_at</code>, <code>stop_looking</code>, <code>point_gimbal</code>, <code>take_photo</code>, <code>set_photo_distance</code>. What the autopilot does not know is refused with the reason.</td></tr>
     <tr><td>Direct control</td><td><code>manual_control</code>, <code>set_velocity</code>, <code>stop_control</code></td></tr>
@@ -267,6 +270,26 @@
   answer is refused outright when no Corvus window is open to ask in.
 </p>
 
+<h3 id="longer">Without asking again</h3>
+<p>
+  Every question also has two answers that hold for longer. The dialog says what
+  they take in: the whole switch the question belongs to, not only this one
+  call. <strong>Always allow</strong> on a question about arming also covers
+  disarming, which stops the motors in the air.
+</p>
+<dl>
+  <dt>Allow for this session</dt>
+  <dd>Until the program signs off. AI Chat signs in anew for every answer, so for it the session lasts until Corvus is closed. Nothing is stored.</dd>
+  <dt>Always allow</dt>
+  <dd>Stored, for this one program only: what you always allow AI Chat, no other program may do, and the other way round. For a plugin's tool it covers that one tool.</dd>
+</dl>
+<p>
+  <strong>Allowed without asking</strong>, at the end of the Permissions dialog,
+  lists both. Remove one and Corvus asks again. Switching the permission off,
+  switching <strong>Ask me first</strong> on, or <strong>Stop</strong> on the map
+  takes them back too. A program is known by the name it gives itself.
+</p>
+
 <h3 id="direct-control">Direct control and the watchdog</h3>
 <p>
   A vehicle flown by sticks or velocity needs new input several times a
@@ -286,7 +309,7 @@
   <strong>AI client flying</strong> while it steers directly, and pulses while
   it waits for your answer. Its <strong>Stop</strong> button switches every
   permission that changes the vehicle off at once, refuses whatever is
-  waiting, and puts a vehicle under direct control in hold. Reading stays on,
+  waiting, takes back what you allowed for the session or for good, and puts a vehicle under direct control in hold. Reading stays on,
   so the client can still see what happened. Switching the server off has the
   same effect on what is waiting.
 </p>
@@ -310,6 +333,31 @@
   position, attitude, speed, battery, gps, link, mission, health and vehicle. With
   <code>seconds</code> it watches that long (20 at most) and answers the smallest, the largest and
   the mean value too. A value the vehicle does not report is <code>null</code>.
+</p>
+
+<h2 id="logs">Asking about flight logs</h2>
+<p>
+  The client reads the logs in your download folder and the telemetry Corvus
+  recorded, without a vehicle connected. It never gets a whole log: it asks for
+  parts, such as one signal from ten seconds before the impact to five after it.
+  You can ask, for example:
+</p>
+<ul>
+  <li>"Take the last flights and compare them." <code>summarize_flight_logs</code> gives each flight's numbers, <code>compare_flight_logs</code> lays up to four side by side with the parameters that were changed between them.</li>
+  <li>"Pick the most interesting ones and compare those." Each flight in the summary carries a score and the reasons for it: a crash, a hard landing, critical findings, or the longest, highest or fastest of them.</li>
+  <li>"Find out why it crashed and show me." <code>find_crash_cause</code> looks for a hard stop, a loss of control and what the autopilot itself reported, and lists what left its normal course first. <code>show_flight_logs</code> then opens the signals around that moment.</li>
+  <li>"Make a template for the seconds around an impact." It is then in Plot and Compare for every log.</li>
+</ul>
+<p>
+  What it finds is evidence, not proof. Not every log says why: a recording of
+  the link has a few values a second and ends with the link, and a log that
+  stops in the air says only that. Then Corvus says so, and does not call it a
+  crash. Check what the model concludes against the plots it shows you.
+</p>
+<p>
+  Logs still on the vehicle can be listed and downloaded with a switch of their
+  own, off at first. While you write a note or save a PDF, Corvus does not open
+  another log for the client and puts a line on the notification board instead.
 </p>
 
 <h2 id="planner">Planning missions</h2>
@@ -405,6 +453,7 @@
     <li><a href="#indicator">On the map</a></li>
     <li><a href="#drawings">Drawings</a></li>
     <li><a href="#telemetry">Asking for telemetry</a></li>
+    <li><a href="#logs">Asking about flight logs</a></li>
     <li><a href="#planner">Planning missions</a></li>
     <li><a href="#showing">Showing places and pages</a></li>
     <li><a href="#plugins">Plugin tools</a></li>

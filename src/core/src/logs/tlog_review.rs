@@ -10,12 +10,13 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
 
+use super::crash::{Flight, Line};
 use super::flight_review::{
     align, capitalize, correlate, decimate, during, f, finding, held_floor, limits_for, normalize_sensitivity_str,
     percentile, plot, rise, round_to, series_value, time_above, within, Limits, Mode, Span, GROUP_ORDER,
     MESSAGE_GRACE_S, MIN_MODE_S, RECOVERY_MODES,
 };
-use crate::dialect::{dialect_for_id, Stack};
+use crate::dialect::{dialect_for_id, dialect_for_stack, Stack};
 use crate::json::num;
 use crate::link::plain::frame::{Event, Frame, Parser};
 use crate::link::plain::{Message, Value as Mv};
@@ -29,6 +30,8 @@ const REBOOT_GAP_S: f64 = 5.0;
 const GAP_FLOOR_S: f64 = 2.0;
 const GAP_SHARE: f64 = 0.2;
 const MAX_GAPS: usize = 200;
+/// MAV_AUTOPILOT_INVALID: a camera, a companion or a ground station.
+const NO_AUTOPILOT: i128 = 8;
 const PREARM_BIT: i128 = 1 << 28;
 const TARGET_MAX_AGE_S: f64 = 2.0;
 const EARTH_RADIUS_M: f64 = 6371000.0;
@@ -229,6 +232,8 @@ struct Recording {
     meta_hw: Option<String>,
     meta_frame: Option<String>,
     meta_start_unix: Option<f64>,
+    /// The first component that is a flight controller says which one.
+    autopilot: Option<i64>,
     duration: f64,
     frames: i64,
     types: Vec<(String, i64)>,
@@ -703,6 +708,10 @@ fn walk(blob: &[u8], start: usize, system: Option<u8>) -> Recording {
                     }
                 }
                 "HEARTBEAT" => {
+                    if rec.autopilot.is_none() {
+                        let id = msg.int_or("autopilot", NO_AUTOPILOT, NO_AUTOPILOT);
+                        rec.autopilot = i64::try_from(id).ok().filter(|_| id != NO_AUTOPILOT);
+                    }
                     if rec.meta_frame.is_none() {
                         rec.meta_frame = Some(mav_type(msg.int_or("type", 0, 0)).to_string());
                     }
@@ -1600,7 +1609,7 @@ pub fn review_bytes_uncached(blob: &[u8], name: &str, sensitivity: &str) -> Resu
     }))
 }
 
-const CACHE_ENTRIES: usize = 2;
+const CACHE_ENTRIES: usize = 4;
 type CacheKey = (String, u64, i128, String);
 static CACHE: Mutex<Vec<(CacheKey, Arc<Value>)>> = Mutex::new(Vec::new());
 
@@ -1661,4 +1670,43 @@ pub fn review_file(path: &std::path::Path, name: &str, sensitivity: &str) -> Res
 /// Reviews a tlog handed over as bytes (no cache: Python keeps none for bytes either).
 pub fn review_bytes(blob: &[u8], name: &str, sensitivity: &str) -> Result<Value, TlogError> {
     review_bytes_uncached(blob, name, sensitivity)
+}
+
+/// The flight as the crash evidence reads it, at the rate the link carried it.
+pub fn flight(blob: &[u8]) -> Result<Flight, TlogError> {
+    if blob.len() > MAX_TLOG_BYTES {
+        return Err(TlogError("that recording is too large to review".into()));
+    }
+    let (_, start) = parse_header(blob);
+    let start = start.min(blob.len());
+    let (system, _) = dominant_system(blob, start);
+    let rec = walk(blob, start, system);
+    let line = |names: &[&str]| {
+        let found = names.iter().find_map(|n| rec.get(n));
+        found.map_or_else(Line::default, |s| Line::new(&s.xs, &s.ys))
+    };
+    Ok(Flight {
+        dialect: rec
+            .autopilot
+            .map_or_else(|| dialect_for_stack(Stack::Generic), dialect_for_id),
+        altitude: line(&["alt_rel", "alt_amsl"]),
+        speed: line(&["groundspeed", "hud_groundspeed"]),
+        roll: line(&["roll"]),
+        pitch: line(&["pitch"]),
+        roll_setpoint: line(&["sp_roll"]),
+        pitch_setpoint: line(&["sp_pitch"]),
+        throttle: line(&["throttle", "sp_thrust"]),
+        voltage: line(&["batt_v", "batt_pack_v"]),
+        acceleration: Line::default(),
+        armed: rec.armed.iter().map(|s| (s.start, s.end)).collect(),
+        modes: rec.modes.iter().map(|m| (m.mode.clone(), m.start, m.end)).collect(),
+        messages: rec
+            .messages
+            .iter()
+            .map(|m| (m.t, m.level.to_string(), m.text.clone()))
+            .collect(),
+        detector: None,
+        open: rec.ended_armed.is_some(),
+        cut: false,
+    })
 }

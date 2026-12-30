@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 
 use super::flight_review::xs;
 use super::ulog::{Col, DATAFLASH_MAGIC};
-use super::{dataflash, tlog_review, ulog};
+use super::{dataflash, flight_review, tlog_review, ulog};
 use crate::dialect::{dialect_for_id, dialect_for_stack, Stack};
 use crate::json::num;
 use crate::link::plain::param_value::decode_value;
@@ -21,7 +21,7 @@ use crate::link::plain::Value as Mv;
 /// The most signals one request reads.
 pub const MAX_KEYS: usize = 16;
 /// Points of one raw signal: the lowest and the highest of each stretch.
-const MAX_POINTS: usize = 8000;
+pub const MAX_POINTS: usize = 8000;
 /// A field with more elements than this is a buffer, not a signal.
 const MAX_ELEMENTS: usize = 32;
 const TAKEOFF_CLIMB_M: f64 = 1.0;
@@ -286,6 +286,24 @@ pub fn fingerprint(blob: &[u8], tlog: bool) -> String {
     hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What a raw signal is called where it stands beside the plain ones.
+pub const RAW: &str = "raw:";
+
+/// The keys all logs share, with their names.
+pub fn plain_keys() -> impl Iterator<Item = (&'static str, &'static str)> {
+    COMMON.iter().map(|c| (c.key, c.name))
+}
+
+/// A signal as the views and the templates write it; `None` when it cannot be
+/// one. A raw signal may come with or without its mark.
+pub fn written_key(key: &str) -> Option<String> {
+    let bare = key.strip_prefix(RAW).unwrap_or(key);
+    if COMMON.iter().any(|c| c.key == key) || key.starts_with("plot:") {
+        return Some(key.to_string());
+    }
+    split_key(bare).map(|_| format!("{RAW}{bare}"))
+}
+
 fn elements(name: &str, count: usize) -> Vec<String> {
     match count {
         1 => vec![name.to_string()],
@@ -430,12 +448,17 @@ fn tlog_contents(blob: &[u8]) -> Result<(&'static str, Vec<Value>, Params), Stri
 /// The document the Plot and Compare views are built from. `base` is what the
 /// seconds of the review count from, as the raw signals are asked for with it.
 pub fn describe(blob: &[u8], tlog: bool, review: &Value, base: i128) -> Result<Value, String> {
-    let (stack, raw, params) = if tlog {
-        tlog_contents(blob)?
+    let findings = review["findings"].as_array().map_or(&[][..], Vec::as_slice);
+    let (stack, raw, params, flight) = if tlog {
+        let (stack, raw, params) = tlog_contents(blob)?;
+        (stack, raw, params, tlog_review::flight(blob).ok())
     } else {
-        log_contents(blob)?
+        let (stack, raw, params) = log_contents(blob)?;
+        (stack, raw, params, flight_review::flight(blob).ok())
     };
     let (at, kind) = anchor(review);
+    let crash = flight.map_or(Value::Null, |f| f.evidence(findings));
+    let landed = review["armed"].as_array().and_then(|a| a.last()?["end"].as_f64());
     let params: Map<String, Value> = params
         .into_iter()
         .filter(|(_, v)| v.is_finite())
@@ -447,6 +470,8 @@ pub fn describe(blob: &[u8], tlog: bool, review: &Value, base: i128) -> Result<V
         "kind": if tlog { "tlog" } else { "log" },
         "base": i64::try_from(base).unwrap_or(0),
         "anchor": {"t": num(at), "kind": kind},
+        "moments": {"start": 0.0, "takeoff": num(at), "impact": crash["t"], "end": landed},
+        "crash": crash,
         "signals": signals(review),
         "raw": raw,
         "params": params,
@@ -473,13 +498,13 @@ fn split_index(field: &str) -> Option<(&str, usize)> {
 
 /// The lowest and the highest value of each stretch, in the order they came,
 /// so that a spike survives.
-fn thin(x: Vec<f64>, y: Vec<f64>) -> (Vec<f64>, Vec<f64>) {
+pub(super) fn thin(x: Vec<f64>, y: Vec<f64>, most: usize) -> (Vec<f64>, Vec<f64>) {
     let n = x.len().min(y.len());
-    if n <= MAX_POINTS {
+    if n <= most.max(2) {
         return (x, y);
     }
-    let stretches = MAX_POINTS / 2;
-    let (mut out_x, mut out_y) = (Vec::with_capacity(MAX_POINTS), Vec::with_capacity(MAX_POINTS));
+    let stretches = most.max(2) / 2;
+    let (mut out_x, mut out_y) = (Vec::with_capacity(most), Vec::with_capacity(most));
     for s in 0..stretches {
         let (from, to) = (s * n / stretches, (s + 1) * n / stretches);
         let (mut low, mut high) = (from, from);
@@ -503,7 +528,7 @@ fn seconds(stamps: &[i128], base: i128) -> Vec<f64> {
     stamps.iter().map(|t| (t - base) as f64 / 1e6).collect()
 }
 
-type Line = (Vec<f64>, Vec<f64>);
+pub type Line = (Vec<f64>, Vec<f64>);
 
 fn ulog_lines(blob: &[u8], keys: &[(&str, Option<&str>, &str)], base: i128) -> Result<Vec<Line>, String> {
     let topics: Vec<&str> = keys.iter().map(|k| k.0).collect();
@@ -559,16 +584,17 @@ fn tlog_lines(blob: &[u8], keys: &[(&str, Option<&str>, &str)]) -> Result<Vec<Li
     Ok(out)
 }
 
-/// The raw signals `keys` of a log, in that order. One the log does not have
-/// comes back without points.
-pub fn lines(blob: &[u8], tlog: bool, keys: &[String], base: i128) -> Result<Vec<Value>, String> {
+/// Every sample of the raw signals `keys` of a log, in that order. One the log
+/// does not have comes back without any.
+pub fn samples(blob: &[u8], tlog: bool, keys: &[String], base: i128) -> Result<Vec<Line>, String> {
     let split: Vec<_> = keys
         .iter()
         .map(|k| split_key(k).ok_or_else(|| format!("not a signal: {k}")))
         .collect::<Result<_, _>>()?;
-    let found = if tlog {
-        tlog_lines(blob, &split)?
-    } else if blob.starts_with(DATAFLASH_MAGIC) {
+    if tlog {
+        return tlog_lines(blob, &split);
+    }
+    if blob.starts_with(DATAFLASH_MAGIC) {
         let wanted: Vec<(String, Option<i64>, String)> = split
             .iter()
             .map(|(m, i, f)| {
@@ -576,19 +602,20 @@ pub fn lines(blob: &[u8], tlog: bool, keys: &[String], base: i128) -> Result<Vec
                 Ok((m.to_string(), instance.transpose()?, f.to_string()))
             })
             .collect::<Result<_, String>>()?;
-        dataflash::columns(blob, &wanted)
-            .map_err(|e| e.0)?
-            .into_iter()
-            .map(|(t, v)| (seconds(&t, base), v))
-            .collect()
-    } else {
-        ulog_lines(blob, &split, base)?
-    };
+        let found = dataflash::columns(blob, &wanted).map_err(|e| e.0)?;
+        return Ok(found.into_iter().map(|(t, v)| (seconds(&t, base), v)).collect());
+    }
+    ulog_lines(blob, &split, base)
+}
+
+/// The raw signals `keys` of a log, thinned for a plot.
+pub fn lines(blob: &[u8], tlog: bool, keys: &[String], base: i128) -> Result<Vec<Value>, String> {
+    let found = samples(blob, tlog, keys, base)?;
     Ok(keys
         .iter()
         .zip(found)
         .map(|(key, (x, y))| {
-            let (x, y) = thin(x, y);
+            let (x, y) = thin(x, y, MAX_POINTS);
             json!({
                 "key": key,
                 "x": x.into_iter().map(num).collect::<Vec<_>>(),
@@ -618,7 +645,7 @@ mod tests {
         let mut y = vec![0.0; n as usize];
         y[1234] = 9.0;
         y[1235] = -9.0;
-        let (tx, ty) = thin(x, y);
+        let (tx, ty) = thin(x, y, MAX_POINTS);
         assert!(tx.len() <= MAX_POINTS && tx.windows(2).all(|w| w[0] <= w[1]));
         assert!(ty.contains(&9.0) && ty.contains(&-9.0));
     }

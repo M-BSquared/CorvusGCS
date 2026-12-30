@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common_ai::Tmp;
+use corvus_core::http::mcp::Caller;
 use corvus_core::mcp::engine::*;
 use corvus_core::mcp::settings::*;
 use corvus_core::mcp::tools;
@@ -20,7 +21,8 @@ fn fixture() -> Value {
 }
 
 /// The switches for this Corvus' own AI Chat, and what the status says of it.
-const SWITCHES_SINCE: [&str; 2] = ["assistant", "assistant_ask"];
+/// and what a question says about how long its answer may hold.
+const SWITCHES_SINCE: [&str; 4] = ["assistant", "assistant_ask", "covers", "remember"];
 
 /// The settings as the Python program knew them: the permissions added since
 /// (`EXTENSIONS`) are left out, because the fixture was frozen without them.
@@ -455,4 +457,200 @@ fn a_plane_and_a_rover_are_not_asked_what_they_cannot_do() {
         "a rover is given no height: {}",
         sent[0]
     );
+}
+
+// ------------------------------------------------- an answer that holds for longer
+
+/// Signs a program in and gives its session.
+fn sign_in(r: &Rig, name: &str, who: Caller) -> String {
+    let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": name}}});
+    let (status, _, headers) = r.svc.handle_post_from(&hello, None, who);
+    assert_eq!(status, 200);
+    headers[0].1.clone()
+}
+
+/// Calls `tool` and answers the question with `reply` (allow, how long). Gives
+/// whether it was asked and whether the call went through.
+fn ask(r: &Rig, tool: &str, session: &str, who: Caller, reply: (bool, Remember)) -> (bool, bool) {
+    r.svc.window_heartbeat(&json!("w1"), &plugin_tools()).unwrap();
+    std::thread::scope(|s| {
+        let call = s.spawn(|| r.svc.call_tool_from(tool, &Map::new(), Some(session), who).unwrap());
+        let mut asked = false;
+        while !call.is_finished() {
+            for q in r.svc.status()["pending"].as_array().unwrap() {
+                asked = true;
+                assert_eq!(q["remember"], true);
+                r.svc.answer_for(&q["id"], &json!(reply.0), reply.1);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let out = call.join().unwrap();
+        // a plugin nobody plays here does not answer, which is not a refusal
+        let through = out["isError"] == false || out.to_string().contains("did not answer within 30 s");
+        (asked, through)
+    })
+}
+
+fn plugin_tools() -> Value {
+    json!([{"plugin": "sky", "name": "scan", "title": "Scan the sky", "confirm": true},
+           {"plugin": "sky", "name": "wipe", "title": "Wipe", "confirm": true}])
+}
+
+const ONCE: (bool, Remember) = (true, Remember::Once);
+const SESSION: (bool, Remember) = (true, Remember::Session);
+const ALWAYS: (bool, Remember) = (true, Remember::Always);
+const NO: (bool, Remember) = (false, Remember::Always);
+
+fn asking() -> Rig {
+    let r = rig(&json!({}));
+    let patch = json!({"enabled": true, "permissions": {"arm": true, "flight": true, "plugins": true}});
+    r.svc.update_settings(patch.as_object().unwrap()).unwrap();
+    r
+}
+
+#[test]
+fn a_yes_for_the_session_ends_with_it_and_a_no_is_never_kept() {
+    let r = asking();
+    let zed = sign_in(&r, "Zed", Caller::Client);
+    let arm = |s: &str, reply| ask(&r, "arm", s, Caller::Client, reply);
+    assert_eq!(arm(&zed, NO), (true, false));
+    assert_eq!(arm(&zed, ONCE), (true, true));
+    assert_eq!(arm(&zed, SESSION), (true, true));
+    assert_eq!(arm(&zed, NO), (false, true), "allowed for the session, so not asked");
+    // the permission it was given for, and no other
+    assert_eq!(ask(&r, "land", &zed, Caller::Client, ONCE), (true, true));
+    // another sign in of the same program is another session
+    let again = sign_in(&r, "Zed", Caller::Client);
+    assert_eq!(arm(&again, ONCE), (true, true));
+    assert!(r.svc.end_session(Some(&zed)));
+    assert!(r.svc.grants().as_array().unwrap().is_empty());
+    assert!(
+        r.raw.lock().unwrap().as_ref().unwrap().get("always").is_none(),
+        "nothing is stored"
+    );
+}
+
+#[test]
+fn the_chat_keeps_a_yes_from_one_answer_to_the_next() {
+    let r = asking();
+    let first = sign_in(&r, "Corvus AI Chat", Caller::Assistant);
+    assert_eq!(ask(&r, "arm", &first, Caller::Assistant, SESSION), (true, true));
+    assert!(r.svc.end_session_of(Some(&first), Caller::Assistant));
+    let second = sign_in(&r, "Corvus AI Chat", Caller::Assistant);
+    assert_eq!(ask(&r, "arm", &second, Caller::Assistant, NO), (false, true));
+    // a program that only calls itself that is not the chat
+    let fake = sign_in(&r, "assistant", Caller::Client);
+    assert_eq!(ask(&r, "arm", &fake, Caller::Client, ONCE), (true, true));
+    r.svc
+        .update_settings(json!({"assistant": false}).as_object().unwrap())
+        .unwrap();
+    assert!(r.svc.grants().as_array().unwrap().is_empty());
+}
+
+#[test]
+fn always_is_for_one_program_until_it_is_taken_back() {
+    let r = asking();
+    let zed = sign_in(&r, "Zed", Caller::Client);
+    assert_eq!(ask(&r, "arm", &zed, Caller::Client, ALWAYS), (true, true));
+    let stored = r.raw.lock().unwrap().clone().unwrap();
+    assert_eq!(stored["always"], json!({"client:Zed": ["arm"]}));
+    let next = sign_in(&r, "Zed", Caller::Client);
+    assert_eq!(ask(&r, "disarm", &next, Caller::Client, NO), (false, true));
+    let other = sign_in(&r, "Other", Caller::Client);
+    assert_eq!(ask(&r, "arm", &other, Caller::Client, NO), (true, false));
+    let chat = sign_in(&r, "Corvus AI Chat", Caller::Assistant);
+    assert_eq!(ask(&r, "arm", &chat, Caller::Assistant, NO), (true, false));
+    assert_eq!(
+        r.svc.grants(),
+        json!([{"program": "client:Zed", "name": "Zed", "grant": "arm", "label": "Arm and disarm", "always": true}])
+    );
+    let forget = json!({"forget": {"program": "client:Zed", "grant": "arm"}});
+    r.svc.update_settings(forget.as_object().unwrap()).unwrap();
+    assert_eq!(ask(&r, "arm", &next, Caller::Client, NO), (true, false));
+}
+
+#[test]
+fn off_wins_over_always_and_switching_on_again_asks() {
+    for patch in [
+        json!({"permissions": {"arm": false}}),
+        json!({"confirm": {"arm": true}}),
+    ] {
+        let r = asking();
+        let zed = sign_in(&r, "Zed", Caller::Client);
+        ask(&r, "arm", &zed, Caller::Client, ALWAYS);
+        r.svc.update_settings(patch.as_object().unwrap()).unwrap();
+        r.svc
+            .update_settings(json!({"permissions": {"arm": true}}).as_object().unwrap())
+            .unwrap();
+        assert_eq!(ask(&r, "arm", &zed, Caller::Client, NO), (true, false), "{patch}");
+    }
+}
+
+#[test]
+fn stop_takes_back_what_was_allowed_for_longer() {
+    let r = asking();
+    let zed = sign_in(&r, "Zed", Caller::Client);
+    ask(&r, "arm", &zed, Caller::Client, ALWAYS);
+    ask(&r, "land", &zed, Caller::Client, SESSION);
+    assert_eq!(r.svc.grants().as_array().unwrap().len(), 2);
+    r.svc.stop().unwrap();
+    assert_eq!(r.svc.grants(), json!([]));
+    r.svc
+        .update_settings(
+            json!({"permissions": {"arm": true, "flight": true}})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(ask(&r, "arm", &zed, Caller::Client, NO), (true, false));
+    assert_eq!(ask(&r, "land", &zed, Caller::Client, NO), (true, false));
+    // and so does a new token, for every program but the chat
+    ask(&r, "arm", &zed, Caller::Client, ALWAYS);
+    let chat = sign_in(&r, "Corvus AI Chat", Caller::Assistant);
+    ask(&r, "arm", &chat, Caller::Assistant, ALWAYS);
+    r.svc.regenerate_token();
+    assert_eq!(r.svc.settings()["always"], json!({"assistant": ["arm"]}));
+}
+
+#[test]
+fn a_yes_to_one_tool_of_a_plugin_is_not_one_to_the_next() {
+    let r = asking();
+    let zed = sign_in(&r, "Zed", Caller::Client);
+    assert_eq!(ask(&r, "sky_scan", &zed, Caller::Client, ALWAYS), (true, true));
+    assert_eq!(ask(&r, "sky_scan", &zed, Caller::Client, NO), (false, true));
+    assert_eq!(ask(&r, "sky_wipe", &zed, Caller::Client, NO), (true, false));
+    r.svc
+        .update_settings(json!({"plugins": {"sky": false}}).as_object().unwrap())
+        .unwrap();
+    assert_eq!(r.svc.grants(), json!([]));
+}
+
+#[test]
+fn a_yes_that_holds_answers_what_waits_for_the_same() {
+    let r = asking();
+    let zed = sign_in(&r, "Zed", Caller::Client);
+    r.svc.window_heartbeat(&json!("w1"), &json!([])).unwrap();
+    std::thread::scope(|s| {
+        let calls: Vec<_> = ["arm", "disarm", "land"]
+            .map(|t| {
+                let (svc, zed) = (&r.svc, zed.as_str());
+                s.spawn(move || {
+                    svc.call_tool_from(t, &Map::new(), Some(zed), Caller::Client).unwrap()["isError"] == true
+                })
+            })
+            .into();
+        let pending = || r.svc.status()["pending"].as_array().unwrap().clone();
+        while pending().len() < 3 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let of = |t: &str| pending().iter().find(|q| q["tool"] == t).unwrap()["id"].clone();
+        let land = of("land");
+        assert!(r.svc.answer_for(&of("arm"), &json!(true), Remember::Session));
+        assert!(
+            r.svc.answer(&land, &json!(false)),
+            "landing is another permission and still waits"
+        );
+        let failed: Vec<bool> = calls.into_iter().map(|c| c.join().unwrap()).collect();
+        assert_eq!(failed, [false, false, true]);
+    });
 }

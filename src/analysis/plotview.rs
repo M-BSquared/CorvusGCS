@@ -7,26 +7,26 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use eframe::egui::{self, Pos2, Rect, Vec2};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::lists;
 use super::plot::{self, Extras, Mark, Plot, PlotState, Series};
 use super::review::ReviewData;
 use super::signals::{self, Details, Line, Scope, Source, MAX_SIGNALS};
+use super::templates::{Template, Templates};
 use crate::i18n::tr_fmt;
 use crate::net::bg::Pending;
-use crate::net::http::{self, Server};
+use crate::net::http::Server;
 use crate::ui::card::{self, Look};
 use crate::ui::field::TextField;
 use crate::ui::form::{self, Form};
-use crate::ui::kit::{self, Button, Choice, Variant};
+use crate::ui::kit::{self, Button, Variant};
 use crate::ui::listrow;
-use crate::ui::modal;
 use crate::ui::segmented::{self, Segment};
 use crate::ui::style::{self, Weight};
 
 /// What marks a raw signal in a selection.
-const RAW: &str = "raw:";
+pub const RAW: &str = corvus_core::logs::explore::RAW;
 const LIST_W: f32 = 250.0;
 const ROW_H: f32 = 26.0;
 /// Under this width the list goes above the diagrams.
@@ -49,11 +49,6 @@ pub struct Plotting {
     states: Vec<PlotState>,
     cursor: Option<f64>,
     drawn: Vec<String>,
-    templates: Vec<(String, Vec<String>)>,
-    templates_load: Option<Answer>,
-    templates_read: bool,
-    template: String,
-    naming: Option<String>,
     message: (String, bool),
 }
 
@@ -256,48 +251,41 @@ impl Plotting {
         }
     }
 
-    fn templates_poll(&mut self, ctx: &egui::Context, server: &Server) {
-        if !self.templates_read {
-            self.templates_read = true;
-            let server = server.clone();
-            self.templates_load = Some(Pending::spawn(ctx, move || {
-                http::get_json(&server, "/api/logs/templates")
-            }));
+    /// Draws the signals an AI client chose, over the time it named.
+    pub fn present(&mut self, signals: &[String], view: Option<(f64, f64)>) {
+        if !signals.is_empty() {
+            self.picked = signals.to_vec();
         }
-        if let Some(answer) = self.templates_load.as_ref().and_then(Pending::take) {
-            self.templates_load = None;
-            match answer {
-                Ok(v) => self.templates = templates_from(&v),
-                Err(e) => self.message = (e, true),
-            }
-        }
+        self.started = !self.picked.is_empty();
+        self.view = view;
+        self.message = (String::new(), false);
     }
 
-    fn change_templates(&mut self, ctx: &egui::Context, server: &Server, body: Value) {
-        let server = server.clone();
-        self.templates_load = Some(Pending::spawn(ctx, move || {
-            http::post_json(&server, "/api/logs/templates", &body)
-        }));
-    }
-
-    /// Draws a template's signals; one this log does not have is named.
-    fn apply(&mut self, details: &Details, name: &str) {
-        let Some((_, keys)) = self.templates.iter().find(|t| t.0 == name) else {
-            return;
-        };
-        let missing: Vec<String> = keys
+    /// Draws a template's signals over its part of the flight; what this log
+    /// does not have is named.
+    fn apply(&mut self, details: &Details, t: &Template) {
+        let missing: Vec<String> = t
+            .signals
             .iter()
             .filter(|k| !known(details, k))
             .map(|k| title(details, k))
             .collect();
-        self.picked = keys.clone();
-        self.template = name.to_string();
-        self.message = if missing.is_empty() {
-            (String::new(), false)
-        } else {
-            let list = missing.join(", ");
-            (tr_fmt("Not in this log: {signals}", &[("signals", &list)]), false)
-        };
+        self.picked = t.signals.clone();
+        let mut said = Vec::new();
+        if !missing.is_empty() {
+            said.push(tr_fmt(
+                "Not in this log: {signals}",
+                &[("signals", &missing.join(", "))],
+            ));
+        }
+        match t.range(details) {
+            Ok(view) => self.view = view,
+            Err(why) => {
+                self.view = None;
+                said.push(why);
+            }
+        }
+        self.message = (said.join(". "), false);
     }
 
     /// Draws the view. Returns whether the note button was pressed, and the
@@ -311,15 +299,15 @@ impl Plotting {
         details: &Details,
         server: &Server,
         source: &Source,
+        templates: &mut Templates,
         marks: &[Mark],
         placing: bool,
     ) -> (bool, Option<(f64, f64)>) {
         self.update(ui.ctx(), data, details, server, source);
-        self.templates_poll(ui.ctx(), server);
-        if self.raw_load.is_some() || self.templates_load.is_some() {
+        if self.raw_load.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
-        let arm = self.toolbar(ui, f, details, server, placing);
+        let arm = self.toolbar(ui, f, details, server, templates, placing);
         let top = f.y;
         let side = f.w >= SIDE_BY_SIDE;
         let list_w = if side { LIST_W } else { f.w };
@@ -340,43 +328,22 @@ impl Plotting {
         };
         let placed = self.draw(ui, &mut right, data, marks, placing);
         f.y = right.y.max(list_bottom + 12.0);
-        self.name_dialog(ui.ctx(), server);
         (arm, placed)
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui, f: &mut Form, details: &Details, server: &Server, placing: bool) -> bool {
+    fn toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        f: &mut Form,
+        details: &Details,
+        server: &Server,
+        templates: &mut Templates,
+        placing: bool,
+    ) -> bool {
         let h = form::control_h();
-        let mut x = f.x;
-        if !self.templates.is_empty() {
-            let choices: Vec<Choice> = self
-                .templates
-                .iter()
-                .map(|t| Choice::new(t.0.clone(), t.0.clone()))
-                .collect();
-            let sel = Rect::from_min_size(Pos2::new(x, f.y), Vec2::new(200.0f32.min(f.w), h));
-            let current = self.template.clone();
-            let picked = kit::select(
-                ui,
-                sel,
-                &choices,
-                &current,
-                "Templates",
-                false,
-                "Saved selections",
-                "plottemplate",
-            );
-            if let Some(name) = picked {
-                self.apply(details, &name);
-            }
-            x = sel.right() + 8.0;
-            if !self.template.is_empty() {
-                let r = Rect::from_min_size(Pos2::new(x, f.y + (h - 28.0) / 2.0), Vec2::splat(28.0));
-                if kit::icon_btn(ui, r, "trash-2", "Delete this template", false, "templatedelete") {
-                    let gone = std::mem::take(&mut self.template);
-                    self.change_templates(ui.ctx(), server, json!({"remove": gone}));
-                }
-                x = r.right() + 8.0;
-            }
+        let (mut x, chosen) = templates.row(ui, (f.x, f.y), (f.w, h), server, "plottemplate");
+        if let Some(t) = chosen {
+            self.apply(details, &t);
         }
         let mut hit = [false; 4];
         let buttons = [
@@ -407,11 +374,11 @@ impl Plotting {
             x += w + 8.0;
         }
         if hit[0] {
-            self.naming = Some(self.template.clone());
+            templates.ask(self.picked.clone(), self.view, details, |_| true);
         }
         if hit[1] {
             self.picked.clear();
-            self.template.clear();
+            templates.chosen.clear();
             self.message = (String::new(), false);
         }
         if hit[3] {
@@ -422,6 +389,7 @@ impl Plotting {
             form::note(ui, f, "Press a moment in any time plot, or drag over a stretch.");
             f.y += 10.0;
         }
+        templates.trouble(ui, f);
         if !self.message.0.is_empty() {
             let color = if self.message.1 {
                 style::critical()
@@ -563,68 +531,6 @@ impl Plotting {
         self.cursor = cursor;
         placed
     }
-
-    fn name_dialog(&mut self, ctx: &egui::Context, server: &Server) {
-        let Some(name) = self.naming.as_mut() else {
-            return;
-        };
-        let (mut save, mut cancel) = (false, false);
-        let closed = modal::show(
-            ctx,
-            "plottemplate",
-            modal::Size::Sm,
-            "Save as template",
-            |ui, x, y, w| {
-                let mut f = Form::new(x, y, w);
-                form::note(ui, &mut f, "The same signals are then one press away for every log.");
-                f.skip(12.0);
-                let r = f.rect(form::control_h());
-                let field = TextField::new(name)
-                    .hint("Name, for example Vibration check")
-                    .show(ui, r, "templatename");
-                if field.gained_focus() || !ui.memory(|m| m.focused().is_some()) {
-                    field.request_focus();
-                }
-                f.y = r.bottom() + 18.0;
-                let buttons = vec![
-                    Button::new("Cancel", Variant::Secondary),
-                    Button::new("Save", Variant::Primary).enabled(!name.trim().is_empty()),
-                ];
-                let (hit, bottom) = modal::actions(ui, f.x, f.y, f.w, buttons);
-                match hit {
-                    Some(0) => cancel = true,
-                    Some(1) => save = true,
-                    _ => {}
-                }
-                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                save |= enter && !cancel && !name.trim().is_empty();
-                bottom
-            },
-        );
-        if save {
-            let name = name.trim().to_string();
-            let body = json!({"name": name, "signals": self.picked});
-            self.template = name;
-            self.change_templates(ctx, server, body);
-        }
-        if save || cancel || closed {
-            self.naming = None;
-        }
-    }
-}
-
-fn templates_from(v: &Value) -> Vec<(String, Vec<String>)> {
-    let one = |t: &Value| {
-        let signals = t.get("signals")?.as_array()?;
-        Some((
-            t.get("name")?.as_str()?.to_string(),
-            signals.iter().filter_map(Value::as_str).map(String::from).collect(),
-        ))
-    };
-    v.get("templates")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(one).collect())
-        .unwrap_or_default()
 }
 
 /// A diagram in a card of its own.
@@ -742,14 +648,24 @@ mod tests {
 
     #[test]
     fn a_template_names_what_this_log_does_not_have() {
-        let mut p = Plotting {
-            templates: templates_from(&json!({"templates": [
-                {"name": "Mine", "signals": ["altitude", "raw:IMU#1/GyrX", "raw:ESC#0/RPM"]}, {"name": "bad"}]})),
-            ..Plotting::default()
+        let mut p = Plotting::default();
+        let mut t = Template {
+            name: "Mine".into(),
+            signals: ["altitude", "raw:IMU#1/GyrX", "raw:ESC#0/RPM"].map(String::from).into(),
+            description: String::new(),
+            window: None,
         };
-        assert_eq!(p.templates.len(), 1);
-        p.apply(&log(), "Mine");
+        p.apply(&log(), &t);
         assert_eq!(p.picked.len(), 3);
         assert_eq!(p.message, ("Not in this log: ESC#0/RPM".to_string(), false));
+        let mut details = log();
+        details.moments.insert("takeoff".into(), 12.5);
+        t.window = Some(crate::analysis::templates::Window {
+            from: -2.5,
+            to: 10.0,
+            around: "takeoff".into(),
+        });
+        p.apply(&details, &t);
+        assert_eq!(p.view, Some((10.0, 22.5)));
     }
 }

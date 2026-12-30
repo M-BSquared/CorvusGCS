@@ -14,8 +14,10 @@ use std::sync::Mutex;
 
 use serde_json::{json, Map, Value};
 
+use super::crash::{Flight, Line};
 use super::dataflash;
 use super::ulog::{Col, ULog, UlogError, DATAFLASH_MAGIC};
+use crate::dialect::{dialect_for_stack, Stack};
 use crate::json::num;
 use crate::protocol::common::{py_max, py_min, py_round, py_sum};
 
@@ -3254,9 +3256,9 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// Reviews already produced, newest last: two cover opening a log, going
-/// back and opening it (or its neighbour) again.
-const CACHE_ENTRIES: usize = 2;
+/// Reviews already produced, newest last: enough for opening a log,
+/// going back and opening it again, and for comparing four.
+const CACHE_ENTRIES: usize = 4;
 
 type CacheKey = (String, u64, i128, String);
 
@@ -3404,4 +3406,122 @@ pub fn reviewed_file(path: &std::path::Path, name: &str, sensitivity: &str) -> R
 fn content_digest(data: &[u8]) -> String {
     use sha1::{Digest, Sha1};
     Sha1::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The review and the flight of a log read once, past the cache: a list of many
+/// logs would push the open one out of it.
+pub fn judged(blob: &[u8], name: &str, sensitivity: &str) -> Result<(Value, Flight), UlogError> {
+    let log = read_log(blob)?;
+    Ok((review_log(&log, name, sensitivity), flight_of(&log, blob)))
+}
+
+/// The flight as the crash evidence reads it, at the rate the log was written.
+pub fn flight(blob: &[u8]) -> Result<Flight, UlogError> {
+    Ok(flight_of(&read_log(blob)?, blob))
+}
+
+fn flight_of(log: &ULog, blob: &[u8]) -> Flight {
+    let ctx = Ctx::new(log);
+    let line = |tv: Tv| Line::new(&tv.0, &tv.1);
+    let altitude = match ctx.raw("vehicle_local_position", "z", 0, -1.0) {
+        (t, _) if t.is_empty() => ctx.raw0("vehicle_global_position", "alt"),
+        found => found,
+    };
+    let (vx, vy) = (
+        ctx.raw0("vehicle_local_position", "vx"),
+        ctx.raw0("vehicle_local_position", "vy"),
+    );
+    let speed: Vec<f64> = vx.1.iter().zip(&vy.1).map(|(x, y)| x.hypot(*y)).collect();
+    let (roll, pitch) = ctx.euler().map_or_else(Default::default, |(topic, roll, pitch, _)| {
+        let times = ctx.time_axis(topic, 0);
+        (Line::new(&times, &roll), Line::new(&times, &pitch))
+    });
+    let setpoint = |axis: usize| {
+        let topic = "vehicle_attitude_setpoint";
+        let names: &[&'static str] = if axis == 0 {
+            &["roll_body", "roll"]
+        } else {
+            &["pitch_body", "pitch"]
+        };
+        if let Some(field) = ctx.first_field(topic, names, 0) {
+            return line(ctx.raw(topic, field, 0, 180.0 / std::f64::consts::PI));
+        }
+        // newer firmware logs the quaternion alone
+        let rows = ctx.rows(topic, "q_d", 0).map_or(&[][..], Vec::as_slice);
+        let angles: Vec<f64> = rows.iter().map(|q| tilt_of(q)[axis]).collect();
+        Line::new(&ctx.time_axis(topic, 0), &angles)
+    };
+    let volts = ctx.first_field("battery_status", &["voltage_filtered_v", "voltage_v"], 0);
+    let throttle = ctx.thrust_column();
+    let modes = ctx.flight_modes();
+    let (labels, at) = ctx.failure_detector();
+    Flight {
+        dialect: dialect_for_stack(match log.dataflash {
+            Some(_) => Stack::ArduPilot,
+            None => Stack::Px4,
+        }),
+        altitude: line(altitude),
+        speed: Line::new(&vx.0, &speed),
+        roll,
+        pitch,
+        roll_setpoint: setpoint(0),
+        pitch_setpoint: setpoint(1),
+        throttle: Line::new(&throttle.0, &throttle.1.iter().map(|v| v * 100.0).collect::<Vec<_>>()),
+        voltage: volts.map_or_else(Line::default, |f| line(ctx.raw0("battery_status", f))),
+        acceleration: ctx.acceleration(blob),
+        armed: ctx.armed_spans().iter().map(|s| (s.start, s.end)).collect(),
+        modes: modes.into_iter().map(|m| (m.mode, m.start, m.end)).collect(),
+        messages: log
+            .messages
+            .iter()
+            .map(|m| {
+                let t = (m.t as f64 - ctx.base as f64) / 1e6;
+                (t, m.level.to_string(), m.text.clone())
+            })
+            .collect(),
+        detector: at.map(|t| (t, labels)),
+        open: ctx.armed_at_end() == Some(true),
+        cut: log.truncated && ctx.armed_at_end() != Some(false),
+    }
+}
+
+/// Roll and pitch of a quaternion, degrees.
+fn tilt_of(q: &[f64]) -> [f64; 2] {
+    let [w, x, y, z] = match q {
+        [w, x, y, z, ..] => [*w, *x, *y, *z],
+        _ => return [f64::NAN; 2],
+    };
+    [
+        (2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y)).to_degrees(),
+        (2.0 * (w * y - z * x)).clamp(-1.0, 1.0).asin().to_degrees(),
+    ]
+}
+
+impl Ctx<'_> {
+    /// How hard the vehicle was accelerated, gravity included.
+    fn acceleration(&self, blob: &[u8]) -> Line {
+        let length = |x: &f64, y: &f64, z: &f64| (x * x + y * y + z * z).sqrt();
+        if self.log.dataflash.is_none() {
+            let rows = self.rows("sensor_combined", "accelerometer_m_s2", 0);
+            let norm: Vec<f64> = rows
+                .into_iter()
+                .flatten()
+                .map(|r| match r.as_slice() {
+                    [x, y, z, ..] => length(x, y, z),
+                    _ => f64::NAN,
+                })
+                .collect();
+            return Line::new(&self.time_axis("sensor_combined", 0), &norm);
+        }
+        let axis = |name: &str| ("IMU".to_string(), Some(0), name.to_string());
+        let Ok(found) = dataflash::columns(blob, &["AccX", "AccY", "AccZ"].map(axis)) else {
+            return Line::default();
+        };
+        let [x, y, z] = found.as_slice() else {
+            return Line::default();
+        };
+        let norm = x.1.iter().zip(&y.1).zip(&z.1).map(|((x, y), z)| length(x, y, z));
+        let times: Vec<f64> = x.0.iter().map(|t| (t - self.base) as f64 / 1e6).collect();
+        Line::new(&times, &norm.collect::<Vec<_>>())
+    }
 }

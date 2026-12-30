@@ -312,6 +312,19 @@ impl App {
         if let Some(page) = self.drawings.take_open() {
             self.open_page(&page, ctx, state, now);
         }
+        if let Some(shown) = self.drawings.take_logs() {
+            if self.welcome.is_open() || self.analysis.holds_work() {
+                let text = "An AI client asked for another page. Corvus stays here because something is under way.";
+                self.board.add_local("info", text, now);
+            } else {
+                if self.page != Page::Analysis {
+                    self.go_to_page(Page::Analysis, ctx);
+                }
+                self.analysis.show_logs(ctx, &shown);
+            }
+        }
+        let (templates, notes) = self.drawings.take_log_changes();
+        self.analysis.changed(ctx, templates, &notes);
         for what in self.drawings.take_planned() {
             let told = self.mission.take_planned(what, state);
             if let (Some(text), true) = (told, self.page != Page::Mission || !self.mission_page) {
@@ -413,8 +426,9 @@ impl App {
         let (top, sub) = page.split_once(':').map_or((page, None), |(a, b)| (a, Some(b)));
         let busy = match (top, sub) {
             _ if self.welcome.is_open() => true,
-            ("setup", Some(id)) => self.setup.holds_work() && !self.setup.is_on(id),
-            _ => false,
+            ("setup", Some(id)) if self.setup.holds_work() => !self.setup.is_on(id),
+            ("panel" | "notifications" | "plugin", _) => false,
+            _ => self.page == Page::Analysis && self.analysis.holds_work(),
         };
         if busy {
             let text = "An AI client asked for another page. Corvus stays here because something is under way.";

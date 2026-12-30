@@ -16,6 +16,9 @@ pub const MAX_NOTES: usize = 200;
 pub const MAX_TEXT: usize = 500;
 pub const MAX_TEMPLATES: usize = 50;
 pub const MAX_NAME: usize = 60;
+pub const MAX_DESCRIPTION: usize = 300;
+/// What a template's time window is counted from; the moments of `explore`.
+pub const MOMENTS: [&str; 4] = ["start", "takeoff", "impact", "end"];
 const MAX_KEY: usize = 200;
 /// No log is longer than this many seconds.
 const MAX_TIME: f64 = 1e7;
@@ -57,10 +60,22 @@ fn text(payload: &Map<String, Value>, key: &str, max: usize) -> String {
     clean.trim().chars().take(max).collect()
 }
 
+/// Tells every window that what is kept here changed.
+fn tell(core: &Core, event: &Value) {
+    if let Some(windows) = core.service::<crate::drawings::DrawingsService>() {
+        windows.tell(event);
+    }
+}
+
 /// A log's notes file. The id is the log's fingerprint, never a path.
 fn notes_file(core: &Core, id: &str) -> Option<PathBuf> {
     let valid = id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
     valid.then(|| core.paths().join("log-notes").join(format!("{id}.json")))
+}
+
+/// The notes of the log with this fingerprint.
+pub(super) fn of_log(core: &Core, id: &str) -> Vec<Value> {
+    notes_file(core, id).map(|p| load(&p, "notes")).unwrap_or_default()
 }
 
 fn unknown_log() -> Response {
@@ -76,7 +91,10 @@ pub(super) fn api_notes(core: &Core, req: &Request) -> Response {
 
 /// Adds or changes one note (`note`), or removes one (`remove`).
 pub(super) fn api_notes_change(core: &Core, req: &Request) -> Response {
-    let payload = req.payload();
+    change(core, req.payload())
+}
+
+pub(super) fn change(core: &Core, payload: &Map<String, Value>) -> Response {
     let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
     let Some(path) = notes_file(core, id) else {
         return unknown_log();
@@ -118,7 +136,10 @@ pub(super) fn api_notes_change(core: &Core, req: &Request) -> Response {
     }
     let doc = json!({"log": text(payload, "log", 200), "notes": notes});
     match save(&path, &doc) {
-        Ok(()) => Response::json(json!({"ok": true, "notes": doc["notes"]})),
+        Ok(()) => {
+            tell(core, &json!({"type": "log_notes", "id": id}));
+            Response::json(json!({"ok": true, "notes": doc["notes"]}))
+        }
         Err(r) => r,
     }
 }
@@ -131,7 +152,32 @@ pub(super) fn api_templates(core: &Core, _req: &Request) -> Response {
     Response::json(json!({"ok": true, "templates": load(&templates_file(core), "templates")}))
 }
 
+/// The templates as they are kept.
+pub(super) fn templates(core: &Core) -> Vec<Value> {
+    load(&templates_file(core), "templates")
+}
+
+/// The part of the flight a template shows: seconds from one of [`MOMENTS`].
+pub(super) fn window(payload: &Map<String, Value>) -> Result<Option<Value>, String> {
+    let Some(raw) = payload.get("window").filter(|w| !w.is_null()) else {
+        return Ok(None);
+    };
+    let around = raw.get("around").and_then(Value::as_str).unwrap_or("takeoff");
+    if !MOMENTS.contains(&around) {
+        return Err(format!("around must be one of {}", MOMENTS.join(", ")));
+    }
+    let moment = |key: &str| {
+        let t = raw.get(key).and_then(Value::as_f64);
+        t.filter(|t| t.is_finite() && t.abs() <= MAX_TIME)
+    };
+    match (moment("from"), moment("to")) {
+        (Some(from), Some(to)) if from < to => Ok(Some(json!({"from": from, "to": to, "around": around}))),
+        _ => Err("a time window needs from and to, in seconds, with from before to".into()),
+    }
+}
+
 /// Saves the selection `signals` as `name`, or removes the one named `remove`.
+/// With `create` a name that is taken is refused instead of replaced.
 pub(super) fn api_templates_change(core: &Core, req: &Request) -> Response {
     let payload = req.payload();
     let path = templates_file(core);
@@ -157,8 +203,20 @@ pub(super) fn api_templates_change(core: &Core, req: &Request) -> Response {
         if signals.is_empty() {
             return Response::not_ok(400, "a template needs at least one signal");
         }
-        let entry = json!({"name": name, "signals": signals});
+        let mut entry = json!({"name": name, "signals": signals});
+        let description = text(payload, "description", MAX_DESCRIPTION).replace('\n', " ");
+        if !description.is_empty() {
+            entry["description"] = description.into();
+        }
+        match window(payload) {
+            Ok(Some(w)) => entry["window"] = w,
+            Ok(None) => {}
+            Err(why) => return Response::not_ok(400, &why),
+        }
         match templates.iter().position(|t| named(t, &name)) {
+            Some(_) if payload.get("create") == Some(&Value::Bool(true)) => {
+                return Response::not_ok(409, &format!("there is a template called {name} already"));
+            }
             Some(at) => templates[at] = entry,
             None if templates.len() >= MAX_TEMPLATES => {
                 return Response::not_ok(400, &format!("there is room for {MAX_TEMPLATES} templates"));
@@ -168,7 +226,10 @@ pub(super) fn api_templates_change(core: &Core, req: &Request) -> Response {
     }
     let doc = json!({"templates": templates});
     match save(&path, &doc) {
-        Ok(()) => Response::json(json!({"ok": true, "templates": doc["templates"]})),
+        Ok(()) => {
+            tell(core, &json!({"type": "plot_templates"}));
+            Response::json(json!({"ok": true, "templates": doc["templates"]}))
+        }
         Err(r) => r,
     }
 }

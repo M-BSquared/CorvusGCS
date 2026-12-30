@@ -16,6 +16,7 @@ use super::plot::{self, Band, Extras, Mark, Plot, PlotState};
 use super::plotview::Plotting;
 use super::report::{self, Export};
 use super::signals::{self, Details, Note, Source};
+use super::templates::Templates;
 use super::trackmap::{self, Imagery, TrackMap};
 use super::tracks;
 use super::{lists, model, AnalysisPage, View};
@@ -142,6 +143,7 @@ pub struct Review {
     draft: Option<Draft>,
     plotting: Plotting,
     comparing: Comparing,
+    pub templates: Templates,
     export: Option<Export>,
     /// What became of the last export, and whether it failed.
     exported: (String, bool),
@@ -181,6 +183,7 @@ impl Review {
             draft: None,
             plotting: Plotting::default(),
             comparing: Comparing::default(),
+            templates: Templates::default(),
             export: None,
             exported: (String::new(), false),
         }
@@ -317,6 +320,45 @@ impl Review {
         let (server, from) = (self.server.clone(), source.clone());
         self.start(&source.label(), move || from.ask(&server, "review", ""));
         self.source = Some(source);
+    }
+
+    /// Whether the operator is writing something that opening another log would lose.
+    pub fn holds_work(&self) -> bool {
+        self.draft.is_some() || self.export.is_some() || self.placing || self.templates.naming()
+    }
+
+    /// Whether `source` is the log on the page, read or being read.
+    pub fn is_on(&self, source: &Source) -> bool {
+        self.source.as_ref() == Some(source) && (self.data.is_some() || self.load.is_some())
+    }
+
+    /// Shows the open log the way an AI client asked for, beside `others`.
+    pub fn present(&mut self, ctx: &egui::Context, shown: &super::Shown, others: Vec<Source>) {
+        self.tab = shown.tab();
+        match self.tab {
+            Tab::Review => {}
+            Tab::Plot => {
+                self.templates.chosen = shown.template.clone();
+                self.plotting.present(&shown.signals, shown.range);
+            }
+            Tab::Compare => {
+                self.templates.chosen = shown.template.clone();
+                self.comparing = Comparing::default();
+                self.comparing
+                    .present(ctx, &self.server, others, &shown.signals, shown.range);
+            }
+        }
+    }
+
+    /// The notes of the logs `ids` were changed elsewhere.
+    pub fn notes_changed(&mut self, ctx: &egui::Context, ids: &[String]) {
+        let Some(id) = self.details.as_ref().map(|d| &d.id).filter(|id| ids.contains(id)) else {
+            return;
+        };
+        if self.notes_load.is_none() {
+            let (server, path) = (self.server.clone(), format!("/api/logs/notes?id={id}"));
+            self.notes_load = Some(Pending::spawn(ctx, move || http::get_json(&server, &path)));
+        }
     }
 
     /// Whether a review is on the page.
@@ -768,9 +810,19 @@ impl AnalysisPage {
         let (mut arm, mut placed) = (false, None);
         if let (Some(data), Some(details), Some(source)) = (&r.data, &r.details, &r.source) {
             let placing = r.placing;
-            (arm, placed) = r
-                .plotting
-                .show(ui, f, data, details, &r.server, source, &marks, placing);
+            r.templates.poll(ui.ctx(), &r.server);
+            (arm, placed) = r.plotting.show(
+                ui,
+                f,
+                data,
+                details,
+                &r.server,
+                source,
+                &mut r.templates,
+                &marks,
+                placing,
+            );
+            r.templates.dialog(ui.ctx(), &r.server);
         }
         if arm {
             r.placing = !r.placing;
@@ -792,9 +844,13 @@ impl AnalysisPage {
         let (saved, tlogs) = (names(self.saved()), names(self.tlogs()));
         let r = &mut self.review;
         let mut comparing = std::mem::take(&mut r.comparing);
+        let mut templates = std::mem::take(&mut r.templates);
+        templates.poll(ui.ctx(), &r.server);
         if let (Some(main), Some(source)) = (r.main_log(), &r.source) {
-            comparing.show(ui, f, main, source, &r.server, &saved, &tlogs, imagery);
+            comparing.show(ui, f, main, source, &r.server, &saved, &tlogs, &mut templates, imagery);
         }
+        templates.dialog(ui.ctx(), &r.server);
+        r.templates = templates;
         r.comparing = comparing;
     }
 

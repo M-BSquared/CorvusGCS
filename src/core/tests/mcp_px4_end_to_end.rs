@@ -624,8 +624,10 @@ fn an_mcp_client_flies_a_px4_over_http() {
         listed(&mut ai).len(),
         corvus_core::mcp::tools::builtin()
             .iter()
-            .filter(|t| ["map", "pages", "planner"].contains(&t.permission)
-                || !corvus_core::mcp::settings::EXTENSIONS.contains(&t.permission))
+            .filter(
+                |t| corvus_core::mcp::settings::permission(t.permission).is_some_and(|p| p.default_on)
+                    || !corvus_core::mcp::settings::EXTENSIONS.contains(&t.permission)
+            )
             .count(),
         "every built in tool the switches above open is listed"
     );
@@ -1089,11 +1091,14 @@ impl Station {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("config.json"),
-            json!({"mavlink_connection": format!("udp:127.0.0.1:{port}"), "tlog_dir": dir.join("tlogs")}).to_string(),
+            json!({"mavlink_connection": format!("udp:127.0.0.1:{port}"), "tlog_dir": dir.join("tlogs"),
+                   "log_download_dir": dir.join("flightlogs")})
+            .to_string(),
         )
         .unwrap();
         let core = CoreBuilder::new(CoreOptions::in_dir(&dir))
             .module(VehicleModule::new())
+            .module(corvus_core::LogsModule::new())
             .module(corvus_core::PluginsModule::new())
             .module(corvus_core::McpModule::new())
             .module(corvus_core::DrawingsModule::new())
@@ -1757,4 +1762,96 @@ fn the_chat_reads_telemetry_draws_simply_and_plans_in_the_planner() {
     assert_eq!(plan["items"][0]["type"], "takeoff", "asked for, it comes first");
     ai.refused("open_mission_plan", json!({"name": "Nowhere"}));
     ai.refused("open_mission_plan", json!({}));
+}
+
+#[test]
+fn the_chat_finds_compares_and_shows_the_last_flights() {
+    let st = Station::start("logs");
+    let folder = st.dir.join("flightlogs");
+    std::fs::create_dir_all(&folder).unwrap();
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/logs");
+    for (from, to) in [
+        ("clean_quad.ulg", "log_001_2026-09-10_14-32.ulg"),
+        ("failure_failsafe.ulg", "log_002_2026-09-11_10-00.ulg"),
+        ("battery_sag.ulg", "log_003_2026-09-12_10-00.ulg"),
+    ] {
+        std::fs::copy(data.join(from), folder.join(to)).unwrap();
+    }
+    let mut ai = st.sign_in(&st.chat_token());
+    // "take the last flight logs and compare them", nobody asked for anything
+    let list = ai.ok("list_flight_logs", json!({"kind": "log"}));
+    assert_eq!(list["logs"][0]["file"], "log_003_2026-09-12_10-00.ulg", "{list}");
+    let summary = ai.ok("summarize_flight_logs", json!({"kind": "log", "newest": "3"}));
+    let mut rows = summary["logs"].as_array().unwrap().clone();
+    assert_eq!(rows.len(), 3, "{summary}");
+    rows.sort_by_key(|r| std::cmp::Reverse(r["interest"].as_u64()));
+    assert_eq!(rows[0]["file"], "log_002_2026-09-11_10-00.ulg", "{summary}");
+    let files = json!([rows[0]["file"], rows[1]["file"]]);
+    let c = ai.ok("compare_flight_logs", json!({"files": files, "signals": ["altitude"]}));
+    assert_eq!(c["logs"].as_array().unwrap().len(), 2);
+    let end = ai.ok("find_crash_cause", json!({"file": "latest"}));
+    assert_eq!(end["file"], "log_003_2026-09-12_10-00.ulg");
+
+    let svc = st.core.service::<McpService>().unwrap();
+    let why = ai.refused("show_flight_logs", json!({"files": files}));
+    assert!(why.contains("No Corvus window is open"), "{why}");
+    svc.window_heartbeat(&json!("w1"), &json!([])).unwrap();
+    assert_eq!(ai.ok("show_flight_logs", json!({"files": files}))["view"], "compare");
+
+    // writing asks, and one answer is enough for the rest of the session
+    let make = json!({"name": "Before impact", "signals": ["altitude", "vehicle_local_position/z"],
+                      "from": -10, "to": 5, "around": "impact"});
+    let mut c = Client {
+        addr: st.addr,
+        auth: ai.auth.clone(),
+        next: 70,
+    };
+    let t = std::thread::spawn(move || c.call("save_plot_template", make));
+    wait_for("the question", Duration::from_secs(5), || {
+        !svc.status()["pending"].as_array().unwrap().is_empty()
+    });
+    let q = svc.status()["pending"][0].clone();
+    assert!(q["summary"].as_str().unwrap().contains("Before impact"), "{q}");
+    let (status, _, _) = http(
+        st.addr,
+        "POST",
+        "/api/mcp/confirm",
+        "",
+        Some(&json!({"id": q["id"], "allow": true, "remember": "forever"})),
+    );
+    assert_eq!(status, 400);
+    let (status, _, _) = http(
+        st.addr,
+        "POST",
+        "/api/mcp/confirm",
+        "",
+        Some(&json!({"id": q["id"], "allow": true, "remember": "session"})),
+    );
+    assert_eq!(status, 200);
+    let (is_error, saved) = t.join().unwrap();
+    assert!(!is_error, "{saved}");
+    let list = ai.ok("list_plot_templates", json!({}));
+    assert_eq!(
+        list["templates"][0],
+        json!({"name": "Before impact", "signals": ["altitude", "raw:vehicle_local_position/z"],
+               "window": {"from": -10.0, "to": 5.0, "around": "impact"}})
+    );
+    ai.ok(
+        "add_log_note",
+        json!({"file": files[0], "text": "Look here", "from": 1, "around": "takeoff"}),
+    );
+    let review = ai.ok("review_flight_log", json!({"file": files[0]}));
+    let note = &review["notes"][0];
+    let takeoff = review["moments"]["takeoff"].as_f64().unwrap();
+    assert!(
+        (note["from"].as_f64().unwrap() - takeoff - 1.0).abs() < 1e-6,
+        "{review}"
+    );
+    ai.ok("remove_log_note", json!({"file": files[0], "id": note["id"]}));
+    ai.ok("delete_plot_template", json!({"name": "Before impact"}));
+    ai.refused("delete_plot_template", json!({"name": "Before impact"}));
+
+    // nothing here can reach an erase
+    let (_, body) = ai.rpc("tools/list", json!({}));
+    assert!(!body.to_string().contains("erase_"), "no tool erases logs");
 }

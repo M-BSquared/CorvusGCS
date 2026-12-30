@@ -5,6 +5,8 @@
 //! `routes/logs.py` and the log review upload of `server.py`. The log worker
 //! thread belongs to [`service::LogService`] and is joined in `stop`.
 
+pub mod compare;
+pub mod crash;
 pub mod dataflash;
 pub mod explore;
 pub mod flight_review;
@@ -12,6 +14,7 @@ pub mod link;
 pub mod localtime;
 pub mod notes;
 pub mod pytext;
+pub mod query;
 mod routes;
 pub mod service;
 pub mod tlog_review;

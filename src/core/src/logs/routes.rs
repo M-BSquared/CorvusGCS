@@ -40,13 +40,14 @@ pub(super) fn register(reg: &mut Registry) {
     reg.post("/api/logs/notes", notes::api_notes_change);
     reg.get("/api/logs/templates", notes::api_templates);
     reg.post("/api/logs/templates", notes::api_templates_change);
+    super::query::register(reg);
 }
 
-fn service(core: &Core) -> Option<Arc<LogService>> {
+pub(super) fn service(core: &Core) -> Option<Arc<LogService>> {
     core.service::<Logs>().and_then(|l| l.service())
 }
 
-fn unavailable() -> Response {
+pub(super) fn unavailable() -> Response {
     Response::not_ok(503, "log service unavailable")
 }
 
@@ -105,7 +106,7 @@ fn api_download(core: &Core, req: &Request) -> Response {
 
 /// The Flight Review sensitivity the operator set in Settings, read per
 /// request so a change applies to the next review without a restart.
-fn review_sensitivity(core: &Core) -> &'static str {
+pub(super) fn review_sensitivity(core: &Core) -> &'static str {
     let config = core.settings().get();
     let value = config
         .block("review")
@@ -144,24 +145,24 @@ fn realpath(path: &Path) -> PathBuf {
 }
 
 /// `os.path.basename`.
-fn basename(name: &str) -> &str {
+pub(super) fn basename(name: &str) -> &str {
     let cut = |c: char| c == '/' || (cfg!(windows) && c == '\\');
     name.rsplit(cut).next().unwrap_or("")
 }
 
 /// Python's `str.strip()`.
-fn strip(text: &str) -> &str {
+pub(super) fn strip(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
 }
 
 /// A file named in `?file=`, confined to `configured` the way the Python does:
 /// the name is never a path, and the resolved target must stay inside.
-enum Pick {
+pub(super) enum Pick {
     Refused(Response),
     Target(PathBuf),
 }
 
-fn pick(configured: &str, name: &str, suffixes: &[&str], unconfigured: &str, unknown: &str) -> Pick {
+pub(super) fn pick(configured: &str, name: &str, suffixes: &[&str], unconfigured: &str, unknown: &str) -> Pick {
     // Emptiness is tested before realpath: realpath("") is the working folder.
     if configured.is_empty() {
         return Pick::Refused(Response::not_ok(400, unconfigured));
@@ -385,7 +386,7 @@ fn requested_log(core: &Core, req: &Request) -> Result<(PathBuf, bool), Response
     }
 }
 
-fn read_capped(path: &Path) -> Result<Vec<u8>, Response> {
+pub(super) fn read_capped(path: &Path) -> Result<Vec<u8>, Response> {
     let cap = super::ulog::MAX_FILE_BYTES as u64;
     match std::fs::metadata(path) {
         Ok(m) if m.len() > cap => Err(Response::not_ok(400, "that log is too large to review")),
@@ -394,7 +395,7 @@ fn read_capped(path: &Path) -> Result<Vec<u8>, Response> {
     }
 }
 
-fn review_text(e: ReviewError) -> String {
+pub(super) fn review_text(e: ReviewError) -> String {
     match e {
         ReviewError::Ulog(text) | ReviewError::Io(text) => text,
     }

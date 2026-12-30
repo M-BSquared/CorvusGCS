@@ -61,7 +61,7 @@ pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 pub const INSTRUCTIONS: &str = "Corvus GCS is a ground control station connected to a real vehicle (PX4 or ArduPilot). Every tool acts on that vehicle through the station, with the checks the operator's own buttons have. The operator decides which tools you have and may have to approve a call in Corvus first; a refused call says why. Read get_vehicle_state before acting, and check the result of every command. Heights are metres above home unless a tool says otherwise. Direct control lasts only for the duration you give; the vehicle holds when you stop sending.";
 
 /// What the AI Chat plugin of this Corvus is told besides.
-pub const ASSISTANT_INSTRUCTIONS: &str = "You sit in the operator's own window. Call a tool instead of describing what could be done. Questions about the vehicle: get_telemetry. Showing a place, a direction or an area: draw_marker, draw_line, draw_circle or draw_area, and show_on_map to move the map there. A route: plan_mission or plan_survey puts it into the operator's mission planner and sends nothing; edit_mission_item changes it; upload_mission_plan sends it when the operator wants it flown. Places can be given relative to the vehicle or home (from, north_m, east_m, forward_m, right_m, bearing_deg, distance_m), so do not work out coordinates yourself. After a flight command use wait_for to see that it happened. What the operator has not allowed outright is asked of them when you call it; a refusal is their answer, do not try another way.";
+pub const ASSISTANT_INSTRUCTIONS: &str = "You sit in the operator's own window. Call a tool instead of describing what could be done. Questions about the vehicle: get_telemetry. Showing a place, a direction or an area: draw_marker, draw_line, draw_circle or draw_area, and show_on_map to move the map there. A route: plan_mission or plan_survey puts it into the operator's mission planner and sends nothing; edit_mission_item changes it; upload_mission_plan sends it when the operator wants it flown. Places can be given relative to the vehicle or home (from, north_m, east_m, forward_m, right_m, bearing_deg, distance_m), so do not work out coordinates yourself. After a flight command use wait_for to see that it happened. What the operator has not allowed outright is asked of them when you call it; a refusal is their answer, do not try another way. Flight logs need no vehicle. The last flights: summarize_flight_logs gives their numbers with how interesting each one is and why; take the ones that stand out, or the ones the operator means, and call compare_flight_logs. Why a flight ended: find_crash_cause, then read the signals it names around the impact with read_log_signals before you name a cause, and say what is measured and what you conclude. After an answer about logs show it with show_flight_logs: the signals and the seconds your answer is about. Never call something a crash that find_crash_cause does not.";
 
 /// Runs one Corvus endpoint: `(method, path, body)` to `(status, body)`.
 pub type Dispatch = Arc<dyn Fn(&str, &str, Option<Map>) -> (u16, Value) + Send + Sync>;
@@ -271,7 +271,7 @@ pub fn tool_catalog() -> Value {
             .iter()
             .map(|p: &Permission| {
                 json!({
-                    "id": p.id, "label": p.label, "hint": p.hint, "writes": p.writes,
+                    "id": p.id, "label": p.label, "hint": p.hint, "writes": p.asks,
                     "tools": tools::builtin().iter().filter(|t| t.permission == p.id).map(|t| t.name).collect::<Vec<_>>(),
                 })
             })
@@ -332,9 +332,58 @@ struct Pending {
     who: Caller,
     /// Whose question it is: it goes with the session.
     session: Option<String>,
+    /// What the operator can allow for longer than this once.
+    grant: Option<Grant>,
+    /// What that takes in, in words.
+    covers: String,
     deadline: f64,
     answer: Mutex<Option<Answer>>,
     wake: Condvar,
+}
+
+/// How long an answer to a question holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remember {
+    Once,
+    /// For this program until it signs off, the AI Chat until Corvus closes.
+    Session,
+    /// Until the operator takes it back, on the settings card or with Stop.
+    Always,
+}
+
+/// Something one program may be allowed without being asked again.
+#[derive(Debug, Clone, PartialEq)]
+struct Grant {
+    who: Caller,
+    /// The session it ends with. The AI Chat has none: it signs in anew for
+    /// every answer.
+    session: Option<String>,
+    /// The program, as the settings call it.
+    program: String,
+    /// A permission, or one tool of a plugin.
+    id: String,
+}
+
+impl Grant {
+    /// What `session` of `who` could be allowed; a caller nobody can tell from
+    /// the next one could not.
+    fn of(who: Caller, session: Option<&str>, client: &str, id: String) -> Option<Grant> {
+        let (session, program) = match who {
+            Caller::Assistant => (None, settings::ASSISTANT.to_string()),
+            Caller::Client => (Some(session?.to_string()), format!("client:{client}")),
+        };
+        Some(Grant {
+            who,
+            session,
+            program,
+            id,
+        })
+    }
+}
+
+/// The name of what a grant is for: the permission, or the plugin's tool.
+fn grant_label(id: &str) -> &str {
+    settings::permission(id).map_or_else(|| id.strip_prefix(settings::PLUGIN_GRANT).unwrap_or(id), |p| p.label)
 }
 
 struct Call {
@@ -361,6 +410,8 @@ struct State {
     last: Option<Value>,
     tool_sig: Vec<String>,
     control: Option<Control>,
+    /// What programs were allowed until they sign off.
+    grants: Vec<Grant>,
     stopping: bool,
 }
 
@@ -390,6 +441,8 @@ pub struct McpService {
     /// The token of this Corvus' own AI Chat: new with every start, never on disk.
     assistant_token: String,
     state: Mutex<State>,
+    /// Held while the settings are read, changed and saved.
+    changing: Mutex<()>,
     control_wake: Condvar,
     /// Asked by everything that waits, so a window that closes does not wait for it.
     closing: OnceLock<Closing>,
@@ -417,6 +470,7 @@ impl McpService {
             me: me.clone(),
             assistant_token: random_hex(32),
             state: Mutex::new(State::default()),
+            changing: Mutex::new(()),
             control_wake: Condvar::new(),
             closing: OnceLock::new(),
             listeners: Mutex::new(Vec::new()),
@@ -502,6 +556,7 @@ impl McpService {
     /// is the sentence the route answers 400 with, or `Err(Err(io))` for a save
     /// that failed.
     pub fn update_settings(&self, patch: &Map) -> Result<Map, UpdateError> {
+        let _changing = lock(&self.changing);
         let mut current = self.settings();
         for key in settings::switches() {
             if let Some(v) = patch.get(key) {
@@ -534,7 +589,32 @@ impl McpService {
                 }
             }
         }
+        // What is switched off, or is to be asked again, was not meant to stay
+        // allowed for whoever was allowed it before.
+        let set = |key: &str, id: &str, to: bool| patch.get(key).and_then(|b| b.get(id)) == Some(&json!(to));
+        let forget = match patch.get("forget") {
+            None => None,
+            Some(f) => match (
+                f.get("program").and_then(Value::as_str),
+                f.get("grant").and_then(Value::as_str),
+            ) {
+                (Some(p), Some(g)) => Some((p, g)),
+                _ => return Err(UpdateError::Invalid("forget needs a program and a grant".into())),
+            },
+        };
+        let gone = |program: &str, id: &str| {
+            let chat = program == settings::ASSISTANT;
+            let plugin = id.strip_prefix(settings::PLUGIN_GRANT).and_then(|t| t.split_once('/'));
+            let of = plugin.map_or(id, |_| "plugins");
+            forget == Some((program, id))
+                || set("permissions", of, false)
+                || set("confirm", of, true)
+                || plugin.is_some_and(|(p, _)| set("plugins", p, false))
+                || (chat && patch.get("assistant_ask") == Some(&json!(false)))
+        };
+        settings::forget_always(&mut current, gone);
         (self.save)(settings::compact_settings(&current)).map_err(UpdateError::Save)?;
+        lock(&self.state).grants.retain(|g| !gone(&g.program, &g.id));
         self.drop_unwanted(&current);
         if patch.contains_key("enabled") {
             let on = if current.get("enabled") == Some(&json!(true)) {
@@ -550,6 +630,7 @@ impl McpService {
 
     /// The config was replaced (an import, a reset): re-read and tell everyone.
     pub fn settings_reloaded(&self) {
+        lock(&self.state).grants.clear();
         self.drop_unwanted(&self.settings());
         self.changed();
     }
@@ -560,6 +641,7 @@ impl McpService {
         for who in [Caller::Client, Caller::Assistant] {
             if !McpService::admitted(settings, who) {
                 self.deny("The operator switched the MCP server off.", Some(who));
+                lock(&self.state).grants.retain(|g| g.who != who);
                 self.end_control_of(who, "MCP switched off");
             }
             if McpService::level_of(settings, "control", who) == "off" {
@@ -570,8 +652,11 @@ impl McpService {
 
     /// The operator's Stop: every permission that changes anything goes off.
     /// Pending confirmations are refused and direct control ends in hold.
-    /// Reading stays, so the agent can still see what happened.
+    /// Reading stays, so the agent can still see what happened. What was
+    /// allowed for the session or for good is asked again.
     pub fn stop(&self) -> Result<Map, std::io::Error> {
+        let changing = lock(&self.changing);
+        lock(&self.state).grants.clear();
         let mut current = self.settings();
         if let Some(Value::Object(perms)) = current.get_mut("permissions") {
             for p in PERMISSIONS.iter().filter(|p| p.writes) {
@@ -579,8 +664,10 @@ impl McpService {
             }
         }
         current.insert("assistant_ask".into(), false.into());
+        settings::forget_always(&mut current, |_, _| true);
         (self.save)(settings::compact_settings(&current))?;
         self.deny_all("The operator stopped the AI client.");
+        drop(changing);
         self.end_control("stopped by the operator");
         self.log(
             "MCP: the operator took every permission that changes the vehicle away",
@@ -600,7 +687,20 @@ impl McpService {
     /// A new token. Clients holding the old one are refused from now on.
     pub fn regenerate_token(&self) -> String {
         let token = self.tokens.regenerate();
-        lock(&self.state).sessions.clear();
+        {
+            let _changing = lock(&self.changing);
+            let mut st = lock(&self.state);
+            st.sessions.clear();
+            st.grants.retain(|g| g.who != Caller::Client);
+            drop(st);
+            let mut current = self.settings();
+            if current.contains_key("always") {
+                settings::forget_always(&mut current, |program, _| program != settings::ASSISTANT);
+                if (self.save)(settings::compact_settings(&current)).is_err() {
+                    eprintln!("corvus: mcp: could not save the settings");
+                }
+            }
+        }
         self.log(
             "MCP: new access token, clients have to be given it again",
             "info",
@@ -654,6 +754,7 @@ impl McpService {
             "type": "confirm", "id": p.id, "client": p.client, "tool": p.tool, "summary": p.summary,
             "permission": p.permission,
             "permission_label": settings::permission(p.permission).map_or("", |x| x.label),
+            "covers": p.covers, "remember": p.grant.is_some(),
             "expires_in_s": round1((p.deadline - now).max(0.0)),
         })
     }
@@ -1168,6 +1269,18 @@ impl McpService {
             _ => name.to_string(),
         };
         let where_ = vehicle.map(|v| format!(" ({})", fmt(Some(v)))).unwrap_or_default();
+        let grant_id = plugin_tool.as_ref().map_or_else(
+            || permission.to_string(),
+            |t| {
+                format!(
+                    "{}{}/{}",
+                    settings::PLUGIN_GRANT,
+                    fmt(t.get("plugin")),
+                    fmt(t.get("name"))
+                )
+            },
+        );
+        let grant = Grant::of(who, session, &client, grant_id);
         let mut ask = perm_level == "confirm" || plugin_tool.as_ref().is_some_and(|p| p["confirm"] == json!(true));
         if ask
             && tool.is_some_and(|t| t.permission == "control")
@@ -1178,8 +1291,29 @@ impl McpService {
         if ask && tool.is_some_and(|t| t.name == "stop_control") {
             ask = false;
         }
+        if ask && grant.as_ref().is_some_and(|g| self.granted(&settings, g)) {
+            ask = false;
+        }
         if ask {
-            if let Err(reason) = self.confirm(&client, name, &format!("{summary}{where_}"), permission, who, session) {
+            let covers = plugin_tool.as_ref().map_or_else(
+                || settings::permission(permission).map_or("", |p| p.hint).to_string(),
+                |t| fmt(t.get("title")),
+            );
+            let pending = Pending {
+                id: random_hex(8),
+                client: client.clone(),
+                tool: name.into(),
+                summary: format!("{summary}{where_}"),
+                permission,
+                who,
+                session: session.map(str::to_string),
+                grant,
+                covers,
+                deadline: self.now() + CONFIRM_TIMEOUT_S,
+                answer: Mutex::new(None),
+                wake: Condvar::new(),
+            };
+            if let Err(reason) = self.confirm(pending) {
                 return Some(self.refused(name, &reason));
             }
         }
@@ -1377,33 +1511,14 @@ impl McpService {
     // ---- confirmation -------------------------------------------------
 
     /// Asks the operator. `Ok`, or the reason it was not allowed.
-    fn confirm(
-        &self,
-        client: &str,
-        tool: &str,
-        summary: &str,
-        permission: &'static str,
-        who: Caller,
-        session: Option<&str>,
-    ) -> Result<(), String> {
+    fn confirm(&self, pending: Pending) -> Result<(), String> {
         let now = self.now();
         let pending = {
             let mut st = lock(&self.state);
             if live_windows(&mut st, now).is_empty() {
                 return Err("This needs the operator's approval, and no Corvus window is open to ask in.".into());
             }
-            let p = Arc::new(Pending {
-                id: random_hex(8),
-                client: client.into(),
-                tool: tool.into(),
-                summary: summary.into(),
-                permission,
-                who,
-                session: session.map(str::to_string),
-                deadline: now + CONFIRM_TIMEOUT_S,
-                answer: Mutex::new(None),
-                wake: Condvar::new(),
-            });
+            let p = Arc::new(pending);
             st.pending.insert(p.id.clone(), p.clone());
             p
         };
@@ -1423,21 +1538,90 @@ impl McpService {
 
     /// The operator's answer from the confirmation dialog.
     pub fn answer(&self, pending_id: &Value, allow: &Value) -> bool {
+        self.answer_for(pending_id, allow, Remember::Once)
+    }
+
+    /// [`McpService::answer`], and for how long a yes holds. It then also
+    /// answers what else the same program asks for under the same permission.
+    pub fn answer_for(&self, pending_id: &Value, allow: &Value, hold: Remember) -> bool {
         let Some(id) = pending_id.as_str() else { return false };
-        let Some(p) = lock(&self.state).pending.get(id).cloned() else {
+        // Stop clears the grants under this lock, so no answer brings one back.
+        let changing = lock(&self.changing);
+        let mut st = lock(&self.state);
+        let Some(p) = st.pending.get(id).cloned() else {
             return false;
         };
-        let mut slot = lock(&p.answer);
-        if slot.is_some() {
+        if lock(&p.answer).is_some() {
             return false;
         }
-        *slot = Some(if allow == &json!(true) {
-            Answer::Allow
-        } else {
-            Answer::Refuse("The operator refused.".into())
-        });
-        p.wake.notify_all();
+        if allow != &json!(true) {
+            *lock(&p.answer) = Some(Answer::Refuse("The operator refused.".into()));
+            p.wake.notify_all();
+            return true;
+        }
+        let kept = p.grant.as_ref().filter(|_| hold != Remember::Once);
+        if let Some(g) = kept {
+            st.grants.retain(|x| x != g);
+            st.grants.push(g.clone());
+        }
+        let same = |q: &Pending| q.id == p.id || (kept.is_some() && q.grant.as_ref() == kept);
+        for q in st.pending.values().filter(|q| same(q)) {
+            let mut slot = lock(&q.answer);
+            if slot.is_none() {
+                *slot = Some(Answer::Allow);
+                q.wake.notify_all();
+            }
+        }
+        drop(st);
+        let Some(g) = kept else { return true };
+        let label = grant_label(&g.id);
+        let mut said = format!("MCP: {} may use {label} until it signs off", p.client);
+        let mut failed = false;
+        if hold == Remember::Always {
+            let mut current = self.settings();
+            let room = settings::allow_always(&mut current, &g.program, &g.id);
+            if room && (self.save)(settings::compact_settings(&current)).is_ok() {
+                said = format!("MCP: {} may always use {label}", p.client);
+            } else {
+                failed = true;
+                said = format!(
+                    "MCP: could not save it, so {} may use {label} until it signs off",
+                    p.client
+                );
+            }
+        }
+        drop(changing);
+        self.log(&said, if failed { "warning" } else { "info" }, failed);
+        self.changed();
         true
+    }
+
+    /// Whether the operator allowed this before, for the session or for good.
+    fn granted(&self, settings: &Map, g: &Grant) -> bool {
+        settings::always(settings, &g.program, &g.id) || lock(&self.state).grants.contains(g)
+    }
+
+    /// What programs were allowed without being asked, for the settings card.
+    pub fn grants(&self) -> Value {
+        let entry = |program: &str, id: &str, always: bool| {
+            json!({"program": program, "name": program.strip_prefix("client:").unwrap_or("AI Chat"),
+                   "grant": id, "label": grant_label(id), "always": always})
+        };
+        let settings = self.settings();
+        let mut out: Vec<Value> = Vec::new();
+        for (program, ids) in settings.get("always").and_then(Value::as_object).into_iter().flatten() {
+            let ids = ids.as_array().into_iter().flatten().filter_map(Value::as_str);
+            out.extend(ids.map(|id| entry(program, id, true)));
+        }
+        for g in &lock(&self.state).grants {
+            if !settings::always(&settings, &g.program, &g.id) {
+                let e = entry(&g.program, &g.id, false);
+                if !out.contains(&e) {
+                    out.push(e);
+                }
+            }
+        }
+        Value::Array(out)
     }
 
     fn deny_all(&self, reason: &str) {
@@ -1731,6 +1915,7 @@ fn live_windows(st: &mut State, now: f64) -> &IndexMap<String, Window> {
 }
 
 fn drop_session(st: &mut State, sid: &str) {
+    st.grants.retain(|g| g.session.as_deref() != Some(sid));
     if let Some(s) = st.sessions.shift_remove(sid) {
         for q in s.streams {
             q.put(None);

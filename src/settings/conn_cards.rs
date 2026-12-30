@@ -747,6 +747,7 @@ impl SettingsPage {
             } else {
                 d["settings"] = v.get("settings").cloned().unwrap_or(Value::Null);
                 d["status"] = v.get("status").cloned().unwrap_or(Value::Null);
+                d["grants"] = v.get("grants").cloned().unwrap_or(Value::Null);
             }
         }
         if name == "mcp_token" {
@@ -764,6 +765,7 @@ impl SettingsPage {
         };
         let settings = d.get("settings").cloned().unwrap_or(Value::Null);
         let catalog = list(Some(&d), "catalog");
+        let grants = list(Some(&d), "grants");
         let mut save: Vec<Value> = Vec::new();
         let mut close = false;
         match self.dialog.as_ref() {
@@ -885,6 +887,49 @@ impl SettingsPage {
                         ui.painter().galley(f.rect(h).min, g, style::text_2());
                         f.y += h + 6.0;
                     }
+                        f.skip(14.0);
+                        let t = style::galley(ui, "Allowed without asking", 11.0, Weight::W600, style::text_1(), 0.0);
+                        let th = t.size().y;
+                        ui.painter().galley(f.rect(th).min, t, style::text_1());
+                        f.y += th + 6.0;
+                        let text = if grants.is_empty() {
+                            "Nothing. When an AI client asks, Always allow and Allow for this session put it here."
+                        } else {
+                            "What you allowed a program when it asked. Remove it and Corvus asks again. Stop on the map removes all of it."
+                        };
+                        let g = kit::wrapped_weight(ui, text, 12.0, Weight::W400, style::text_2(), f.w, 1.5);
+                        let h = g.size().y;
+                        ui.painter().galley(f.rect(h).min, g, style::text_2());
+                        f.y += h + 6.0;
+                        for (i, g) in grants.iter().enumerate() {
+                            let r = f.rect(32.0);
+                            let always = g.get("always").and_then(Value::as_bool) == Some(true);
+                            let until = if always { "Always" } else { "This session" };
+                            let name = s(g, "name");
+                            // a client's own name stays as it is
+                            let name = if s(g, "program") == "assistant" {
+                                crate::i18n::tr(name)
+                            } else {
+                                name.into()
+                            };
+                            let line = format!(
+                                "{name} \u{b7} {} \u{b7} {}",
+                                crate::i18n::tr(s(g, "label")),
+                                crate::i18n::tr(until)
+                            );
+                            let t = style::galley(ui, &line, 12.0, Weight::W400, style::text_1(), 0.0);
+                            let clip = Rect::from_min_max(r.min, Pos2::new(r.right() - 34.0, r.bottom()));
+                            ui.painter_at(clip).galley(
+                                Pos2::new(r.left(), r.center().y - t.size().y / 2.0),
+                                t,
+                                style::text_1(),
+                            );
+                            let at = Rect::from_min_size(Pos2::new(r.right() - 28.0, r.top() + 2.0), Vec2::splat(28.0));
+                            if kit::icon_btn(ui, at, "x", "Ask again", false, ("mcpgrant", i)) {
+                                save.push(json!({"forget": {"program": s(g, "program"), "grant": s(g, "grant")}}));
+                            }
+                            f.y = r.bottom();
+                        }
                         f.skip(12.0);
                         let (hit, bottom) =
                             crate::ui::modal::actions(ui, f.x, f.y, f.w, vec![Button::new("Done", Variant::Primary)]);

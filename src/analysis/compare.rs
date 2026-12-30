@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use corvus_core::logs::compare as rules;
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use serde_json::Value;
 
@@ -13,6 +14,7 @@ use super::plot::{self, Extras, Mark, Plot, PlotState, Series};
 use super::plotview::diagram;
 use super::review::ReviewData;
 use super::signals::{self, Anchor, Details, Note, Signal, Source};
+use super::templates::{Template, Templates};
 use super::trackmap::Imagery;
 use super::tracks::Tracks;
 use crate::i18n::{tr, tr_fmt};
@@ -23,8 +25,7 @@ use crate::ui::form::{self, Form};
 use crate::ui::kit::{self, Button, Choice, Variant};
 use crate::ui::style::{self, Weight};
 
-/// The logs compared at once, the open one included.
-pub const MAX_LOGS: usize = 4;
+pub use corvus_core::logs::compare::MAX_LOGS;
 /// Changed parameters listed before the rest is asked for.
 const PARAMS_SHOWN: usize = 25;
 
@@ -77,6 +78,8 @@ pub struct Comparing {
     all_params: bool,
     /// The least severe message listed.
     severity: String,
+    /// What a template asks for that cannot be drawn here.
+    message: String,
 }
 
 /// One signal of several logs.
@@ -98,6 +101,7 @@ impl Default for Comparing {
             cursor: None,
             all_params: false,
             severity: "all".into(),
+            message: String::new(),
         }
     }
 }
@@ -203,43 +207,6 @@ pub fn marks(logs: &[Log<'_>]) -> Vec<Mark> {
         .collect()
 }
 
-enum How {
-    Highest,
-    Largest,
-    Average,
-    Used,
-}
-
-const FACTS: [(&str, &str, How); 11] = [
-    ("Highest altitude", "altitude", How::Highest),
-    ("Highest ground speed", "groundspeed", How::Highest),
-    ("Highest airspeed", "airspeed", How::Highest),
-    ("Largest roll", "roll", How::Largest),
-    ("Largest pitch", "pitch", How::Largest),
-    ("Peak vibration", "vibration", How::Highest),
-    ("Average throttle", "throttle", How::Average),
-    ("Average battery voltage", "voltage", How::Average),
-    ("Peak current", "current", How::Highest),
-    ("Battery used", "remaining", How::Used),
-    ("Average wind", "wind", How::Average),
-];
-
-fn fact(s: &Series, range: (f64, f64), how: &How) -> Option<f64> {
-    let inside: Vec<f64> =
-        s.x.iter()
-            .zip(&s.y)
-            .filter(|(x, y)| **x >= range.0 && **x <= range.1 && y.is_finite())
-            .map(|(_, y)| *y)
-            .collect();
-    let (first, last) = (*inside.first()?, *inside.last()?);
-    Some(match how {
-        How::Highest => inside.iter().copied().fold(f64::MIN, f64::max),
-        How::Largest => inside.iter().fold(0.0, |a, v| f64::max(a, v.abs())),
-        How::Average => inside.iter().sum::<f64>() / inside.len() as f64,
-        How::Used => first - last,
-    })
-}
-
 /// One line of a table: what it is, and the value of each log.
 pub type Row = (String, Vec<String>);
 
@@ -261,7 +228,7 @@ pub fn facts(logs: &[Log<'_>], view: Option<(f64, f64)>) -> Vec<Row> {
         rows.push(("Duration".to_string(), seconds("duration_s")));
         rows.push(("Armed".to_string(), seconds("armed_s")));
     }
-    for (name, key, how) in &FACTS {
+    for (name, key, how) in rules::FACTS {
         let held = holding(logs, key);
         let mut unit = "";
         let values: Vec<Option<f64>> = logs
@@ -270,7 +237,8 @@ pub fn facts(logs: &[Log<'_>], view: Option<(f64, f64)>) -> Vec<Row> {
                 let (_, s) = held.iter().find(|(l, _)| l.slot == log.slot)?;
                 unit = &s.unit;
                 let range = view.map_or_else(|| flown(log), |(a, b)| (log.own(a), log.own(b)));
-                fact(&signals::samples(log.data, s)?, range, how)
+                let line = signals::samples(log.data, s)?;
+                rules::fact(&line.x, &line.y, range, how)
             })
             .collect();
         if values.iter().any(Option::is_some) {
@@ -304,8 +272,6 @@ pub fn changed(logs: &[Log<'_>]) -> Vec<Row> {
         return Vec::new();
     };
     let same = |log: &Log<'_>| log.details.stack == first.details.stack;
-    // a recording and an on-board log round a float differently
-    let differ = |a: f64, b: f64| (a - b).abs() > 1e-5 * a.abs().max(b.abs()).max(1e-3);
     first
         .details
         .params
@@ -315,7 +281,7 @@ pub fn changed(logs: &[Log<'_>]) -> Vec<Row> {
                 .iter()
                 .map(|l| l.details.params.get(name).copied().filter(|_| same(l)))
                 .collect();
-            let any = values.iter().flatten().any(|v| differ(*v, *value));
+            let any = values.iter().flatten().any(|v| rules::differ(*v, *value));
             let cells = values.iter().map(|v| v.map_or("\u{2014}".into(), number)).collect();
             any.then(|| (name.clone(), cells))
         })
@@ -374,6 +340,61 @@ impl Comparing {
         self.view = Some((main.shared(range.0), main.shared(range.1)));
     }
 
+    /// Reads `others` beside the open log and draws what an AI client chose.
+    pub fn present(
+        &mut self,
+        ctx: &egui::Context,
+        server: &Server,
+        others: Vec<Source>,
+        signals: &[String],
+        view: Option<(f64, f64)>,
+    ) {
+        for source in others {
+            self.add(ctx, server, source);
+        }
+        if !signals.is_empty() {
+            self.picked = signals.to_vec();
+        }
+        self.view = view;
+        self.stale = true;
+    }
+
+    /// Draws a template's signals over its part of the flight. A raw signal is
+    /// drawn in the Plot view only and is named.
+    fn apply(&mut self, main: &Log<'_>, offered: &[Signal], t: &Template) {
+        let (drawn, missing): (Vec<&String>, Vec<&String>) =
+            t.signals.iter().partition(|k| offered.iter().any(|s| s.key == **k));
+        self.picked = drawn.into_iter().cloned().collect();
+        let mut said = Vec::new();
+        let (raw, absent): (Vec<&str>, Vec<&str>) = missing
+            .iter()
+            .map(|k| k.as_str())
+            .partition(|k| k.starts_with(super::plotview::RAW));
+        for (keys, text) in [
+            (raw, "Only in the Plot view: {signals}"),
+            (absent, "Not in this log: {signals}"),
+        ] {
+            let bare = |k: &str| {
+                k.trim_start_matches(super::plotview::RAW)
+                    .trim_start_matches("plot:")
+                    .to_string()
+            };
+            let list = keys.into_iter().map(bare).collect::<Vec<_>>().join(", ");
+            if !list.is_empty() {
+                said.push(tr_fmt(text, &[("signals", &list)]));
+            }
+        }
+        match t.range(main.details) {
+            Ok(range) => self.view = range.map(|(a, b)| (main.shared(a), main.shared(b))),
+            Err(why) => {
+                self.view = None;
+                said.push(why);
+            }
+        }
+        self.message = said.join(". ");
+        self.stale = true;
+    }
+
     fn add(&mut self, ctx: &egui::Context, server: &Server, source: Source) {
         if self.others.len() + 1 >= MAX_LOGS || self.others.iter().any(|o| o.source == source) {
             return;
@@ -421,6 +442,7 @@ impl Comparing {
         server: &Server,
         saved: &[String],
         tlogs: &[String],
+        templates: &mut Templates,
         imagery: &Imagery,
     ) {
         self.poll(ui.ctx());
@@ -437,6 +459,7 @@ impl Comparing {
             self.diagrams = drawn;
             self.stale = false;
         }
+        self.templates_row(ui, f, &main, &offered, server, templates);
         self.signals_row(ui, f, &offered);
         let labels = self.labels();
         let marks = marks(&self.logs(main, &labels));
@@ -628,6 +651,43 @@ impl Comparing {
         f.y = r.bottom() + 12.0;
     }
 
+    /// The saved selections, and the button that adds this one.
+    fn templates_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        f: &mut Form,
+        main: &Log<'_>,
+        offered: &[Signal],
+        server: &Server,
+        templates: &mut Templates,
+    ) {
+        let h = form::control_h();
+        let (x, chosen) = templates.row(ui, (f.x, f.y), (f.w, h), server, "comparetemplate");
+        if let Some(t) = chosen {
+            self.apply(main, offered, &t);
+        }
+        let b = Button::new("Save as template", Variant::Secondary)
+            .icon("save")
+            .small()
+            .enabled(!self.picked.is_empty());
+        let at = Pos2::new(x, f.y + (h - b.height()) / 2.0);
+        let r = Rect::from_min_size(at, Vec2::new(b.width(ui), b.height()));
+        if b.show(ui, r, "comparesave") {
+            let shown = self.view.map(|(a, b)| (main.own(a), main.own(b)));
+            templates.ask(self.picked.clone(), shown, main.details, |k| {
+                offered.iter().any(|s| s.key == k)
+            });
+        }
+        f.y += h + 8.0;
+        templates.trouble(ui, f);
+        if !self.message.is_empty() {
+            let g = kit::wrapped(ui, &self.message, 11.5, style::text_2(), f.w);
+            let gh = g.size().y;
+            ui.painter().galley(Pos2::new(f.x, f.y), g, style::text_2());
+            f.y += gh + 8.0;
+        }
+    }
+
     /// The common signals as switches, the others of these logs in a list.
     fn signals_row(&mut self, ui: &mut egui::Ui, f: &mut Form, offered: &[Signal]) {
         let mut toggle: Option<String> = None;
@@ -682,6 +742,7 @@ impl Comparing {
             } else {
                 self.picked.push(key);
             }
+            self.message.clear();
             self.stale = true;
         }
     }
@@ -1020,6 +1081,30 @@ pub(super) mod tests {
         let rows = facts(&logs, Some((-1.0, 1.0)));
         assert_eq!(cell(&rows, "Highest altitude").unwrap(), ["1.0 m", "1.0 m"]);
         assert_eq!(cell(&rows, "Duration"), None);
+    }
+
+    #[test]
+    fn a_template_draws_what_the_logs_share_around_its_moment() {
+        let a = data(20.0);
+        let mut d = Details::from_json(&details("PX4", "log"));
+        d.moments = [("impact".to_string(), 42.5)].into();
+        let main = log(&a, &d, 0, 0.0);
+        let offered: Vec<Signal> = offered(&[log(&a, &d, 0, 0.0)]).into_iter().cloned().collect();
+        let t = Template {
+            name: "Impact".into(),
+            signals: ["altitude", "raw:IMU#0/GyrX", "nothing"].map(String::from).into(),
+            description: String::new(),
+            window: Some(crate::analysis::templates::Window {
+                from: -10.0,
+                to: 5.0,
+                around: "impact".into(),
+            }),
+        };
+        let mut c = Comparing::default();
+        c.apply(&main, &offered, &t);
+        assert_eq!(c.picked, ["altitude"]);
+        assert_eq!(c.view, Some((main.shared(32.5), main.shared(47.5))));
+        assert_eq!(c.message, "Only in the Plot view: IMU#0/GyrX. Not in this log: nothing");
     }
 
     #[test]
