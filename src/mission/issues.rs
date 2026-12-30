@@ -247,10 +247,10 @@ pub fn problems(plan: &Plan, units: &Units, ground: Option<&Ground>, vehicle: Op
             continue;
         }
         let label = kind.label();
-        let instead = if kind.instead().is_empty() {
+        let instead = if plan.instead_of(kind).is_empty() {
             "Remove it before uploading."
         } else {
-            kind.instead()
+            plan.instead_of(kind)
         };
         say(
             format!(

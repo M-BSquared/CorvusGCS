@@ -294,7 +294,7 @@ impl RequestsEngine {
     /// missing. The latch is what lets that second caller retry per message
     /// without sending the whole set again.
     pub fn request_streams(&self, host: &dyn RequestsHost) {
-        if host.request_sent() || !host.has_connection() {
+        if host.request_sent() || !host.has_connection() || host.dialect().streams_on_its_own() {
             return;
         }
         for (stream, rate) in stream_rates_for(host.link_budget()) {
@@ -362,6 +362,9 @@ impl RequestsEngine {
     /// works and REQUEST_DATA_STREAM is never sent. Quiet throughout: a refusal
     /// here is an answer the loop acts on, not a failure the operator caused.
     pub fn request_message_intervals(&self, host: &dyn RequestsHost) {
+        if host.dialect().streams_on_its_own() {
+            return;
+        }
         let mut silent = 0;
         for (msg_id, interval_us) in message_intervals_for(host.link_budget()) {
             let (_ok, result) = self.set_message_interval(host, msg_id, interval_us, true);
@@ -428,6 +431,9 @@ impl RequestsEngine {
     /// AUTOPILOT_VERSION_REQUEST message ArduPilot era firmware answers. Fire
     /// and forget: this runs before the receive loop dispatches ACKs.
     pub fn request_version(&self, host: &dyn RequestsHost) {
+        if !host.dialect().version_is_real() {
+            return;
+        }
         if host.has_connection() {
             let nan = f64::NAN;
             let requests = [

@@ -70,6 +70,9 @@ pub struct Capabilities {
     /// Setup tiles the stack cannot serve, each with the sentence the greyed
     /// tile carries.
     pub setup_unavailable: std::collections::BTreeMap<String, String>,
+    /// Actions the stack has no way of doing (`takeoff`, `set_home`, `sticks`),
+    /// each with the sentence the greyed control carries.
+    pub refusals: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Capabilities {
@@ -89,6 +92,7 @@ impl Default for Capabilities {
             ground: false,
             telemetry_only: false,
             setup_unavailable: Default::default(),
+            refusals: Default::default(),
         }
     }
 }
@@ -105,6 +109,16 @@ impl Capabilities {
                 .map(|l| l.iter().filter_map(Value::as_str).map(String::from).collect())
                 .unwrap_or_default()
         };
+        let reasons = |k: &str| -> std::collections::BTreeMap<String, String> {
+            v.get(k)
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|t| (k.clone(), t.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         Capabilities {
             stack: text("stack", &d.stack),
             label: text("label", &d.label),
@@ -119,21 +133,19 @@ impl Capabilities {
             calibrations: list("calibrations"),
             ground: flag("ground", false),
             telemetry_only: flag("telemetry_only", false),
-            setup_unavailable: v
-                .get("setup_unavailable")
-                .and_then(Value::as_object)
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|t| (k.clone(), t.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            setup_unavailable: reasons("setup_unavailable"),
+            refusals: reasons("refusals"),
         }
     }
 
     /// Why the setup tile `id` is greyed on this stack, if it is.
     pub fn tile_blocked(&self, id: &str) -> Option<&str> {
         self.setup_unavailable.get(id).map(String::as_str)
+    }
+
+    /// Why the stack cannot do `action`, if it cannot.
+    pub fn refused(&self, action: &str) -> Option<&str> {
+        self.refusals.get(action).map(String::as_str)
     }
 
     /// Does this stack offer `name` as a calibration? Unknown (a document
@@ -262,6 +274,10 @@ mod tests {
         assert_eq!(c.tile_blocked("bad"), None, "a non text reason is dropped");
         assert_eq!(c.tile_blocked("video"), None);
         assert_eq!(Capabilities::default().tile_blocked("motors"), None);
+        let inav = Capabilities::from_json(&json!({"refusals": {"takeoff": "INAV takes off by hand"}}));
+        assert_eq!(inav.refused("takeoff"), Some("INAV takes off by hand"));
+        assert_eq!(inav.refused("sticks"), None);
+        assert_eq!(c.refused("takeoff"), None);
     }
 
     #[test]

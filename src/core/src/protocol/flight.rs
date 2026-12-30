@@ -20,7 +20,7 @@ use super::common::{
 };
 use super::missions::MissionItem;
 use super::targeted;
-use crate::dialect::{is_ground_vehicle, plugin_position_commands, Dialect, ModeCommand};
+use crate::dialect::{is_ground_vehicle, plugin_position_commands, Action, Dialect, ModeCommand};
 use crate::priority_lock::PriorityLock;
 
 /// How long to watch for the arm or disarm to show up in telemetry: six
@@ -837,13 +837,24 @@ impl FlightEngine {
         };
         let ground = is_ground_vehicle(mav);
         let action = if ground { "Drive to point" } else { "Fly to point" };
+        if let Some((mode, why)) = host.dialect().reposition_requires() {
+            if host.snapshot().mode != mode {
+                host.set_error(why);
+                return Some(false);
+            }
+        }
         if !self.enter_guided(host, action) {
             return Some(false);
         }
         let result = host.send_command_int(
             constant_or("MAV_CMD_DO_REPOSITION", 192),
             frame,
-            &[-1.0, DO_REPOSITION_CHANGE_MODE, 0.0, f64::NAN],
+            &[
+                -1.0,
+                DO_REPOSITION_CHANGE_MODE,
+                host.dialect().reposition_radius(),
+                f64::NAN,
+            ],
             e7(lat),
             e7(lon),
             altitude,
@@ -894,6 +905,25 @@ impl FlightEngine {
             return host.command_failure(label, -2);
         }
         let on_ground = !ground && !self.is_airborne(host);
+        if let Some(why) = host.dialect().refusal(Action::FlyToPoints) {
+            // No mission to fall back on: one point as a reposition, or nothing.
+            if cleaned.len() > 1 {
+                host.set_error(why);
+                return false;
+            }
+            if !self.can_reposition(host, ground, on_ground) {
+                host.set_error("The vehicle has to be under way before it can be sent to a point");
+                return false;
+            }
+            let (lat, lon, alt) = cleaned[0];
+            return self.reposition_to(host, lat, lon, alt).unwrap_or_else(|| {
+                host.set_error(&format!(
+                    "{label} failed: this {} version does not take a height above home. It needs version 10",
+                    host.dialect().label()
+                ));
+                false
+            });
+        }
         if cleaned.len() == 1 && self.can_reposition(host, ground, on_ground) {
             let (lat, lon, alt) = cleaned[0];
             if let Some(handled) = self.reposition_to(host, lat, lon, alt) {

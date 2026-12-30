@@ -1037,6 +1037,11 @@ impl MissionEngine {
         } else {
             ("mission", "Mission")
         };
+        let request = if host.dialect().mission_reads_float() {
+            "MISSION_REQUEST"
+        } else {
+            "MISSION_REQUEST_INT"
+        };
         let ask_list = |this: &MissionEngine| -> Option<bool> {
             download.inner().count = None;
             this.ask(
@@ -1078,12 +1083,7 @@ impl MissionEngine {
                 let got = self.ask(
                     host,
                     download,
-                    &|| {
-                        put(
-                            targeted("MISSION_REQUEST_INT", target),
-                            &[("seq", seq), ("mission_type", kind)],
-                        )
-                    },
+                    &|| put(targeted(request, target), &[("seq", seq), ("mission_type", kind)]),
                     &|| download.inner().items.contains_key(&seq),
                     1,
                 );
@@ -1264,7 +1264,9 @@ impl MissionEngine {
     fn mission_refusal(&self, host: &dyn MissionHost, items: Plan<'_>) -> String {
         let refusals = host.dialect().mission_refusals(host.mav_type());
         for (number, entry) in items.iter().enumerate() {
-            let Some((_, reason)) = refusals.iter().find(|(c, _)| *c == entry.command) else {
+            let named = refusals.iter().find(|(c, _)| *c == entry.command).map(|(_, r)| *r);
+            let Some(reason) = named.or_else(|| host.dialect().mission_item_refusal(entry.command, &entry.params))
+            else {
                 continue;
             };
             let where_ = match entry.item {
@@ -1321,6 +1323,11 @@ impl MissionEngine {
                     params = vec![0.0; 4];
                 }
                 params.resize(params.len().max(4), 0.0);
+                if host.dialect().mission_params_finite() {
+                    for p in params.iter_mut().filter(|p| !p.is_finite()) {
+                        *p = 0.0;
+                    }
+                }
                 // A command that names no place carries no altitude frame
                 // either; everything that navigates stays in the relative alt
                 // frame the plan's altitudes are written in.
@@ -1485,7 +1492,11 @@ impl MissionEngine {
         if !host.connection_ready() {
             return host.command_failure("Mission clear", -2);
         }
-        let ack = self.upload_mission(host, &[], 0);
+        let ack = if host.dialect().mission_clears_by_message() {
+            self.clear_by_message(host)
+        } else {
+            self.upload_mission(host, &[], 0)
+        };
         if ack != constant_or("MAV_MISSION_ACCEPTED", 0) {
             let result = if ack < 0 { ack } else { mission_ack_to_result(ack) };
             return host.command_failure("Mission clear", result);
@@ -1493,6 +1504,44 @@ impl MissionEngine {
         self.note_vehicle_mission(host, Some(&[]));
         host.console("MISSION", "Mission cleared", "success");
         true
+    }
+
+    /// MISSION_CLEAR_ALL and its MISSION_ACK, for a stack an empty upload hangs
+    /// on. The ACK's type, -1 on silence, -2 on a link that is gone.
+    fn clear_by_message(&self, host: &dyn MissionHost) -> i64 {
+        let pending = Arc::new(PendingAck {
+            event: Event::new(),
+            result: Mutex::new(None),
+        });
+        {
+            let mut st = self.st();
+            st.upload_type = 0;
+            st.pending_ack = Some(Arc::clone(&pending));
+        }
+        let outcome = (|| -> i64 {
+            for _ in 0..MISSION_COUNT_TRIES {
+                match host.send(targeted("MISSION_CLEAR_ALL", host.target())) {
+                    Ok(true) => {}
+                    Ok(false) => return -2,
+                    Err(e) => {
+                        host.log("error", &format!("mission clear send failed: {e}"));
+                        return -2;
+                    }
+                }
+                if host.wait_event(&pending.event, Self::mission_wait_s(host)) {
+                    return pending.result.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(-1);
+                }
+                if host.stopping() || !host.connection_ready() {
+                    return -2;
+                }
+            }
+            -1
+        })();
+        let mut st = self.st();
+        if st.pending_ack.as_ref().is_some_and(|p| Arc::ptr_eq(p, &pending)) {
+            st.pending_ack = None;
+        }
+        outcome
     }
 
     // ------------------------------------------------------------ geofence

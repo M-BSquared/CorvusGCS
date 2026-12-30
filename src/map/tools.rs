@@ -158,7 +158,8 @@ pub fn coords_text(p: [f64; 2]) -> String {
 }
 
 /// The two rows `app.js` registers, with the same gates and the same notes.
-pub fn rows(state: &Value, ground: bool, plan_alt: f64, units: &Units) -> Vec<RowSpec> {
+/// `no_home` is why the connected stack cannot move its home, if it cannot.
+pub fn rows(state: &Value, ground: bool, plan_alt: f64, units: &Units, no_home: Option<&str>) -> Vec<RowSpec> {
     let conn = connected(state);
     let fly = conn && armed(state);
     let goto_note = if !fly {
@@ -185,12 +186,12 @@ pub fn rows(state: &Value, ground: bool, plan_alt: f64, units: &Units) -> Vec<Ro
             icon: "house",
             label: "Set home here".into(),
             note: if conn {
-                "Moves the return target"
+                no_home.unwrap_or("Moves the return target")
             } else {
                 "Not connected"
             }
             .into(),
-            enabled: conn,
+            enabled: conn && no_home.is_none(),
         },
     ]
 }
@@ -282,7 +283,8 @@ impl Tools {
     ) -> Option<Action> {
         let point = self.point?;
         let anchor = self.anchor?;
-        let specs = rows(state, ground, self.plan.alt_agl(), units);
+        let caps = crate::data::capabilities::peek();
+        let specs = rows(state, ground, self.plan.alt_agl(), units, caps.refused("set_home"));
         let coords = coords_text(point);
 
         let head_g = style::galley_mono(ui, &coords, 11.0, style::text_1());
@@ -444,20 +446,22 @@ mod tests {
     #[test]
     fn the_rows_say_why_they_are_unavailable() {
         let u = Units::default();
-        let off = rows(&json!({"connected": false}), false, 10.0, &u);
+        let off = rows(&json!({"connected": false}), false, 10.0, &u, None);
         assert!(!off[0].enabled && !off[1].enabled);
         assert_eq!(off[0].note, "Not connected");
         assert_eq!(off[1].note, "Not connected");
-        let parked = rows(&json!({"connected": true, "armed": false}), false, 10.0, &u);
+        let parked = rows(&json!({"connected": true, "armed": false}), false, 10.0, &u, None);
         assert!(!parked[0].enabled && parked[1].enabled);
         assert_eq!(parked[0].note, "Arm the vehicle first");
         assert_eq!(parked[1].note, "Moves the return target");
-        let up = rows(&fly_state(), false, 10.0, &u);
+        let inav = rows(&fly_state(), false, 10.0, &u, Some("INAV sets home itself"));
+        assert!(!inav[1].enabled && inav[1].note == "INAV sets home itself" && inav[0].enabled);
+        let up = rows(&fly_state(), false, 10.0, &u, None);
         assert!(up[0].enabled);
         assert_eq!(up[0].label, "Fly to this point");
         assert_eq!(up[0].note, "10 m AGL");
         let rover = json!({"connected": true, "armed": true, "vehicle_type": "GROUND_ROVER"});
-        let car = rows(&rover, true, 10.0, &u);
+        let car = rows(&rover, true, 10.0, &u, None);
         assert_eq!(car[0].label, "Drive to this point");
         assert_eq!(car[0].note, "");
     }

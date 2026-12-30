@@ -167,7 +167,7 @@ pub fn classify_serial_device(device: &str, hwid: &str, description: &str) -> &'
 }
 
 pub const SERIAL_LINES: [&str; 3] = ["on", "off", "default"];
-pub const SERIAL_FIRMWARE_HINTS: [&str; 1] = ["betaflight"];
+pub const SERIAL_FIRMWARE_HINTS: [&str; 2] = ["betaflight", "inav"];
 pub const SERIAL_LINKS: [&str; 1] = ["elrs"];
 /// How much telemetry an ExpressLRS link carries, when it is not the usual:
 /// `low` for the long range packet rates, `high` for the fast ones.
@@ -179,7 +179,8 @@ pub const SERIAL_BUDGETS: [&str; 2] = ["low", "high"];
 /// asserts, false releases, None leaves them to the system. `firmware` names a
 /// flight controller whose heartbeat does not say what it is, `link` the radio
 /// the port belongs to. Both are hints; a heartbeat that names its autopilot
-/// wins over them.
+/// wins over them, except that INAV may report itself as ArduPilot
+/// (`dialect::dialect_for_id_hinted`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SerialOptions {
     pub dtr: Option<bool>,

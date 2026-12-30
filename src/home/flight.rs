@@ -431,6 +431,8 @@ impl FlightBar {
         let select_w = (10.0 + select_g.size().x + 26.0 + 2.0).max(120.0);
         let select_h = (2.0f32 + 8.0 + 11.0 * 1.21 + 8.0).max(if crate::app::touch::on() { 54.0 } else { 0.0 });
 
+        let caps = crate::data::capabilities::peek();
+        let no_takeoff = caps.refused("takeoff").filter(|_| connected);
         let mut buttons: Vec<(Command, &'static str, &str, &str, bool)> = vec![(
             Command::Arm,
             "power",
@@ -440,6 +442,7 @@ impl FlightBar {
         )];
         if !ground && self.split {
             let ((tt, te), (lt, le)) = split_buttons(flight_phase(s));
+            let (tt, te) = no_takeoff.map_or((tt, te), |why| (why, false));
             buttons.push((Command::Takeoff, "arrow-up", "TAKEOFF", tt, te));
             buttons.push((Command::Land, "arrow-down", "LAND", lt, le));
         } else if !ground {
@@ -448,8 +451,12 @@ impl FlightBar {
                 if land { Command::Land } else { Command::Takeoff },
                 if land { "arrow-down" } else { "arrow-up" },
                 if land { "LAND" } else { "TAKEOFF" },
-                if land { "Land" } else { "Takeoff" },
-                true,
+                match no_takeoff {
+                    Some(why) if !land => why,
+                    _ if land => "Land",
+                    _ => "Takeoff",
+                },
+                land || no_takeoff.is_none(),
             ));
         }
         buttons.push((

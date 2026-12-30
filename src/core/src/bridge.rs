@@ -26,7 +26,7 @@ use corvus_link::plain::{Message, Value as Wv};
 use serde_json::{json, Map, Value};
 
 use crate::clock;
-use crate::dialect::{dialect_for_id_hinted, dialect_for_stack, Dialect, ModeCommand, Stack};
+use crate::dialect::{dialect_for_id_hinted, dialect_for_stack, Action, Dialect, ModeCommand, Stack};
 use crate::fleet::FleetTracker;
 use crate::priority_lock::PriorityLock;
 use crate::protocol::flight::{FlightEngine, FlightHost, FlightSnapshot};
@@ -286,6 +286,9 @@ pub struct Shared {
     stop_event: AtomicBool,
     run_generation: AtomicU64,
     send_lock: Mutex<()>,
+    /// A copy of `state.dialect` for `do_send`, which may run while a caller
+    /// still holds `state`. Held to copy it in or out and nothing else.
+    wire_dialect: Mutex<Dialect>,
     op_lock: PriorityLock,
     state: Mutex<State>,
     threads: Mutex<Threads>,
@@ -330,6 +333,7 @@ impl Bridge {
                 stop_event: AtomicBool::new(false),
                 run_generation: AtomicU64::new(0),
                 send_lock: Mutex::new(()),
+                wire_dialect: Mutex::new(dialect_for_stack(Stack::Px4)),
                 op_lock: PriorityLock::new(),
                 state: Mutex::new(State {
                     target: (1, 1),
@@ -506,6 +510,9 @@ impl Bridge {
     }
 
     pub fn takeoff(&self, altitude_agl: f64) -> bool {
+        if self.refused(Action::Takeoff) {
+            return false;
+        }
         self.shared.flight.takeoff(self.shared.as_ref(), altitude_agl)
     }
 
@@ -716,6 +723,17 @@ impl Shared {
     }
 
     fn do_send(&self, msg: Message) -> Result<bool, String> {
+        // Never `state` here: see `wire_dialect`.
+        let dialect = *self.wire_dialect.lock().unwrap_or_else(|e| e.into_inner());
+        let field = |name: &str, unset: i64| msg.get(name).and_then(Wv::as_i64).unwrap_or(unset);
+        if let Some(why) = dialect.wire_refusal(
+            msg.name(),
+            field("command", -1),
+            field("frame", -1),
+            field("mission_type", 0),
+        ) {
+            return Err(why);
+        }
         let _guard = self.send_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(conn) = self.conn() else { return Ok(false) };
         conn.send(&msg).map(|()| true).map_err(|e| e.to_string())
@@ -918,6 +936,8 @@ impl Shared {
         let target = self.st().target;
         // The vehicle list is this one vehicle from now on; whatever the link
         // carried before (another aircraft on the same radio) is gone.
+        self.fleet_tracker
+            .set_firmware_hint(&crate::serial_ports::parse_serial_options(&conn_str).firmware);
         self.fleet_tracker.bind(i64::from(target.0), i64::from(target.1));
         self.fleet_tracker.observe(
             &Frame {
@@ -961,7 +981,7 @@ impl Shared {
             ("vehicle_type", json!(crate::protocol::receive::mav_type_name(mav_type))),
             (
                 "autopilot",
-                json!(crate::protocol::receive::mav_autopilot_name(autopilot)),
+                json!(dialect.autopilot_name(crate::protocol::receive::mav_autopilot_name(autopilot))),
             ),
             ("armed", json!(armed)),
             ("mode", json!(mode)),
@@ -1253,7 +1273,8 @@ impl Shared {
                     msg = msg.with(&format!("param{}", i + 1), Wv::Float(*p));
                 }
                 let _ = me.do_send(msg);
-                let _ = me.do_send(targeted("AUTOPILOT_VERSION_REQUEST", me.st().target));
+                let target = me.st().target;
+                let _ = me.do_send(targeted("AUTOPILOT_VERSION_REQUEST", target));
             })
             .ok();
     }
@@ -1552,7 +1573,11 @@ impl FlightHost for Shared {
         self.store.merge_warning(text, level, None, MAX_WARNINGS, None);
     }
     fn command_failure(&self, action: &str, result: i64) -> bool {
-        let text = format!("{action} failed: {}", crate::protocol::common::result_text(result));
+        let mut text = format!("{action} failed: {}", crate::protocol::common::result_text(result));
+        let hint = self.st().dialect.no_answer_hint();
+        if result == -1 && !hint.is_empty() {
+            text.push_str(&format!(". {hint}"));
+        }
         self.set_last_error(&text);
         self.console_publish(&action.to_uppercase(), &text, "error");
         let level = if matches!(result, -3 | -2 | -1 | 1) {
@@ -1748,11 +1773,7 @@ impl ReceiveHost for Shared {
     fn latch_dialect(&self, autopilot: i64, mav_type: i64) -> bool {
         let conn = self.connection();
         let mut st = self.st();
-        let hint = if conn.starts_with("serial:") {
-            crate::serial_ports::parse_serial_options(&conn).firmware
-        } else {
-            String::new()
-        };
+        let hint = crate::serial_ports::parse_serial_options(&conn).firmware;
         let dialect = dialect_for_id_hinted(autopilot, &hint);
         let changed = dialect != st.dialect || mav_type != st.mav_type;
         if dialect != st.dialect {
@@ -1760,6 +1781,7 @@ impl ReceiveHost for Shared {
             st.firmware = None;
         }
         st.dialect = dialect;
+        *self.wire_dialect.lock().unwrap_or_else(|e| e.into_inner()) = dialect;
         st.mav_type = mav_type;
         changed
     }
@@ -2338,6 +2360,35 @@ impl MissionHost for Shared {
 }
 
 impl Bridge {
+    /// Why the connected stack cannot do `action`, or None when it can.
+    pub fn refusal(&self, action: Action) -> Option<&'static str> {
+        self.shared.st().dialect.refusal(action)
+    }
+
+    /// Is `action` one the connected stack has no way of doing? Then the reason
+    /// is the last error and nothing goes out.
+    fn refused(&self, action: Action) -> bool {
+        let why = self.refusal(action);
+        if let Some(why) = why {
+            self.shared.set_last_error(why);
+        }
+        why.is_some()
+    }
+
+    /// Is the mission locked because the vehicle is armed?
+    fn mission_locked(&self) -> bool {
+        let armed = self
+            .shared
+            .store
+            .get("armed")
+            .is_some_and(|v| v.as_bool() == Some(true));
+        let why = self.shared.st().dialect.mission_locked_while_armed().filter(|_| armed);
+        if let Some(why) = why {
+            self.shared.set_last_error(why);
+        }
+        why.is_some()
+    }
+
     /// The engines of the other protocols, for the callers that drive them.
     pub fn engines(&self) -> &Engines {
         &self.shared.engines
@@ -2355,6 +2406,9 @@ impl Bridge {
 
     /// Starts the full parameter download.
     pub fn request_param_list(&self) -> bool {
+        if self.refused(Action::Parameters) {
+            return false;
+        }
         let _gate = self.shared.op_lock.lock();
         self.shared.engines.params.request_param_list(self.shared.as_ref())
     }
@@ -2369,6 +2423,9 @@ impl Bridge {
 
     /// A confirmed write of one parameter.
     pub fn set_param(&self, name: &str, value: f64) -> bool {
+        if self.refused(Action::Parameters) {
+            return false;
+        }
         let _gate = self.shared.op_lock.lock();
         self.shared.engines.params.set_param(self.shared.as_ref(), name, value)
     }
@@ -2376,6 +2433,9 @@ impl Bridge {
     /// A named read of parameters; with `fresh` only values that arrive after
     /// the call count, so a page redraws from what the vehicle holds now.
     pub fn fetch_params(&self, names: &[String], timeout: f64, fresh: bool) -> Vec<(String, f64)> {
+        if self.refused(Action::Parameters) {
+            return Vec::new();
+        }
         self.shared
             .engines
             .params
@@ -2396,6 +2456,9 @@ impl Bridge {
 
     /// Reads the parameters back and writes again what did not stick.
     pub fn verify_params(&self, targets: &[(String, f64)], names: &[String]) -> Option<Value> {
+        if self.refused(Action::Parameters) {
+            return None;
+        }
         let _gate = self.shared.op_lock.lock();
         let report = self
             .shared
@@ -2427,6 +2490,9 @@ impl Bridge {
 
     /// Applies a parameter file as a background upload on one joined thread.
     pub fn start_param_upload(&self, params: Vec<(String, f64)>) -> bool {
+        if self.refused(Action::Parameters) {
+            return false;
+        }
         let sh = &self.shared;
         let _gate = sh.op_lock.lock();
         sh.set_last_error("");
@@ -2484,6 +2550,9 @@ impl Bridge {
 
     /// Confirms to ArduPilot that the aircraft is in the position it asked for.
     pub fn accel_calibration_position(&self, position: &str) -> bool {
+        if self.refused(Action::Calibration) {
+            return false;
+        }
         self.shared
             .engines
             .setup
@@ -2557,11 +2626,17 @@ impl Bridge {
     }
 
     pub fn shell_command(&self, text: &str) -> bool {
+        if self.refused(Action::Shell) {
+            return false;
+        }
         let _gate = self.shared.op_lock.lock();
         self.shared.engines.shell.send_command(self.shared.as_ref(), text)
     }
 
     pub fn shell_write(&self, text: &str) -> bool {
+        if self.refused(Action::Shell) {
+            return false;
+        }
         let _gate = self.shared.op_lock.lock();
         self.shared.engines.shell.write(self.shared.as_ref(), text)
     }
@@ -2576,11 +2651,17 @@ impl Bridge {
     }
 
     pub fn log_request_list(&self, start: i64, end: i64) -> bool {
+        if self.refused(Action::Logs) {
+            return false;
+        }
         let _gate = self.shared.op_lock.lock();
         self.shared.engines.logs.request_list(self.shared.as_ref(), start, end)
     }
 
     pub fn log_request_data(&self, id: i64, offset: i64, count: i64) -> bool {
+        if self.refused(Action::Logs) {
+            return false;
+        }
         let _gate = self.shared.op_lock.lock();
         self.shared
             .engines
@@ -2589,6 +2670,9 @@ impl Bridge {
     }
 
     pub fn log_erase(&self) -> bool {
+        if self.refused(Action::Logs) {
+            return false;
+        }
         let _gate = self.shared.op_lock.lock();
         self.shared.engines.logs.erase(self.shared.as_ref())
     }
@@ -2648,10 +2732,16 @@ impl Bridge {
     }
 
     pub fn calibrate(&self, sensor: &str) -> bool {
+        if self.refused(Action::Calibration) {
+            return false;
+        }
         self.shared.engines.setup.calibrate(self.shared.as_ref(), sensor)
     }
 
     pub fn cancel_calibration(&self) -> bool {
+        if self.refused(Action::Calibration) {
+            return false;
+        }
         self.shared.engines.setup.cancel_calibration(self.shared.as_ref())
     }
 
@@ -2680,6 +2770,9 @@ impl Bridge {
     }
 
     pub fn motor_test(&self, motor: i64, throttle_pct: f64, duration_s: f64) -> bool {
+        if self.refused(Action::MotorTest) {
+            return false;
+        }
         self.shared
             .engines
             .setup
@@ -2687,6 +2780,9 @@ impl Bridge {
     }
 
     pub fn stop_motor_test(&self) -> bool {
+        if self.refused(Action::MotorTest) {
+            return false;
+        }
         self.shared.engines.setup.stop_motor_test(self.shared.as_ref())
     }
 
@@ -2695,11 +2791,17 @@ impl Bridge {
     }
 
     pub fn reboot_autopilot(&self) -> bool {
+        if self.refused(Action::Reboot) {
+            return false;
+        }
         self.shared.engines.setup.reboot_autopilot(self.shared.as_ref())
     }
 
     /// Reboots the autopilot into its USB bootloader, for flashing; refused while armed.
     pub fn reboot_to_bootloader(&self) -> bool {
+        if self.refused(Action::Reboot) {
+            return false;
+        }
         self.shared.engines.setup.reboot_to_bootloader(self.shared.as_ref())
     }
 
@@ -2761,6 +2863,9 @@ impl Bridge {
     /// One MANUAL_CONTROL frame: axes normalised (`x`, `y`, `r` in -1 to 1,
     /// `z` thrust 0 to 1, 0.5 neutral), clamped rather than refused.
     pub fn manual_control(&self, x: f64, y: f64, z: f64, r: f64, buttons: i64) -> bool {
+        if self.refused(Action::Sticks) {
+            return false;
+        }
         let sh = &self.shared;
         sh.set_last_error("");
         let axis = |v: f64, lo: f64, hi: f64| {
@@ -2791,6 +2896,9 @@ impl Bridge {
 
     /// Moves home to a clicked coordinate; the altitude stays.
     pub fn set_home(&self, lat: f64, lon: f64) -> bool {
+        if self.refused(Action::SetHome) {
+            return false;
+        }
         self.shared.flight.set_home(self.shared.as_ref(), lat, lon)
     }
 
@@ -2803,6 +2911,9 @@ impl Bridge {
 
     /// One velocity setpoint, a stream with no ACK.
     pub fn velocity_setpoint(&self, vx: f64, vy: f64, vz: f64, yaw_rate_deg: Option<f64>, body: bool) -> bool {
+        if self.refused(Action::Velocity) {
+            return false;
+        }
         self.shared
             .flight
             .velocity_setpoint(self.shared.as_ref(), vx, vy, vz, yaw_rate_deg, body)
@@ -2829,6 +2940,9 @@ impl Bridge {
     }
 
     pub fn upload_mission_plan(&self, items: &[PlanItem]) -> bool {
+        if self.mission_locked() {
+            return false;
+        }
         self.shared
             .engines
             .missions
@@ -2840,10 +2954,16 @@ impl Bridge {
     }
 
     pub fn clear_mission(&self) -> bool {
+        if self.mission_locked() {
+            return false;
+        }
         self.shared.engines.missions.clear_mission(self.shared.as_ref())
     }
 
     pub fn start_mission(&self, count: i64) -> bool {
+        if self.refused(Action::MissionStart) {
+            return false;
+        }
         self.shared.flight.start_mission(self.shared.as_ref(), count)
     }
 
@@ -2852,15 +2972,24 @@ impl Bridge {
     }
 
     pub fn upload_fence(&self, polygon: &[(f64, f64)]) -> bool {
+        if self.refused(Action::Geofence) {
+            return false;
+        }
         self.shared.engines.missions.upload_fence(self.shared.as_ref(), polygon)
     }
 
     pub fn clear_fence(&self) -> bool {
+        if self.refused(Action::Geofence) {
+            return false;
+        }
         self.shared.engines.missions.clear_fence(self.shared.as_ref())
     }
 
     /// Reads the fence the vehicle holds; None with the reason as the last error.
     pub fn download_fence(&self) -> Option<Vec<(f64, f64)>> {
+        if self.refused(Action::Geofence) {
+            return None;
+        }
         self.shared.engines.missions.download_fence(self.shared.as_ref())
     }
 

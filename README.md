@@ -15,7 +15,7 @@
 
 <div align="center">
   <!-- corvus:version-badge -->
-  <img src="https://img.shields.io/badge/Version-2026.12.13-f7ebe1?style=for-the-badge" height="28" alt="Version 2026.12.13" />
+  <img src="https://img.shields.io/badge/Version-2026.12.14-f7ebe1?style=for-the-badge" height="28" alt="Version 2026.12.14" />
   <img width="8" />
   <a href="https://www.rust-lang.org/" target="_blank"><img src="https://img.shields.io/badge/%E2%80%8B-Rust-CE412B?logo=rust&logoColor=white&style=for-the-badge" height="28" alt="Rust" /></a>
   <img width="8" />
@@ -132,6 +132,7 @@ the documentation that explains it.
 | 📡 **Connect** | Connects on its own to what is plugged in; serial, UDP and TCP by hand; link quality; automatic reconnect; share the link with other ground stations and programs over UDP and TCP. [More](https://m-bsquared.github.io/CorvusGCS/guide/connect.html) |
 | 🔧 **Set up** | A first setup that walks a new controller through firmware, aircraft type, calibration and safety, airframe drawn to scale, motor test, output protocol, parameters with their defaults, guided calibration, radio, PID tuning and autotune, firmware for both stacks. [More](https://m-bsquared.github.io/CorvusGCS/guide/airframe.html) |
 | 🏁 **Betaflight (Beta)** | Telemetry from a Betaflight aircraft, for example over an ExpressLRS link, and a read only look at the controller over USB: board, sensors, PIDs and rates. A BTFL shortcut in the left rail opens it while a Betaflight aircraft is connected, or always if you switch that on in Settings. [More](https://m-bsquared.github.io/CorvusGCS/guide/hardware.html#expresslrs) |
+| 🧷 **INAV (Beta)** | Telemetry, modes, home and missions of an INAV aircraft, and from INAV 10 arming, return and flying to a point. What INAV cannot do over MAVLink is greyed with the reason. [More](https://m-bsquared.github.io/CorvusGCS/guide/hardware.html#inav) |
 | 🛡️ **Set limits** | Maximum distance and height, return profile, a failsafe for every loss, rangefinders and optical flow with one switch, and the battery page. [More](https://m-bsquared.github.io/CorvusGCS/guide/safety.html) |
 | 🛰️ **RTK and Remote ID** | Plug in a base station and corrections flow; NTRIP too. Program SiK radios. Broadcast Remote ID. [More](https://m-bsquared.github.io/CorvusGCS/guide/hardware.html) |
 | 🎥 **Watch the camera** | RTSP or WebRTC cameras in floating windows you can put on a second screen. A frozen picture is never passed off as live. [More](https://m-bsquared.github.io/CorvusGCS/guide/video.html) |
@@ -265,6 +266,13 @@ overview opens. The card shows while a Betaflight aircraft is connected, a seria
 whose Flight controller is set to Betaflight, or always if you turn on Always
 show Betaflight in Settings. See
 [ExpressLRS and Betaflight](https://m-bsquared.github.io/CorvusGCS/guide/hardware.html#expresslrs).
+
+**INAV (Beta)** is supported over MAVLink: telemetry, flight modes and home on
+every version from 7, missions of waypoints with a return, and from INAV 10
+arming, return and flying to a point. INAV does not name itself, so choose INAV
+under Flight controller in the Link panel. It is set up in the INAV
+Configurator. See
+[INAV](https://m-bsquared.github.io/CorvusGCS/guide/hardware.html#inav).
 
 **ExpressLRS** carries MAVLink for PX4 and ArduPilot as well, in both
 directions. Choose ExpressLRS under Radio in the Link panel and set Telemetry

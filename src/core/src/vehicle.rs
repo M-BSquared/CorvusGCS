@@ -17,6 +17,7 @@ use serde_json::{json, Map, Value};
 use crate::autoconnect::{AutoConnectWatcher, SessionState, StartupOptions, WatcherConfig};
 use crate::bridge::{Bridge, BridgeConfig};
 use crate::core::Core;
+use crate::dialect::Action;
 use crate::fleet::{coerce_config, parse_vehicle_key, Fleet, FleetBridge, FleetStore, MAIN_LINK};
 use crate::forwarder::{
     parse_target, Forwarder, ForwarderConfig, TargetTransport, DEFAULT_HOST, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT,
@@ -746,6 +747,10 @@ fn api_mission_upload(core: &Core, req: &Request) -> Response {
         Some(_) => return Response::not_ok(400, "start must be true or false"),
     };
     let bridge = &handles.bridge;
+    // Before the upload, so a refusal never leaves half of the request done.
+    if let Some(why) = start.then(|| bridge.refusal(Action::MissionStart)).flatten() {
+        return Response::not_ok(409, why);
+    }
     if plan.get("aircraft").and_then(Value::as_str) == Some(mission::GROUND_AIRCRAFT)
         && !crate::dialect::is_ground_vehicle(bridge.vehicle_type_id())
     {

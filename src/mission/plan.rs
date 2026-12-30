@@ -586,6 +586,15 @@ impl Plan {
         self.refusals.get(kind.name()).cloned().unwrap_or_default()
     }
 
+    /// What to use for a refused `kind`, unless that is refused as well.
+    pub fn instead_of(&self, kind: Kind) -> &'static str {
+        if self.refusal_of(Kind::LoiterTime).is_empty() {
+            kind.instead()
+        } else {
+            ""
+        }
+    }
+
     pub fn craft(&self) -> &'static str {
         if self.drives {
             "vehicle"
@@ -618,7 +627,7 @@ impl Plan {
             Tool::Item(kind) => {
                 let refused = self.refusal_of(kind);
                 if !refused.is_empty() {
-                    return Some(format!("{refused}. {}", kind.instead()).trim().to_string());
+                    return Some(format!("{refused}. {}", self.instead_of(kind)).trim().to_string());
                 }
                 if self.home.is_none() {
                     return Some("Set the start first. The mission begins there.".into());
@@ -680,7 +689,10 @@ impl Plan {
             }
             return;
         }
-        if self.drives || self.items.iter().any(|i| i.kind == Kind::Takeoff) {
+        // No takeoff for what drives, nor for a stack that turns the whole
+        // mission down for one (INAV).
+        let refused = !self.refusal_of(Kind::Takeoff).is_empty();
+        if refused || self.items.iter().any(|i| i.kind == Kind::Takeoff) {
             return;
         }
         if let Some(i) = self.add_item(Kind::Takeoff, Some((lon, lat)), Some(0)) {
@@ -849,7 +861,8 @@ impl Plan {
             lifted += 1;
         }
         if let Some(h) = self.home {
-            if !self.items.iter().any(|i| i.kind == Kind::Takeoff) {
+            let refused = !self.refusal_of(Kind::Takeoff).is_empty();
+            if !refused && !self.items.iter().any(|i| i.kind == Kind::Takeoff) {
                 let keep = self.selected;
                 if let Some(i) = self.add_item(Kind::Takeoff, Some((h.lon, h.lat)), Some(0)) {
                     self.items[i].alt = DEFAULT_ALT_M;
@@ -1089,6 +1102,31 @@ mod tests {
             (3600.0, 100.0, 255, 40)
         );
         assert_eq!((SPEED_MIN_MS, SPEED_MAX_MS, APPROACH_MIN_M), (0.5, 100.0, 3.0));
+    }
+
+    #[test]
+    fn a_start_brings_no_takeoff_the_vehicle_would_refuse() {
+        let mut p = Plan::default();
+        p.refusals
+            .insert("takeoff".into(), "INAV does not take off in a mission".into());
+        p.place_start(11.5, 48.1, false);
+        assert!(p.home.is_some() && p.items.is_empty());
+        assert_eq!(p.tool_blocked(Tool::Item(Kind::Waypoint), &Link::default()), None);
+        assert!(p.add_item(Kind::Waypoint, Some((11.6, 48.2)), None).is_some());
+        assert!(p.items[0].alt > 0.0, "a first point is not at ground level");
+
+        let mut p = Plan::default();
+        p.place_start(11.5, 48.1, false);
+        let takeoff = p.start_takeoff().expect("PX4 and ArduPilot keep theirs").id;
+        p.add_item(Kind::Waypoint, Some((11.6, 48.2)), None);
+        // Drawn before the vehicle said so: taking the takeoff out leaves a
+        // plan with its start, ready to upload.
+        p.refusals
+            .insert("takeoff".into(), "INAV does not take off in a mission".into());
+        assert!(!p.refusal_of(Kind::Takeoff).is_empty());
+        p.remove_item(takeoff);
+        assert!(p.home.is_some());
+        assert_eq!(p.items.iter().map(|i| i.kind).collect::<Vec<_>>(), [Kind::Waypoint]);
     }
 
     #[test]

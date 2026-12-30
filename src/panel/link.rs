@@ -60,9 +60,17 @@ const BUDGET_HINT: &str = "Match the packet rate set in the ExpressLRS Lua scrip
 /// A control line the port is opened with: the adapter's own, or forced.
 const LINES: &[(&str, &str)] = &[("", "Default"), ("off", "Off"), ("on", "On")];
 /// What the controller on the port is, when the stack cannot tell.
-const FIRMWARES: &[(&str, &str)] = &[("", "Detect"), ("betaflight", "Betaflight")];
+const FIRMWARES: &[(&str, &str)] = &[("", "Detect"), ("betaflight", "Betaflight"), ("inav", "INAV")];
 
-const BETAFLIGHT_HINT: &str = "Betaflight speaks MSP, not MAVLink. Corvus shows its telemetry only. Read the controller on the Betaflight page of Setup.";
+const FIRMWARE_HINT: &str = "PX4 and ArduPilot are recognised by themselves. INAV and Betaflight do not name themselves over MAVLink, so pick them here. Betaflight sends telemetry only. INAV sends telemetry and takes missions and, from version 10, a few commands.";
+/// What the pick means, under the field.
+fn firmware_note(firmware: &str) -> &'static str {
+    match firmware {
+        "betaflight" => "Betaflight telemetry only (Setup, Betaflight).",
+        "inav" => "Set the port to MAVLink in the INAV Configurator. Setup stays there too.",
+        _ => "",
+    }
+}
 
 const SHARE_COMMAND_INFO: &str = "Two stations will be able to arm and change the mode of this aircraft. Leave off to share telemetry only. Corvus transmits as MAVLink system 254 and QGroundControl as 255; if the other station is on 254 too, give it its own. PX4 counts sequence numbers per ID and reports loss that is not happening. The same switch governs TCP stations.";
 
@@ -121,20 +129,20 @@ pub fn build_serial_string(device: &str, baud: &str, opts: &SerialOpts) -> Strin
     }
 }
 
-/// Applies ExpressLRS `link` / `tlm` query options to a UDP/TCP connection string.
-pub fn with_net_link_options(conn: &str, link: &str, tlm: &str) -> String {
+/// Applies the ExpressLRS `link` and `tlm` options and the flight controller
+/// (`fc`) to a UDP/TCP connection string.
+pub fn with_net_link_options(conn: &str, link: &str, tlm: &str, firmware: &str) -> String {
     let trimmed = conn.trim();
     let base = if trimmed.is_empty() {
         "udp:0.0.0.0:14550"
     } else {
         corvus_core::serial_ports::connection_base(trimmed)
     };
-    if link != "elrs" {
-        return base.to_string();
-    }
+    let elrs = link == "elrs";
     let opts = SerialOpts {
-        link: "elrs".into(),
-        telemetry: tlm.to_string(),
+        link: if elrs { "elrs".into() } else { String::new() },
+        telemetry: if elrs { tlm.to_string() } else { String::new() },
+        firmware: firmware.to_string(),
         ..SerialOpts::default()
     };
     format!("{base}{}", opts.query())
@@ -990,7 +998,7 @@ impl LinkTab {
                         ("RTS", "rts", true),
                         ("Flight controller", "fc", false),
                     ] {
-                        let info = if id == "fc" { BETAFLIGHT_HINT } else { "" };
+                        let info = if id == "fc" { FIRMWARE_HINT } else { "" };
                         cy = field_label_info(ui, inner_x, cy + 8.0, label, info, ("link_opt_info", id)) + 5.0;
                         let sel = Rect::from_min_size(Pos2::new(inner_x, cy), Vec2::new(iw, field_h));
                         let list = choices(if lines { LINES } else { FIRMWARES });
@@ -1008,14 +1016,9 @@ impl LinkTab {
                         }
                         cy += field_h;
                     }
-                    if self.opts.firmware == "betaflight" {
-                        let g = kit::wrapped(
-                            ui,
-                            "Betaflight telemetry only (Setup, Betaflight).",
-                            11.0,
-                            style::warning(),
-                            iw,
-                        );
+                    let note = firmware_note(&self.opts.firmware);
+                    if !note.is_empty() {
+                        let g = kit::wrapped(ui, note, 11.0, style::warning(), iw);
                         painter.galley(Pos2::new(inner_x, cy + 5.0), g.clone(), style::warning());
                         cy += 5.0 + g.size().y;
                     }
@@ -1090,7 +1093,7 @@ impl LinkTab {
                 let sel = Rect::from_min_size(Pos2::new(inner_x, cy), Vec2::new(iw, field_h));
                 let radios = choices(NET_RADIOS);
                 if let Some(v) = kit::select(ui, sel, &radios, &parsed.link, "", false, "Radio", "net_radio") {
-                    self.custom = with_net_link_options(&self.custom, &v, &parsed.telemetry);
+                    self.custom = with_net_link_options(&self.custom, &v, &parsed.telemetry, &parsed.firmware);
                 }
                 cy += field_h;
                 if parsed.link == "elrs" {
@@ -1100,9 +1103,38 @@ impl LinkTab {
                     if let Some(v) =
                         kit::select(ui, sel, &budgets, &parsed.telemetry, "", false, "Telemetry", "net_tlm")
                     {
-                        self.custom = with_net_link_options(&self.custom, "elrs", &v);
+                        self.custom = with_net_link_options(&self.custom, "elrs", &v, &parsed.firmware);
                     }
                     cy += field_h;
+                }
+                cy = field_label_info(
+                    ui,
+                    inner_x,
+                    cy + 10.0,
+                    "Flight controller",
+                    FIRMWARE_HINT,
+                    "net_fc_info",
+                ) + 5.0;
+                let sel = Rect::from_min_size(Pos2::new(inner_x, cy), Vec2::new(iw, field_h));
+                let list = choices(FIRMWARES);
+                if let Some(v) = kit::select(
+                    ui,
+                    sel,
+                    &list,
+                    &parsed.firmware,
+                    "",
+                    false,
+                    "Flight controller",
+                    "net_fc",
+                ) {
+                    self.custom = with_net_link_options(&self.custom, &parsed.link, &parsed.telemetry, &v);
+                }
+                cy += field_h;
+                let note = firmware_note(&parsed.firmware);
+                if !note.is_empty() {
+                    let g = kit::wrapped(ui, note, 11.0, style::warning(), iw);
+                    painter.galley(Pos2::new(inner_x, cy + 5.0), g.clone(), style::warning());
+                    cy += 5.0 + g.size().y;
                 }
             }
             cy += 10.0;
@@ -1395,13 +1427,26 @@ mod tests {
         assert_eq!((read.link.as_str(), read.firmware.as_str()), ("elrs", "betaflight"));
         assert_eq!((read.dtr, read.rts), (Some(false), Some(false)));
         assert_eq!(
-            with_net_link_options("udp:0.0.0.0:14550", "elrs", "low"),
+            with_net_link_options("udp:0.0.0.0:14550", "elrs", "low", ""),
             "udp:0.0.0.0:14550?link=elrs&tlm=low"
         );
         assert_eq!(
-            with_net_link_options("udp:0.0.0.0:14550?link=elrs&tlm=low", "", ""),
+            with_net_link_options("udp:0.0.0.0:14550?link=elrs&tlm=low", "", "", ""),
             "udp:0.0.0.0:14550"
         );
+        assert_eq!(
+            with_net_link_options("tcp:127.0.0.1:5761", "", "low", "inav"),
+            "tcp:127.0.0.1:5761?fc=inav",
+            "a budget belongs to an ExpressLRS link only"
+        );
+        for (value, _) in FIRMWARES {
+            let conn = with_net_link_options("udp:0.0.0.0:14550", "elrs", "", value);
+            assert!(
+                corvus_core::serial_ports::validate_serial_options(&conn).is_ok(),
+                "{conn}"
+            );
+            assert_eq!(corvus_core::serial_ports::parse_serial_options(&conn).firmware, *value);
+        }
         let only_dtr = SerialOpts {
             dtr: "on".into(),
             ..SerialOpts::default()

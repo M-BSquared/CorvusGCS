@@ -288,6 +288,38 @@ fn the_bridge_can_be_stopped_and_started_again() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The version is asked for again a few seconds after a vehicle that did not
+/// name one, as PX4 v1.18 on the simulator does not. That second question once
+/// went out holding the state the sender needed, and the link stood still.
+#[test]
+fn a_vehicle_without_a_version_keeps_its_link_after_the_second_question() {
+    let port = free_port();
+    let dir = std::env::temp_dir().join(format!("corvus-bridge-version-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Arc::new(VehicleStateStore::new());
+    // Not dropped when the test fails: its threads could not be joined then.
+    let bridge = std::mem::ManuallyDrop::new(Arc::new(Bridge::new(
+        Arc::clone(&store),
+        BridgeConfig::new(&format!("udp:127.0.0.1:{port}"), dir.join("logs")),
+    )));
+    bridge.start();
+    let vehicle = Vehicle::start(port);
+    let asked = || {
+        let received = vehicle.received.lock().unwrap();
+        received.iter().filter(|n| *n == "AUTOPILOT_VERSION_REQUEST").count()
+    };
+    wait_for("the second question", Duration::from_secs(30), || asked() >= 2);
+    // On a thread of its own, so a link that stands still fails and does not hang.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let own = Arc::clone(&bridge);
+    std::thread::spawn(move || tx.send((own.target(), own.arm(true))));
+    let answer = rx.recv_timeout(Duration::from_secs(20)).expect("the link stands still");
+    assert_eq!(answer, ((1, 1), true));
+    bridge.stop();
+    drop(vehicle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_other_protocols_run_on_the_same_link() {
     use corvus_core::protocol::missions::PlanItem;

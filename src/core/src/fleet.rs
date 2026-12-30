@@ -21,7 +21,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use crate::clock::{Clock, SystemClock};
-use crate::dialect::dialect_for_id;
+use crate::dialect::dialect_for_id_hinted;
 use crate::protocol::common::py_round;
 use crate::protocol::receive::{mav_type_name, Frame, Payload};
 use crate::serial_ports::same_port;
@@ -276,6 +276,7 @@ struct TrackerState {
     entry: Option<Entry>,
     events: Vec<(u64, i64, i64, String)>,
     event_seq: u64,
+    hint: String,
 }
 
 /// What the one autopilot a link flies last said about itself. Passive:
@@ -329,6 +330,12 @@ impl FleetTracker {
         }
     }
 
+    /// What the link says the flight controller is (`fc=inav`), for a heartbeat
+    /// that does not name it.
+    pub fn set_firmware_hint(&self, hint: &str) {
+        self.lock().hint = hint.to_string();
+    }
+
     pub fn bound_system(&self) -> Option<i64> {
         self.lock().system
     }
@@ -352,10 +359,11 @@ impl FleetTracker {
                 return;
             }
             let bound_component = st.component;
+            let hint = st.hint.clone();
             let entry = st.entry.get_or_insert_with(|| {
                 Entry::new(system, if component != 0 { component } else { bound_component }, stamp)
             });
-            take_heartbeat(entry, msg, stamp);
+            take_heartbeat(entry, msg, stamp, &hint);
             return;
         }
         let Some(entry) = st.entry.as_mut() else { return };
@@ -454,7 +462,7 @@ impl FleetTracker {
     }
 }
 
-fn take_heartbeat(entry: &mut Entry, msg: &crate::link::plain::Message, stamp: f64) {
+fn take_heartbeat(entry: &mut Entry, msg: &crate::link::plain::Message, stamp: f64, hint: &str) {
     entry.last_heartbeat = stamp;
     let type_id = msg.get("type").and_then(|v| v.as_i64()).unwrap_or(0);
     entry.type_id = type_id;
@@ -463,7 +471,7 @@ fn take_heartbeat(entry: &mut Entry, msg: &crate::link::plain::Message, stamp: f
     let base_mode = msg.get("base_mode").and_then(|v| v.as_i64()).unwrap_or(0);
     entry.armed = base_mode & 128 != 0;
     entry.system_status = msg.get("system_status").and_then(|v| v.as_i64()).unwrap_or(0);
-    let dialect = dialect_for_id(autopilot);
+    let dialect = dialect_for_id_hinted(autopilot, hint);
     let custom_mode = msg.get("custom_mode").and_then(|v| v.as_i64()).unwrap_or(0);
     let mode = dialect.decode_mode(custom_mode, base_mode, type_id);
     entry.stack = dialect.stack().as_str().to_string();

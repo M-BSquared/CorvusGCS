@@ -9,8 +9,9 @@
 //! interface ask this module instead of branching on the autopilot id, so
 //! there is one table to correct when a stack changes its mind.
 //!
-//! Checked against PX4 v1.14 to v1.18 and ArduPilot 4.3 to 4.7 (Copter,
-//! Plane, Rover and Boat, Sub, Tracker, Blimp). An autopilot that is neither
+//! Checked against the sources of PX4 v1.14 to v1.18 and ArduPilot 4.3 to 4.7
+//! (Copter, Plane, Rover and Boat, Sub, Tracker, Blimp), and INAV 7 to 9 with
+//! the release candidates of 10. An autopilot that is none of them
 //! is `Generic`, which sends only what `common.xml` guarantees. Held to the
 //! Python module by `python/tools/dump_core_cases.py dialect`, which calls
 //! both on a matrix of inputs.
@@ -34,6 +35,10 @@ pub enum Stack {
     Generic,
     /// A generic heartbeat that the link says comes from Betaflight.
     Betaflight,
+    /// A generic or ArduPilot heartbeat that the link says comes from INAV.
+    /// INAV never names itself: it reports a generic autopilot, or poses as
+    /// ArduPilot when its `mavlink_autopilot_type` says so.
+    Inav,
 }
 
 impl Stack {
@@ -43,6 +48,7 @@ impl Stack {
             Stack::ArduPilot => "ardupilot",
             Stack::Generic => "generic",
             Stack::Betaflight => "betaflight",
+            Stack::Inav => "inav",
         }
     }
 
@@ -51,6 +57,7 @@ impl Stack {
             "px4" => Stack::Px4,
             "ardupilot" => Stack::ArduPilot,
             "betaflight" => Stack::Betaflight,
+            "inav" => Stack::Inav,
             _ => Stack::Generic,
         }
     }
@@ -73,15 +80,16 @@ pub fn stack_for_autopilot_name(name: &str) -> Stack {
         "px4" => Stack::Px4,
         "ardupilotmega" | "ardupilot" | "apm" | "arducopter" | "arduplane" => Stack::ArduPilot,
         "betaflight" => Stack::Betaflight,
+        "inav" => Stack::Inav,
         _ => Stack::Generic,
     }
 }
 
-/// The stack a link's hint (`fc=betaflight`) names, when the heartbeat does
-/// not name one. Only ever fills in a stack that would be generic.
+/// The stack a link's hint (`fc=betaflight`, `fc=inav`) names.
 pub fn stack_for_hint(hint: &str) -> Option<Stack> {
     match hint.trim().to_lowercase().as_str() {
         "betaflight" => Some(Stack::Betaflight),
+        "inav" => Some(Stack::Inav),
         _ => None,
     }
 }
@@ -295,6 +303,54 @@ const AP_TRACKER_MODES: Table = &[
     (16, "INITIALISING"),
 ];
 const AP_BLIMP_MODES: Table = &[(0, "LAND"), (1, "MANUAL"), (2, "VELOCITY"), (3, "LOITER"), (4, "RTL")];
+
+/// INAV's modes under the ArduCopter numbers it reports them with
+/// (`inavToArduCopterMap`). ANGLE and HORIZON share a number.
+const INAV_COPTER_MODES: Table = &[
+    (0, "ANGLE"),
+    (1, "ACRO"),
+    (2, "ALT_HOLD"),
+    (3, "MISSION"),
+    (4, "GUIDED"),
+    (6, "RTL"),
+    (9, "LAND"),
+    (16, "POSHOLD"),
+    (18, "LAUNCH"),
+];
+/// The same for a wing, a rover and a boat, which INAV reports with
+/// ArduPlane's numbers (`inavToArduPlaneMap`).
+const INAV_PLANE_MODES: Table = &[
+    (0, "MANUAL"),
+    (2, "HORIZON"),
+    (4, "ACRO"),
+    (5, "ANGLE"),
+    (6, "ALT_HOLD"),
+    (7, "CRUISE"),
+    (10, "MISSION"),
+    (11, "RTL"),
+    (12, "POSHOLD"),
+    (13, "LAUNCH"),
+    (15, "GUIDED"),
+    (26, "LAND"),
+];
+/// The only two INAV switches to on a command, and only from version 10.
+const INAV_COMMANDED_MODES: &[&str] = &["POSHOLD", "RTL"];
+const INAV_MODE_LABELS: &[(&str, &str)] = &[
+    ("ALT_HOLD", "ALTITUDE HOLD"),
+    ("GUIDED", "GCS NAV"),
+    ("MISSION", "WP MISSION"),
+    ("POSHOLD", "POSITION HOLD"),
+    ("RTL", "RTH"),
+];
+
+/// A wing, and a rover or a boat, which INAV flies as one.
+fn inav_table(mav_type: i64) -> Table {
+    if PLANE_TYPES.contains(&mav_type) || ROVER_TYPES.contains(&mav_type) {
+        INAV_PLANE_MODES
+    } else {
+        INAV_COPTER_MODES
+    }
+}
 
 const COPTER_TYPES: [i64; 8] = [2, 3, 4, 13, 14, 15, 29, 35];
 const PLANE_TYPES: [i64; 9] = [1, 19, 20, 21, 22, 23, 24, 25, 28];
@@ -655,18 +711,23 @@ pub fn dialect_for_id(autopilot: i64) -> Dialect {
 }
 
 /// The dialect for a MAV_AUTOPILOT id and what the link said about the flight
-/// controller. An autopilot that names itself PX4 or ArduPilot beats the hint.
+/// controller. An autopilot that names itself PX4 or ArduPilot beats the hint,
+/// with one exception: INAV can be set to report itself as ArduPilot, so the
+/// operator's `fc=inav` beats an ArduPilot heartbeat. Nothing beats PX4.
 pub fn dialect_for_id_hinted(autopilot: i64, hint: &str) -> Dialect {
-    let mut stack = stack_for_autopilot_id(autopilot);
-    if stack == Stack::Generic {
-        stack = stack_for_hint(hint).unwrap_or(stack);
-    }
+    let named = stack_for_autopilot_id(autopilot);
+    let stack = match (stack_for_hint(hint), named) {
+        (Some(Stack::Inav), Stack::ArduPilot | Stack::Generic) => Stack::Inav,
+        (Some(hinted), Stack::Generic) => hinted,
+        _ => named,
+    };
     dialect_for_stack(stack)
 }
 
 /// Every setup tile that reads or writes the controller through MAVLink.
-/// Betaflight is configured over MSP, so none of them can reach it from here.
-const BETAFLIGHT_BLOCKED_TILES: [&str; 11] = [
+/// Betaflight and INAV are configured over MSP, so none of them can reach either
+/// from here.
+const MSP_BLOCKED_TILES: [&str; 11] = [
     "firstsetup",
     "calibration",
     "control",
@@ -679,6 +740,97 @@ const BETAFLIGHT_BLOCKED_TILES: [&str; 11] = [
     "parameters",
     "firmware",
 ];
+
+const INAV_CONFIGURATOR: &str = "INAV is set up over MSP. Use the INAV Configurator for this";
+const INAV_NO_ANSWER: &str = "INAV before version 10 takes no commands over MAVLink. Use the transmitter";
+/// The planner's items INAV does not store. Version 9 keeps plain waypoints and
+/// a return, and turns the whole mission down for anything else.
+const INAV_REFUSED_ITEMS: &[(&str, i64, &str)] = &[
+    (
+        "MAV_CMD_NAV_TAKEOFF",
+        22,
+        "INAV does not take off in a mission. Take off by hand or with a launch",
+    ),
+    ("MAV_CMD_NAV_LAND", 21, "INAV takes waypoints and a return only"),
+    ("MAV_CMD_NAV_LOITER_TURNS", 18, "INAV takes waypoints and a return only"),
+    ("MAV_CMD_NAV_LOITER_TIME", 19, "INAV takes waypoints and a return only"),
+    ("MAV_CMD_DO_CHANGE_SPEED", 178, "INAV takes waypoints and a return only"),
+];
+/// The COMMAND_LONGs INAV 10 acts on that Corvus has a use for.
+const INAV_COMMANDS: &[(&str, i64)] = &[
+    ("MAV_CMD_COMPONENT_ARM_DISARM", 400),
+    ("MAV_CMD_NAV_RETURN_TO_LAUNCH", 20),
+    ("MAV_CMD_NAV_LAND", 21),
+    ("MAV_CMD_DO_SET_MODE", 176),
+    ("MAV_CMD_REQUEST_MESSAGE", 512),
+];
+/// Every other message Corvus may put on a link to INAV.
+const INAV_MESSAGES: &[&str] = &[
+    "HEARTBEAT",
+    "MISSION_REQUEST_LIST",
+    "MISSION_REQUEST",
+    "MISSION_COUNT",
+    "MISSION_ITEM",
+    "MISSION_ITEM_INT",
+    "MISSION_ACK",
+    "MISSION_CLEAR_ALL",
+];
+
+/// Something the operator, a plugin or an AI client asks a vehicle to do that a
+/// stack may have no way of doing. The names are the keys of the capabilities'
+/// `refusals`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Takeoff,
+    SetHome,
+    MissionStart,
+    FlyToPoints,
+    Geofence,
+    Velocity,
+    Sticks,
+    Calibration,
+    MotorTest,
+    Reboot,
+    Parameters,
+    Logs,
+    Shell,
+}
+
+impl Action {
+    pub const ALL: [Action; 13] = [
+        Action::Takeoff,
+        Action::SetHome,
+        Action::MissionStart,
+        Action::FlyToPoints,
+        Action::Geofence,
+        Action::Velocity,
+        Action::Sticks,
+        Action::Calibration,
+        Action::MotorTest,
+        Action::Reboot,
+        Action::Parameters,
+        Action::Logs,
+        Action::Shell,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Action::Takeoff => "takeoff",
+            Action::SetHome => "set_home",
+            Action::MissionStart => "mission_start",
+            Action::FlyToPoints => "fly_to_points",
+            Action::Geofence => "geofence",
+            Action::Velocity => "velocity",
+            Action::Sticks => "sticks",
+            Action::Calibration => "calibration",
+            Action::MotorTest => "motor_test",
+            Action::Reboot => "reboot",
+            Action::Parameters => "parameters",
+            Action::Logs => "logs",
+            Action::Shell => "shell",
+        }
+    }
+}
 
 const PX4_MISSION_HINT: &str = "PX4 names the reason in its event log only. The usual ones are a takeoff or a landing the vehicle's mission settings require, or a fixed wing landing approach steeper than it allows.";
 
@@ -693,6 +845,7 @@ impl Dialect {
             Stack::ArduPilot => "ArduPilot",
             Stack::Generic => "Generic",
             Stack::Betaflight => "Betaflight",
+            Stack::Inav => "INAV",
         }
     }
 
@@ -705,15 +858,132 @@ impl Dialect {
     /// tile carries. Reported, not hidden.
     pub fn setup_unavailable(&self) -> Map {
         let mut out = Map::new();
-        if self.stack == Stack::Betaflight {
-            for tile in BETAFLIGHT_BLOCKED_TILES {
-                out.insert(
-                    tile.to_string(),
-                    json!("Not for Betaflight. Use the Betaflight Configurator for this."),
-                );
-            }
+        let reason = match self.stack {
+            Stack::Betaflight => "Not for Betaflight. Use the Betaflight Configurator for this.",
+            Stack::Inav => "Not for INAV. Use the INAV Configurator for this.",
+            Stack::Px4 | Stack::ArduPilot | Stack::Generic => return out,
+        };
+        for tile in MSP_BLOCKED_TILES {
+            out.insert(tile.to_string(), json!(reason));
         }
         out
+    }
+
+    /// Why this stack cannot do `action`, or None when it can be asked. Only
+    /// INAV has any: everything it is not told here would go unanswered, or, a
+    /// geofence for one, be read as something else (its mission).
+    pub fn refusal(&self, action: Action) -> Option<&'static str> {
+        if self.stack != Stack::Inav {
+            return None;
+        }
+        Some(match action {
+            Action::Takeoff => "INAV does not take off on a command. Take off by hand or with a launch",
+            Action::SetHome => "INAV sets home when it is armed",
+            Action::MissionStart => "INAV starts a mission from the transmitter. Upload it, arm, and switch on NAV WP",
+            Action::FlyToPoints => {
+                "INAV flies to one point at a time. Upload several as a mission and switch on NAV WP at the transmitter"
+            }
+            Action::Geofence => "INAV takes no geofence over MAVLink. Draw it in the INAV Configurator",
+            Action::Velocity => "INAV takes no velocity commands",
+            Action::Sticks => "INAV takes no stick input from a ground station. Use the transmitter",
+            Action::Calibration | Action::MotorTest | Action::Reboot | Action::Parameters => INAV_CONFIGURATOR,
+            Action::Logs => "INAV logs are read with the INAV Configurator or from the SD card",
+            Action::Shell => "INAV has no MAVLink console. Use the command line of the INAV Configurator",
+        })
+    }
+
+    /// Why a message must not go to this stack, or None when it may. The last
+    /// gate before the wire, for whatever `refusal` was not asked about: INAV
+    /// drops most of MAVLink without a word, answers a fence transfer by
+    /// overwriting its mission, and flies DO_REPOSITION in the wrong frame at
+    /// the wrong height. `command` is a command message's MAV_CMD, `mission_type`
+    /// a mission message's type.
+    pub fn wire_refusal(&self, message: &str, command: i64, frame: i64, mission_type: i64) -> Option<String> {
+        if self.stack != Stack::Inav {
+            return None;
+        }
+        let allowed = match message {
+            "COMMAND_LONG" => INAV_COMMANDS.iter().any(|(n, id)| constant_or(n, *id) == command),
+            "COMMAND_INT" => {
+                command == constant_or("MAV_CMD_DO_REPOSITION", 192)
+                    && frame == constant_or("MAV_FRAME_GLOBAL_RELATIVE_ALT", 3)
+            }
+            _ => INAV_MESSAGES.contains(&message) && mission_type == 0,
+        };
+        (!allowed).then(|| format!("INAV does not take {message}"))
+    }
+
+    /// What to add when a command went unanswered, or "".
+    pub fn no_answer_hint(&self) -> &'static str {
+        if self.stack == Stack::Inav {
+            INAV_NO_ANSWER
+        } else {
+            ""
+        }
+    }
+
+    /// Does the vehicle stream what it likes, at rates only its own setup
+    /// changes? Then no rate is asked for.
+    pub fn streams_on_its_own(&self) -> bool {
+        self.stack == Stack::Inav
+    }
+
+    /// Does AUTOPILOT_VERSION carry the release running? INAV 10 fills it with
+    /// an ArduPilot release number to satisfy other ground stations.
+    pub fn version_is_real(&self) -> bool {
+        self.stack != Stack::Inav
+    }
+
+    /// Is GPS_GLOBAL_ORIGIN the home position? It is all INAV before 10 says
+    /// about home.
+    pub fn origin_is_home(&self) -> bool {
+        self.stack == Stack::Inav
+    }
+
+    /// Do GLOBAL_POSITION_INT's vz and ATTITUDE's rates follow MAVLink? INAV
+    /// before 10 sends vz positive up and the rates in degrees per second.
+    pub fn motion_is_standard(&self) -> bool {
+        self.stack != Stack::Inav
+    }
+
+    /// Does a mission download ask with MISSION_REQUEST? INAV before 10 does
+    /// not know the _INT message.
+    pub fn mission_reads_float(&self) -> bool {
+        self.stack == Stack::Inav
+    }
+
+    /// Is a mission wiped with MISSION_CLEAR_ALL? INAV before 10 answers an
+    /// empty upload by asking for its first item, for ever.
+    pub fn mission_clears_by_message(&self) -> bool {
+        self.stack == Stack::Inav
+    }
+
+    /// Why the mission cannot be changed while the vehicle is armed, or None
+    /// when it can. INAV refuses an upload then, and a clear it obeys: the
+    /// mission it is flying is gone.
+    pub fn mission_locked_while_armed(&self) -> Option<&'static str> {
+        (self.stack == Stack::Inav).then_some("INAV changes its mission only while disarmed")
+    }
+
+    /// Why one item of a mission cannot go to this vehicle, beyond the types
+    /// `mission_refusals` names, or None.
+    pub fn mission_item_refusal(&self, command: i64, params: &[f64]) -> Option<&'static str> {
+        if self.stack != Stack::Inav {
+            return None;
+        }
+        let waypoint = command == constant_or("MAV_CMD_NAV_WAYPOINT", 16);
+        if !waypoint && command != constant_or("MAV_CMD_NAV_RETURN_TO_LAUNCH", 20) {
+            return Some("INAV takes waypoints and a return only");
+        }
+        // Dropped without a word on the other end.
+        let holds = waypoint && params.first().is_some_and(|p| p.is_finite() && *p > 0.0);
+        holds.then_some("INAV does not wait at a waypoint. Set its hold time to 0")
+    }
+
+    /// Mission parameters nobody set travel as 0 instead of NaN on a stack that
+    /// casts them to integers unread.
+    pub fn mission_params_finite(&self) -> bool {
+        self.stack == Stack::Inav
     }
 
     pub fn supports_shell(&self) -> bool {
@@ -733,7 +1003,7 @@ impl Dialect {
         match self.stack {
             Stack::Px4 => "command",
             Stack::ArduPilot => "mode",
-            Stack::Generic | Stack::Betaflight => "none",
+            Stack::Generic | Stack::Betaflight | Stack::Inav => "none",
         }
     }
 
@@ -741,7 +1011,7 @@ impl Dialect {
         match self.stack {
             Stack::Px4 => "ulog",
             Stack::ArduPilot => "dataflash",
-            Stack::Generic | Stack::Betaflight => "unknown",
+            Stack::Generic | Stack::Betaflight | Stack::Inav => "unknown",
         }
     }
 
@@ -749,7 +1019,7 @@ impl Dialect {
         match self.stack {
             Stack::Px4 => ".ulg",
             Stack::ArduPilot => ".bin",
-            Stack::Generic | Stack::Betaflight => ".log",
+            Stack::Generic | Stack::Betaflight | Stack::Inav => ".log",
         }
     }
 
@@ -757,7 +1027,7 @@ impl Dialect {
         match self.stack {
             Stack::Px4 => "px4",
             Stack::ArduPilot => "ardupilot",
-            Stack::Generic | Stack::Betaflight => "",
+            Stack::Generic | Stack::Betaflight | Stack::Inav => "",
         }
     }
 
@@ -769,6 +1039,7 @@ impl Dialect {
         match self.stack {
             Stack::Px4 => "MISSION",
             Stack::ArduPilot => "AUTO",
+            Stack::Inav => "MISSION",
             Stack::Generic | Stack::Betaflight => "",
         }
     }
@@ -777,6 +1048,16 @@ impl Dialect {
     /// a multicopter, and the betas of v1.18 turned the whole mission down for it.
     pub fn mission_takeoff_takes_pitch(&self, mav_type: i64) -> bool {
         self.stack != Stack::Px4 || is_vtol(mav_type) || vehicle_class(mav_type) == VehicleClass::Plane
+    }
+
+    /// The autopilot's name for the operator. A heartbeat's own, except INAV's,
+    /// which says GENERIC or ARDUPILOTMEGA.
+    pub fn autopilot_name(&self, heartbeat: String) -> String {
+        if self.stack == Stack::Inav {
+            self.label().to_string()
+        } else {
+            heartbeat
+        }
     }
 
     pub fn mission_circles_as_waypoints(&self) -> bool {
@@ -807,7 +1088,7 @@ impl Dialect {
         match self.stack {
             Stack::Px4 => "/etc/extras/parameters.json.xz",
             Stack::ArduPilot => "@PARAM/param.pck?withdefaults=1",
-            Stack::Generic | Stack::Betaflight => "",
+            Stack::Generic | Stack::Betaflight | Stack::Inav => "",
         }
     }
 
@@ -815,7 +1096,7 @@ impl Dialect {
         match self.stack {
             Stack::Px4 => "px4-json",
             Stack::ArduPilot => "ardupilot-pck",
-            Stack::Generic | Stack::Betaflight => "",
+            Stack::Generic | Stack::Betaflight | Stack::Inav => "",
         }
     }
 
@@ -825,7 +1106,7 @@ impl Dialect {
 
     pub fn param_file_format(&self) -> &'static str {
         match self.stack {
-            Stack::Px4 | Stack::Generic | Stack::Betaflight => "qgc",
+            Stack::Px4 | Stack::Generic | Stack::Betaflight | Stack::Inav => "qgc",
             Stack::ArduPilot => "mission-planner",
         }
     }
@@ -834,7 +1115,7 @@ impl Dialect {
         match self.stack {
             Stack::Px4 => &["Preflight Fail: "],
             Stack::ArduPilot => &["PreArm: ", "Arm: "],
-            Stack::Generic | Stack::Betaflight => &["Preflight Fail: ", "PreArm: "],
+            Stack::Generic | Stack::Betaflight | Stack::Inav => &["Preflight Fail: ", "PreArm: "],
         }
     }
 
@@ -871,7 +1152,9 @@ impl Dialect {
         match self.stack {
             Stack::Px4 => px4_vehicle_event(text),
             Stack::ArduPilot => ardupilot_vehicle_event(text),
-            Stack::Generic | Stack::Betaflight => px4_vehicle_event(text).or_else(|| ardupilot_vehicle_event(text)),
+            Stack::Generic | Stack::Betaflight | Stack::Inav => {
+                px4_vehicle_event(text).or_else(|| ardupilot_vehicle_event(text))
+            }
         }
     }
 
@@ -880,7 +1163,9 @@ impl Dialect {
         match self.stack {
             Stack::Px4 => px4_prearm_event(reason),
             Stack::ArduPilot => ardupilot_prearm_event(reason),
-            Stack::Generic | Stack::Betaflight => px4_prearm_event(reason).or_else(|| ardupilot_prearm_event(reason)),
+            Stack::Generic | Stack::Betaflight | Stack::Inav => {
+                px4_prearm_event(reason).or_else(|| ardupilot_prearm_event(reason))
+            }
         }
     }
 
@@ -914,6 +1199,10 @@ impl Dialect {
                     .find(|(n, _)| *n == custom_mode)
                     .map_or_else(|| format!("MODE_{custom_mode}"), |(_, v)| (*v).to_string())
             }
+            Stack::Inav => inav_table(mav_type)
+                .iter()
+                .find(|(n, _)| *n == custom_mode)
+                .map_or_else(|| "OTHER".to_string(), |(_, v)| (*v).to_string()),
             Stack::Generic | Stack::Betaflight => {
                 if custom_mode != 0 {
                     format!("MODE_{custom_mode}")
@@ -927,10 +1216,13 @@ impl Dialect {
     /// The mode as the operator reads it (display only; the stack's own
     /// spelling is what a mode change sends back).
     pub fn mode_label(&self, name: &str) -> String {
-        if self.stack == Stack::Px4 {
-            if let Some((_, l)) = PX4_MODE_LABELS.iter().find(|(n, _)| *n == name) {
-                return (*l).to_string();
-            }
+        let labels = match self.stack {
+            Stack::Px4 => PX4_MODE_LABELS,
+            Stack::Inav => INAV_MODE_LABELS,
+            _ => &[],
+        };
+        if let Some((_, l)) = labels.iter().find(|(n, _)| *n == name) {
+            return (*l).to_string();
         }
         plain_mode_label(name)
     }
@@ -970,6 +1262,20 @@ impl Dialect {
                     })
                     .collect()
             }
+            Stack::Inav => inav_table(mav_type)
+                .iter()
+                .filter(|(_, n)| INAV_COMMANDED_MODES.contains(n))
+                .map(|(num, n)| {
+                    (
+                        (*n).to_string(),
+                        ModeCommand {
+                            base_mode: constant_or("MAV_MODE_FLAG_CUSTOM_MODE_ENABLED", 1),
+                            custom_mode: *num,
+                            custom_sub: 0,
+                        },
+                    )
+                })
+                .collect(),
             Stack::Generic | Stack::Betaflight => Vec::new(),
         }
     }
@@ -988,6 +1294,7 @@ impl Dialect {
                 names.sort();
                 names
             }
+            Stack::Inav => INAV_COMMANDED_MODES.iter().map(|n| (*n).to_string()).collect(),
             Stack::Generic | Stack::Betaflight => Vec::new(),
         }
     }
@@ -1053,7 +1360,7 @@ impl Dialect {
                 }
                 usable
             }
-            Stack::Generic | Stack::Betaflight => Vec::new(),
+            Stack::Generic | Stack::Betaflight | Stack::Inav => Vec::new(),
         }
     }
 
@@ -1065,7 +1372,14 @@ impl Dialect {
                 guided_mode: AP_GUIDED_MODE,
                 min_pitch_deg: 0.0,
             },
-            _ => TakeoffPlan {
+            // Never sent on INAV (`refusal`); its heights are above home.
+            Stack::Inav => TakeoffPlan {
+                order: "",
+                altitude_frame: "relative",
+                guided_mode: "",
+                min_pitch_deg: 0.0,
+            },
+            Stack::Px4 | Stack::Generic | Stack::Betaflight => TakeoffPlan {
                 order: "takeoff_then_arm",
                 altitude_frame: "amsl",
                 guided_mode: "",
@@ -1093,7 +1407,7 @@ impl Dialect {
                     ""
                 }
             }
-            Stack::Generic | Stack::Betaflight => "",
+            Stack::Generic | Stack::Betaflight | Stack::Inav => "",
         }
     }
 
@@ -1133,17 +1447,40 @@ impl Dialect {
                 .filter(|n| names.contains(n))
                 .collect()
             }
-            Stack::Generic | Stack::Betaflight => Vec::new(),
+            Stack::Generic | Stack::Betaflight | Stack::Inav => Vec::new(),
         }
     }
 
     /// How DO_REPOSITION's altitude is sent: `amsl` (PX4 reads it so whatever
     /// the frame says, the station adds home itself) or `relative`.
+    ///
+    /// On INAV it is `relative` for a reason: version 9 takes DO_REPOSITION in
+    /// MAV_FRAME_GLOBAL only and then flies the altitude above sea level as a
+    /// height above home. In the relative frame version 10 gets it right and
+    /// version 9 refuses.
     pub fn reposition_altitude_frame(&self, _mav_type: i64) -> &'static str {
-        if self.stack == Stack::ArduPilot {
-            "relative"
+        match self.stack {
+            Stack::ArduPilot | Stack::Inav => "relative",
+            Stack::Px4 | Stack::Generic | Stack::Betaflight => "amsl",
+        }
+    }
+
+    /// The mode the vehicle has to be in already for a position command, which
+    /// only its pilot can switch to, with the sentence that says so.
+    pub fn reposition_requires(&self) -> Option<(&'static str, &'static str)> {
+        (self.stack == Stack::Inav).then_some((
+            "GUIDED",
+            "INAV flies to a point only while NAV POSHOLD and GCS NAV are switched on at the transmitter. Switch both on and try again",
+        ))
+    }
+
+    /// DO_REPOSITION's param3. PX4 and ArduPilot read 0 as "keep the loiter
+    /// radius"; INAV takes any number as a new radius for the rest of the flight.
+    pub fn reposition_radius(&self) -> f64 {
+        if self.stack == Stack::Inav {
+            f64::NAN
         } else {
-            "amsl"
+            0.0
         }
     }
 
@@ -1163,6 +1500,7 @@ impl Dialect {
                     ""
                 }
             }
+            Stack::Inav => "POSHOLD",
             Stack::Generic | Stack::Betaflight => "",
         }
     }
@@ -1175,7 +1513,7 @@ impl Dialect {
         match self.stack {
             Stack::Px4 => "OFFBOARD",
             Stack::ArduPilot => self.guided_mode(mav_type),
-            Stack::Generic | Stack::Betaflight => "",
+            Stack::Generic | Stack::Betaflight | Stack::Inav => "",
         }
     }
 
@@ -1185,7 +1523,7 @@ impl Dialect {
         match self.stack {
             Stack::Px4 => out.extend(plugin_commands_named(PX4_COMMANDS)),
             Stack::ArduPilot => out.extend(plugin_commands_named(AP_COMMANDS)),
-            Stack::Generic | Stack::Betaflight => return Vec::new(),
+            Stack::Generic | Stack::Betaflight | Stack::Inav => return Vec::new(),
         }
         out
     }
@@ -1195,7 +1533,7 @@ impl Dialect {
     pub fn mission_start_params(&self, count: i64) -> (f64, f64) {
         match self.stack {
             Stack::ArduPilot => (0.0, 0.0),
-            _ => (0.0, (count.max(1) - 1) as f64),
+            Stack::Px4 | Stack::Generic | Stack::Betaflight | Stack::Inav => (0.0, (count.max(1) - 1) as f64),
         }
     }
 
@@ -1209,7 +1547,7 @@ impl Dialect {
                     self.guided_mode(mav_type)
                 }
             }
-            _ => "",
+            Stack::Px4 | Stack::Generic | Stack::Betaflight | Stack::Inav => "",
         }
     }
 
@@ -1247,6 +1585,7 @@ impl Dialect {
                 ("accel", cal(&[0.0, 0.0, 0.0, 0.0, 1.0])),
                 ("level", cal(&[0.0, 0.0, 0.0, 0.0, 2.0])),
             ],
+            Stack::Inav => Vec::new(),
         }
     }
 
@@ -1279,6 +1618,9 @@ impl Dialect {
     /// Stops whatever calibration is running: all zeros, except ArduPilot's
     /// own command for a magnetometer fit.
     pub fn cancel_calibration(&self, sensor: &str) -> CommandPlan {
+        if self.stack == Stack::Inav {
+            return CommandPlan::unsupported(INAV_CONFIGURATOR);
+        }
         if self.stack == Stack::ArduPilot && sensor == "compass" {
             let nan = f64::NAN;
             return CommandPlan::new(mag_cal_cancel(), &[0.0, 0.0, 0.0, nan, nan, nan, nan]);
@@ -1288,6 +1630,9 @@ impl Dialect {
 
     /// Tells ArduPilot the aircraft is in the position it asked for.
     pub fn accel_position(&self, position: &str) -> CommandPlan {
+        if self.stack == Stack::Inav {
+            return CommandPlan::unsupported(INAV_CONFIGURATOR);
+        }
         if self.stack != Stack::ArduPilot {
             return CommandPlan::unsupported(
                 "PX4 detects each calibration position on its own. There is nothing for the ground station to confirm",
@@ -1304,14 +1649,16 @@ impl Dialect {
     pub fn motor_test(&self, motor: i64, throttle_pct: f64, duration_s: f64) -> CommandPlan {
         match self.stack {
             Stack::Px4 => actuator_test(motor, throttle_pct / 100.0, duration_s),
-            _ => do_motor_test(motor, throttle_pct, duration_s),
+            Stack::Inav => CommandPlan::unsupported(INAV_CONFIGURATOR),
+            Stack::ArduPilot | Stack::Generic | Stack::Betaflight => do_motor_test(motor, throttle_pct, duration_s),
         }
     }
 
     pub fn motor_stop(&self, motor: i64) -> CommandPlan {
         match self.stack {
             Stack::Px4 => actuator_test(motor, f64::NAN, 0.0),
-            _ => do_motor_test(motor, 0.0, 0.0),
+            Stack::Inav => CommandPlan::unsupported(INAV_CONFIGURATOR),
+            Stack::ArduPilot | Stack::Generic | Stack::Betaflight => do_motor_test(motor, 0.0, 0.0),
         }
     }
 
@@ -1352,6 +1699,7 @@ impl Dialect {
             }
             Stack::Generic => CommandPlan::unsupported("Corvus does not know how this autopilot runs an autotune"),
             Stack::Betaflight => CommandPlan::unsupported("Betaflight takes no commands over MAVLink"),
+            Stack::Inav => CommandPlan::unsupported("INAV runs its autotune from a switch on the transmitter"),
         }
     }
 
@@ -1383,7 +1731,7 @@ impl Dialect {
     pub fn autotune_success_text(&self) -> Option<&'static str> {
         match self.stack {
             Stack::ArduPilot => Some("AutoTune: Success"),
-            _ => None,
+            Stack::Px4 | Stack::Generic | Stack::Betaflight | Stack::Inav => None,
         }
     }
 
@@ -1406,7 +1754,7 @@ impl Dialect {
             }
             // Leaving the mode is the stop on the mode-style stack; an
             // unknown stack cannot run a tune to stop.
-            Stack::ArduPilot | Stack::Generic | Stack::Betaflight => AutotuneOnModeChange::Ends,
+            Stack::ArduPilot | Stack::Generic | Stack::Betaflight | Stack::Inav => AutotuneOnModeChange::Ends,
         }
     }
 
@@ -1422,6 +1770,12 @@ impl Dialect {
 
     /// The mission items a kind of vehicle cannot do, by command id.
     pub fn mission_refusals(&self, mav_type: i64) -> Vec<(i64, &'static str)> {
+        if self.stack == Stack::Inav {
+            return INAV_REFUSED_ITEMS
+                .iter()
+                .map(|(name, id, reason)| (constant_or(name, *id), *reason))
+                .collect();
+        }
         if is_ground_vehicle(mav_type) {
             return vec![
                 (
@@ -1473,10 +1827,20 @@ impl Dialect {
             "param_file_format": self.param_file_format(),
             "calibrations": calibrations,
         });
-        match v {
+        let mut out = match v {
             Value::Object(m) => m,
             _ => Map::new(),
+        };
+        // Only where there are any, so the answer for PX4 and ArduPilot stays
+        // what plugins and other clients have always read.
+        let refusals: Map = Action::ALL
+            .iter()
+            .filter_map(|a| self.refusal(*a).map(|why| (a.as_str().to_string(), json!(why))))
+            .collect();
+        if !refusals.is_empty() {
+            out.insert("refusals".into(), Value::Object(refusals));
         }
+        out
     }
 }
 

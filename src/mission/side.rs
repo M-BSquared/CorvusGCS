@@ -363,6 +363,8 @@ impl MissionPage {
 
         // actions
         let mut y = actions_top;
+        let caps = crate::data::capabilities::peek();
+        let no_start = caps.refused("mission_start");
         let fly_label = if self.plan.drives {
             "Upload and drive"
         } else {
@@ -378,7 +380,8 @@ impl MissionPage {
         y += bh + 6.0;
         let r = Rect::from_min_size(Pos2::new(inner.left(), y), Vec2::new(w, bh));
         if block(fly_label, "play", Variant::Secondary)
-            .enabled(!busy_up)
+            .title(no_start.unwrap_or(""))
+            .enabled(!busy_up && no_start.is_none())
             .show(ui, r, "mfly")
         {
             self.upload_plan(&ctx, true);

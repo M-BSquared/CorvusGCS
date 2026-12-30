@@ -753,31 +753,40 @@ impl ReceivePath {
                 host.set_position_home_alt_amsl(altitude_amsl - altitude_agl);
                 let hdg = int_attr(msg, "hdg", 0);
                 let velocity = |name: &str| py_round(float_attr(msg, name) / 100.0, 2);
-                update(
-                    host,
-                    vec![
-                        (
-                            "position",
-                            json!([
-                                int_attr(msg, "lon", 0) as f64 / 1e7,
-                                int_attr(msg, "lat", 0) as f64 / 1e7
-                            ]),
-                        ),
-                        ("altitude_amsl", json!(py_round(altitude_amsl, 1))),
-                        ("altitude_agl", json!(py_round(altitude_agl, 1))),
-                        (
-                            "heading",
-                            if hdg != 65535 {
-                                json!(hdg as f64 / 100.0)
-                            } else {
-                                json!(0)
-                            },
-                        ),
-                        ("vx", json!(velocity("vx"))),
-                        ("vy", json!(velocity("vy"))),
-                        ("vz", json!(velocity("vz"))),
-                    ],
-                );
+                let mut fields = vec![
+                    (
+                        "position",
+                        json!([
+                            int_attr(msg, "lon", 0) as f64 / 1e7,
+                            int_attr(msg, "lat", 0) as f64 / 1e7
+                        ]),
+                    ),
+                    ("altitude_amsl", json!(py_round(altitude_amsl, 1))),
+                    ("altitude_agl", json!(py_round(altitude_agl, 1))),
+                    (
+                        "heading",
+                        if hdg != 65535 {
+                            json!(hdg as f64 / 100.0)
+                        } else {
+                            json!(0)
+                        },
+                    ),
+                    ("vx", json!(velocity("vx"))),
+                    ("vy", json!(velocity("vy"))),
+                ];
+                if host.dialect().motion_is_standard() {
+                    fields.push(("vz", json!(velocity("vz"))));
+                }
+                update(host, fields);
+            }
+            "GPS_GLOBAL_ORIGIN" => {
+                // 0, 0 is an INAV that has no home yet.
+                let (lat, lon) = (int_attr(msg, "latitude", 0), int_attr(msg, "longitude", 0));
+                if !host.dialect().origin_is_home() || !self.is_from_autopilot(host, frame) || (lat == 0 && lon == 0) {
+                    return;
+                }
+                host.set_home_alt_amsl(int_attr(msg, "altitude", 0) as f64 / 1000.0);
+                update(host, vec![("home", json!([lon as f64 / 1e7, lat as f64 / 1e7]))]);
             }
             "DISTANCE_SENSOR" => {
                 if int_attr(msg, "orientation", -1) == DOWNWARD_ORIENTATION {
@@ -793,20 +802,27 @@ impl ReceivePath {
             }
             "ATTITUDE" => {
                 let deg = |name: &str| json!(py_round(float_attr(msg, name).to_degrees(), 1));
+                let standard = host.dialect().motion_is_standard();
+                let rate = |name: &str| if standard { deg(name) } else { Value::Null };
                 update(
                     host,
                     vec![
                         ("roll", deg("roll")),
                         ("pitch", deg("pitch")),
                         ("yaw", deg("yaw")),
-                        ("rollspeed", deg("rollspeed")),
-                        ("pitchspeed", deg("pitchspeed")),
-                        ("yawspeed", deg("yawspeed")),
+                        ("rollspeed", rate("rollspeed")),
+                        ("pitchspeed", rate("pitchspeed")),
+                        ("yawspeed", rate("yawspeed")),
                     ],
                 );
             }
             "VFR_HUD" => {
                 let airspeed = float_attr(msg, "airspeed");
+                if !host.dialect().motion_is_standard() {
+                    // The one climb rate with a sign every version agrees on.
+                    let down = -float_attr(msg, "climb");
+                    update(host, vec![("vz", json!(py_round(down, 2)))]);
+                }
                 update(
                     host,
                     vec![
@@ -974,6 +990,9 @@ impl ReceivePath {
                 }
                 let lat = int_attr(msg, "latitude", 0) as f64 / 1e7;
                 let lon = int_attr(msg, "longitude", 0) as f64 / 1e7;
+                if host.dialect().origin_is_home() && lat == 0.0 && lon == 0.0 {
+                    return;
+                }
                 host.set_home_alt_amsl(int_attr(msg, "altitude", 0) as f64 / 1000.0);
                 update(host, vec![("home", json!([lon, lat]))]);
             }
@@ -1032,7 +1051,7 @@ impl ReceivePath {
         let lifted = !terminated && before.flight_termination;
         let mut fields = Map::new();
         fields.insert("vehicle_type".into(), json!(vtype));
-        fields.insert("autopilot".into(), json!(autopilot_name));
+        fields.insert("autopilot".into(), json!(dialect.autopilot_name(autopilot_name)));
         fields.insert("armed".into(), json!(armed));
         fields.insert("mode".into(), json!(mode));
         fields.insert("mode_label".into(), json!(dialect.mode_label(&mode)));
@@ -1076,6 +1095,9 @@ impl ReceivePath {
 
     fn handle_autopilot_version(&self, host: &dyn ReceiveHost, frame: &Frame, msg: &Message) {
         if !self.is_from_autopilot(host, frame) {
+            return;
+        }
+        if !host.dialect().version_is_real() {
             return;
         }
         let sw = int_attr(msg, "flight_sw_version", 0);
@@ -1223,6 +1245,12 @@ impl ReceivePath {
         interim: &[i64],
         build: impl Fn(i64) -> (&'static str, Message),
     ) -> i64 {
+        let probe = build(0).1;
+        let frame = probe.get("frame").and_then(|v| v.as_i64()).unwrap_or(-1);
+        if let Some(why) = host.dialect().wire_refusal(probe.name(), command, frame, 0) {
+            host.log("info", &format!("command {command} not sent: {why}"));
+            return constant_or("MAV_RESULT_UNSUPPORTED", 3);
+        }
         let _gate = host.lock().lock();
         if !host.connection_ready() {
             return -2;

@@ -289,6 +289,11 @@ Nothing open: every setup route answers, and the frozen fixtures (`src/core/test
     Esc with a vehicle (the PLAN button is greyed without one).
   * The greyed Setup tiles on a Betaflight link, and a read of a real
     controller on the Betaflight page.
+  * INAV (`fc=inav`), written from the source of 7.0, 8.0, 9.1 and 10.0.0-rc2 and
+    held by scripted aircraft (`inav_link.rs`): **Verify** on INAV's SITL or a
+    real one the modes, home, the mission up and down, and on version 10 arm,
+    return and fly to a point. Version 10 was a release candidate when this was
+    written; read its final source again.
   * PX4 v1.14 and v1.15 and ArduPilot 4.7: the pages are held to the parameter
     references (`firmware_versions.rs`), no aircraft of these releases was seen.
   * Tablet mode, the hold that picks the HUD up and Full screen on a real

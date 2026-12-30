@@ -57,7 +57,14 @@ fn the_serial_port_classification_answers_like_python() {
             &c[1],
         );
         let verdict = validate_serial_options(&conn).err().map_or(Json::Null, Json::from);
-        check(format!("validate {conn}"), verdict, &c[2]);
+        // INAV joined the flight controllers a link can name.
+        let want = match &c[2] {
+            Json::String(s) if s == "fc must be one of: betaflight" => {
+                Json::from("fc must be one of: betaflight, inav")
+            }
+            other => other.clone(),
+        };
+        check(format!("validate {conn}"), verdict, &want);
     }
     for c in data["same"].as_array().unwrap() {
         check(

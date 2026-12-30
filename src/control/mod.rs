@@ -116,6 +116,8 @@ pub struct Control {
     place: Placement,
     connected: bool,
     armed: bool,
+    /// The connected stack takes no stick input.
+    no_sticks: bool,
     mode: String,
     caps: crate::data::capabilities::Capabilities,
     frame: Frame,
@@ -153,6 +155,7 @@ impl Control {
             stick_mode_after_arm: false,
             mode_requested_at: 0.0,
             place: Placement::load("joystick.json"),
+            no_sticks: false,
             connected: false,
             armed: false,
             mode: String::new(),
@@ -253,7 +256,7 @@ impl Control {
     /// fresh press, never from the stream, and throttled so a refusal is one
     /// note per attempt. The target comes from the capabilities document.
     fn ensure_stick_mode(&mut self, now: f64) {
-        if !self.connected || !self.armed || now - self.mode_requested_at < model::MODE_RETRY_MS {
+        if !self.connected || !self.armed || self.no_sticks || now - self.mode_requested_at < model::MODE_RETRY_MS {
             return;
         }
         self.mode_requested_at = now;
@@ -321,6 +324,15 @@ impl Control {
         if !self.connected {
             self.stick_mode_after_arm = false;
         }
+        // A stack that takes no sticks (INAV): the pad says so once and sends
+        // nothing, and the gamepad's arm gesture is not one either.
+        let no_sticks = caps.refused("sticks").filter(|_| self.connected).map(str::to_string);
+        if no_sticks.is_some() != self.no_sticks && self.cfg.streaming() {
+            if let (Some(why), Ok(mut n)) = (&no_sticks, self.notes.lock()) {
+                n.push(why.clone());
+            }
+        }
+        self.no_sticks = no_sticks.is_some();
         if self.stick_mode_after_arm && self.armed {
             self.stick_mode_after_arm = false;
             self.mode_requested_at = f64::NEG_INFINITY;
@@ -379,7 +391,7 @@ impl Control {
 
         // The gamepad: its sticks are the on-screen ones in the operator's
         // hands, and it carries the arm gesture.
-        if self.cfg.gamepad && !self.collapsed() {
+        if self.cfg.gamepad && !self.collapsed() && !self.no_sticks {
             if let Some(axes) = self.pad {
                 let read = PadRead::of(axes);
                 let step = self.gesture.step(now_ms, &read, self.connected, self.armed);
@@ -421,7 +433,7 @@ impl Control {
                 let wake = g.frame != Some(self.frame) && !self.frame.is_neutral();
                 g.frame = Some(self.frame);
                 g.streaming = self.cfg.streaming();
-                g.connected = self.connected;
+                g.connected = self.connected && !self.no_sticks;
                 if wake {
                     cv.notify_all();
                 }

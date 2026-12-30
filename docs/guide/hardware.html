@@ -344,6 +344,36 @@
   First Setup. It is off by default.
 </p>
 
+<h2 id="inav">INAV</h2>
+<p>
+  INAV support is in <strong>beta</strong>. It was written from INAV's own
+  source and is tested against simulated aircraft of version 7 to 10, not
+  yet against real hardware.
+</p>
+<h3 id="inav-connect">Connecting</h3>
+<ol>
+  <li>In the INAV Configurator, set the port the telemetry radio is on to <strong>MAVLink</strong>.</li>
+  <li>In the Link panel, set <strong>Flight controller</strong> to <strong>INAV</strong>. For a serial port it is under <strong>Line options</strong>, for UDP and TCP under <strong>Radio</strong>. INAV reports itself as an unnamed autopilot or as ArduPilot, so Corvus cannot tell on its own.</li>
+  <li>Press <strong>Connect</strong>.</li>
+</ol>
+<div class="table-wrap">
+<table>
+  <thead><tr><th></th><th>INAV 7 and 8</th><th>INAV 9</th><th>INAV 10</th></tr></thead>
+  <tbody>
+    <tr><th scope="row">Telemetry, mode, home</th><td>Yes</td><td>Yes</td><td>Yes</td></tr>
+    <tr><th scope="row">Read, write and clear a mission</th><td>Yes, disarmed</td><td>Yes, disarmed</td><td>Yes, disarmed</td></tr>
+    <tr><th scope="row">Arm, disarm, return, land</th><td>No</td><td>No</td><td>Yes</td></tr>
+    <tr><th scope="row">Fly to a point on the map</th><td>No</td><td>No</td><td>Yes, with NAV POSHOLD and GCS NAV switched on</td></tr>
+  </tbody>
+</table>
+</div>
+<h3 id="inav-limits">What INAV does not take</h3>
+<ul>
+  <li>A mission is waypoints and a return. Holds, circles, a takeoff, a landing and speed changes are refused before the upload, with the reason. Start the mission at the transmitter with <strong>NAV WP</strong>. A plan drawn before INAV was connected holds a takeoff: delete that item, the start stays.</li>
+  <li>Takeoff, setting home, the geofence, the on screen joystick, parameters, calibration, the motor test, logs and the console are not available over MAVLink. The controls say so. Set the aircraft up in the INAV Configurator.</li>
+  <li>INAV 9 has a command to fly to a point, but it reads the height above sea level as one above home. Corvus does not send it.</li>
+</ul>
+
 <h2 id="rtk">RTK GPS</h2>
 <p>
   Centimetre positioning, set up by plugging in a base station. RTK is off
@@ -464,6 +494,7 @@
   <ul>
     <li><a href="#sik-radio">Telemetry radio</a></li>
     <li><a href="#expresslrs">ExpressLRS: PX4, ArduPilot and Betaflight</a></li>
+    <li><a href="#inav">INAV</a></li>
     <li><a href="#rtk">RTK GPS</a></li>
     <li><a href="#remote-id">Remote ID</a></li>
   </ul>

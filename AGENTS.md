@@ -269,14 +269,20 @@ supported as well. The secondary target is **ArduPilot 4.3 to 4.7** (Copter,
 Plane, Rover and Boat, Sub). Everything the `mavlink` and `backend` agents do
 with parameters, flight modes and commands is verified against both. Older
 firmware (PX4 v1.12 and v1.13) is supported on a best effort basis through
-fallback tables, never at the cost of a target version. Betaflight (MSP) and
-ExpressLRS telemetry are supported where the dialect layer says so.
+fallback tables, never at the cost of a target version. INAV 7 to 10,
+Betaflight (MSP) and ExpressLRS telemetry are supported where the dialect layer
+says so, and never by weakening a check PX4 or ArduPilot has.
 
 - `src/core/tests/firmware_versions.rs` holds every setup page to the parameter
   reference each of these releases was published with (`px4_params.json.gz`,
   `ardupilot_params.json.gz`): a name, unit, range, code or bit the release does
   not have fails it. What a code means per release and vehicle is
   `setup_schemas/releases.rs`. A new release is added to all three.
+- INAV names itself as a generic autopilot or as ArduPilot, so the link says it
+  (`fc=inav`). It drops, or misreads, most of MAVLink without a word:
+  `Dialect::refusal` turns an action down with the reason and
+  `Dialect::wire_refusal` is the last gate before the wire. Both answer None for
+  every other stack (`inav_link.rs`).
 
 - Parameter names, types and existence differ across firmware versions
   (renames, splits, removals in `COM_ARM_*`, `MPC_*`, `MC_*`, `NAV_*`, etc.).
