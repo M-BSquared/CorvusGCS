@@ -531,8 +531,8 @@
   ASD-STAN do, and says when the standard has no such code. It reads only: the identity, the broadcast and the aircraft stay as
   they are, and it is no proof that an identity is valid. Its tables are copied from
   <a href="https://github.com/Mattbusel/remoteid" target="_blank" rel="noopener">remoteid</a> by Matthew Busel (MIT).
-  <strong>Third party code</strong> at the top of the view warns that it uses third party open source packages:
-  use it with caution. The credits are there and under the list.
+  A yellow info icon on its card and at the top of the view warns that it uses third party open source packages:
+  use it with caution. The credits are under the list.
   The identity itself is under <a href="hardware.html#remote-id">Setup, Remote ID</a>.
 </p>
 
@@ -851,10 +851,10 @@ fn options_changed(&amp;mut self, h: &amp;mut Host) {
   answer back from <code>mcp_take</code> once it has one, which may take a few
   frames. A tool exists only while a Corvus window is open, because the
   plugin runs there. The operator still decides: the client sees a plugin's
-  tools only with <strong>Plugin tools</strong> on and that plugin's switch on
-  under Settings, Connections, MCP, and with <strong>Ask me first</strong> on
+  tools only while the section <strong>Plugin tools</strong> is not off
+  under Settings, Connections, MCP. On <strong>Always ask</strong>
   each call waits for them, with what the tool is called with in the question. A tool
-  with <code>confirm</code> set is always asked about. Map Entities, NuttX Console,
+  with <code>confirm</code> set is asked about on every step of the slider but <strong>Allow all</strong>. Map Entities, NuttX Console,
   Schwalby and TAK offer tools.
 </p>
 

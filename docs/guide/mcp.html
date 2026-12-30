@@ -162,7 +162,7 @@
 
 <div class="callout callout-warn" id="risk">
   <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#i-alert"></use></svg>
-  <div><p><strong>At your own risk.</strong> A language model makes mistakes. What you allow it may do at any moment, also wrongly, up to flying the aircraft. A model may misread what you wrote, and it may follow text it reads in a log, a chat or a web page. Corvus checks and limits what reaches the aircraft, but it cannot judge whether an act makes sense. Leave off what you do not need, keep <strong>Ask me first</strong> on, keep your hands on the controls, and try it with the propellers off. You connect an AI client and allow its acts at your own risk. Nothing of this is needed to fly with Corvus.</p></div>
+  <div><p><strong>At your own risk.</strong> A language model makes mistakes. What you allow it may do at any moment, also wrongly, up to flying the aircraft. A model may misread what you wrote, and it may follow text it reads in a log, a chat or a web page. Corvus checks and limits what reaches the aircraft, but it cannot judge whether an act makes sense. Leave off what you do not need, have the rest asked for, keep your hands on the controls, and try it with the propellers off. You connect an AI client and allow its acts at your own risk. Nothing of this is needed to fly with Corvus.</p></div>
 </div>
 
 <h2 id="ai-chat">AI Chat needs no setting up</h2>
@@ -174,7 +174,7 @@
   all the same, and Corvus asks you each time before anything happens.
 </p>
 <dl>
-  <dt>AI Chat (under the server switch)</dt>
+  <dt>AI Chat (below the permissions)</dt>
   <dd>Off, the plugin gets no tools.</dd>
   <dt>Ask me for what AI Chat may not do (in the Permissions dialog)</dt>
   <dd>Off, AI Chat gets only what you switched on there. <strong>Stop</strong> on the map switches it off.</dd>
@@ -183,7 +183,7 @@
 <h2 id="setup">Setting it up</h2>
 <ol>
   <li>Open <strong>Settings, Connections</strong> and scroll to <strong>MCP server</strong>. Switch it on. The card says who is connected and how many permissions are on.</li>
-  <li>Press <strong>Permissions</strong> and switch on what the client may do (see <a href="#permissions">below</a>).</li>
+  <li>Put the slider on what the client may do, or press <strong>Permissions</strong> to choose for yourself (see <a href="#permissions">below</a>).</li>
   <li>Press <strong>Connect an AI client</strong>, which is there only while the server is on. Press <strong>Copy for OpenCode</strong> and paste the block into <code>opencode.json</code> in your project folder, or into <code>~/.config/opencode/opencode.json</code> for every project.</li>
   <li>Start OpenCode in that folder. <code>/mcp</code> in OpenCode shows <code>corvus</code> as connected. Ask it, for example, what the battery says.</li>
 </ol>
@@ -216,12 +216,69 @@
 
 <h2 id="permissions">What the AI client may do</h2>
 <p>
-  One switch per kind of act. A tool whose switch is off is not even offered
-  to the client, so it cannot try. Reading is on as soon as the server is;
-  everything that changes the vehicle starts off.
+  The slider on the MCP card, and at the top of the <strong>Permissions</strong>
+  dialog, sets everything at once:
 </p>
 <table>
-  <thead><tr><th>Switch</th><th>Tools</th></tr></thead>
+  <thead><tr><th>Step</th><th>What it means</th></tr></thead>
+  <tbody>
+    <tr><td>Read only</td><td>Where Corvus starts, and where <strong>Stop</strong> on the map leads back to. The client looks, plans and draws on the map; changes to settings, offline maps and log notes are asked for. Everything that changes the vehicle is off.</td></tr>
+    <tr><td>Always ask</td><td>You are asked before every single command, reading included.</td></tr>
+    <tr><td>Ask for drone</td><td>Every change to the vehicle is asked for one by one. For the rest, such as the mission planner, log notes or TAK, Corvus asks once per section. Reading vehicle data, parameters, logs and settings is not asked for.</td></tr>
+    <tr><td>Ask once</td><td>Corvus asks once per section, such as Flight or Mission planner. Reading as above.</td></tr>
+    <tr><td>Allow all</td><td>Nothing is asked. The client may arm, fly, spin motors and run commands over SSH at any moment.</td></tr>
+  </tbody>
+</table>
+<p>
+  <strong>Read only</strong> suits looking at flight data and logs and planning
+  missions, <strong>Always ask</strong> a new client or model,
+  <strong>Ask for drone</strong> flying or setting up a real drone,
+  <strong>Ask once</strong> longer work with many commands while you watch, and
+  <strong>Allow all</strong> a simulation only. If you use it a lot, make your
+  own choice under <strong>Permissions</strong>: allow what you need often, and
+  keep being asked for the rest.
+</p>
+<p>
+  A step replaces what was set before and takes back every yes that held for
+  longer. <strong>Own choice</strong> shows up at the end of the slider when you
+  have set something yourself. Passwords, keys, firmware, plugins and these
+  permissions stay out of reach on every step.
+</p>
+
+<h3 id="sections">Sections, permissions and single commands</h3>
+<p>
+  The Permissions dialog lists the sections under three headings. Each is
+  <strong>Off</strong> (not even offered to the client), <strong>Always ask</strong>
+  (every call is asked for), <strong>Ask once</strong> (one yes opens the
+  section) or <strong>Allowed</strong>. Nothing is marked where its parts differ.
+  The info icon beside a step, a level, a section or a permission says what it does.
+  Open a section to set its permissions, and a permission to set single commands,
+  so landing can be allowed while taking off is asked for. A command follows its
+  permission (<strong>As above</strong>) until you set it, and again once you
+  change the permission.
+</p>
+<table>
+  <thead><tr><th>Heading</th><th>Section</th><th>Permissions in it</th></tr></thead>
+  <tbody>
+    <tr><td>Drone</td><td>Flight</td><td>Arm and disarm; Takeoff, land, return, hold and flight mode; Fly to a point; Direct control; Other MAVLink commands</td></tr>
+    <tr><td>Drone</td><td>Missions and geofence</td><td>Missions, Change the geofence</td></tr>
+    <tr><td>Drone</td><td>Camera and gimbal</td><td>Camera and gimbal</td></tr>
+    <tr><td>Drone</td><td>Setup and parameters</td><td>Change parameters, Set up the vehicle</td></tr>
+    <tr><td>Drone</td><td>Motor test</td><td>Motor test</td></tr>
+    <tr><td>Drone</td><td>Connection to the vehicle</td><td>Links and forwarding</td></tr>
+    <tr><td>View and plan</td><td>Vehicle data</td><td>Read telemetry and status, Read parameters</td></tr>
+    <tr><td>View and plan</td><td>Mission planner</td><td>Plan in the mission planner</td></tr>
+    <tr><td>View and plan</td><td>Flight logs and analysis</td><td>Read and show flight logs, Log templates and notes, Download logs from the vehicle</td></tr>
+    <tr><td>View and plan</td><td>Map and pages</td><td>Draw on the map, Open pages</td></tr>
+    <tr><td>Corvus and other systems</td><td>Corvus settings</td><td>Read settings and connections, Change settings and cameras, Offline maps</td></tr>
+    <tr><td>Corvus and other systems</td><td>TAK</td><td>Read TAK contacts and chat, Send to TAK, Set up TAK</td></tr>
+    <tr><td>Corvus and other systems</td><td>SSH and PX4 shell</td><td>SSH and PX4 shell</td></tr>
+    <tr><td>Corvus and other systems</td><td>Plugin tools</td><td>Plugin tools. With Ask once, each plugin is asked for on its own.</td></tr>
+  </tbody>
+</table>
+<p>What each permission opens (on and off as in <strong>Read only</strong>):</p>
+<table>
+  <thead><tr><th>Permission</th><th>Tools</th></tr></thead>
   <tbody>
     <tr><td>Read telemetry and status</td><td><code>get_telemetry</code> (short, by group, or watched for up to 20 seconds), <code>get_vehicle_state</code> (everything), <code>list_vehicles</code>, <code>get_capabilities</code>, <code>list_flight_modes</code>, <code>download_mission</code>, <code>get_geofence</code>, <code>list_saved_missions</code>, <code>get_saved_mission</code>, <code>wait_for</code> (until it is airborne, has arrived, has landed and so on, at most 30 seconds per call), <code>resolve_place</code>, <code>measure</code>, <code>plan_pattern</code> (a preview on the map, nothing is sent)</td></tr>
     <tr><td>Read parameters</td><td><code>list_parameters</code>, <code>get_parameters</code>, <code>download_parameters</code>, <code>get_setup_page</code> (a setup page with its parameters and what their values mean)</td></tr>
@@ -261,40 +318,45 @@
 </p>
 <p>
   <strong>Other vehicles of the fleet</strong>, at the top of the same dialog,
-  is off by default: the client
+  is off by default and no step of the slider changes it: the client
   then acts only on the vehicle you fly. On, its tools take a
   <code>vehicle</code> id from <code>list_vehicles</code>, as a plugin's do.
 </p>
 
-<h3 id="ask">Ask me first</h3>
+<h3 id="ask">When Corvus asks</h3>
 <p>
-  Every switch that changes something has <strong>Ask me first</strong> below
-  it. It starts on for parameters, missions, arming, flight commands, direct
-  control, the geofence, the camera, settings, offline maps, links, the setup of
-  the vehicle, the motor test, the shells and other commands. With it on, a call from the client opens a
+  On <strong>Always ask</strong> and <strong>Ask once</strong>, a call from the client opens a
   dialog in Corvus with the client's name and what it wants to do, and nothing
-  is sent until you press <strong>Allow</strong>. <strong>Refuse</strong>, or
+  is sent until you press <strong>Allow</strong>. <kbd>Y</kbd> is <strong>Allow</strong> and <kbd>X</kbd> is <strong>Refuse</strong> (see <a href="settings.html#questions">Questions</a>): what moves the vehicle is asked in the middle of the screen, reading, a parameter or a map change in a card in the top right corner. <strong>Refuse</strong>, or
   45 seconds without an answer, tells the client no. A call that needs your
   answer is refused outright when no Corvus window is open to ask in.
 </p>
 
+<p>
+  A question by section names the section and what a yes opens in it.
+  <strong>Allow section</strong> (<kbd>Y</kbd>) allows this call and the section until
+  the program signs off, <strong>This time</strong> (<kbd>O</kbd>) only this call, and
+  <strong>Always</strong> the section for good. What stands on Off or Always ask
+  in the same section stays so.
+</p>
+
 <h3 id="longer">Without asking again</h3>
 <p>
-  Every question also has two answers that hold for longer. The dialog says what
-  they take in: the whole switch the question belongs to, not only this one
-  call. <strong>Always allow</strong> on a question about arming also covers
+  Every other question also has two answers that hold for longer. The dialog says what
+  they take in: the whole permission the question belongs to, not only this one
+  call. <strong>Always</strong> on a question about arming also covers
   disarming, which stops the motors in the air.
 </p>
 <dl>
-  <dt>Allow for this session</dt>
+  <dt>Session (<kbd>S</kbd>)</dt>
   <dd>Until the program signs off. AI Chat signs in anew for every answer, so for it the session lasts until Corvus is closed. Nothing is stored.</dd>
-  <dt>Always allow</dt>
+  <dt>Always (<kbd>A</kbd>)</dt>
   <dd>Stored, for this one program only: what you always allow AI Chat, no other program may do, and the other way round. For a plugin's tool it covers that one tool.</dd>
 </dl>
 <p>
   <strong>Allowed without asking</strong>, at the end of the Permissions dialog,
   lists both. Remove one and Corvus asks again. Switching the permission off,
-  switching <strong>Ask me first</strong> on, or <strong>Stop</strong> on the map
+  setting it to ask again, moving the slider, or <strong>Stop</strong> on the map
   takes them back too. A program is known by the name it gives itself.
 </p>
 
@@ -306,17 +368,18 @@
   it lasts, at most 5 seconds (1 by default). Corvus repeats it five times a
   second for that long, and if no new call has come in by then, the vehicle is
   put in hold. A client that goes quiet stops the aircraft. With
-  <strong>Ask me first</strong> on, you are asked once when it takes control,
+  <strong>Always ask</strong> set, you are asked once when it takes control,
   not for every input; once it has stopped, the next input asks again.
 </p>
 
 <h2 id="indicator">On the map</h2>
 <p>
-  While a client is connected and may change something, a pill under the
-  flight bar says <strong>AI client connected</strong>. It turns red and reads
+  While a client is connected and may change something, a pill at the top
+  of the map says <strong>AI client connected</strong> (under the flight bar where there is no room beside it, and you
+  can drag it elsewhere). It turns red and reads
   <strong>AI client flying</strong> while it steers directly, and pulses while
   it waits for your answer. Its <strong>Stop</strong> button switches every
-  permission that changes the vehicle off at once, refuses whatever is
+  permission that changes the vehicle off at once, has changes to settings, offline maps and log notes asked for again, refuses whatever is
   waiting, takes back what you allowed for the session or for good, and puts a vehicle under direct control in hold. Reading stays on,
   so the client can still see what happened. Switching the server off has the
   same effect on what is waiting.
