@@ -307,12 +307,14 @@
 </p>
 
 <h3 id="ground-track">The ground track</h3>
-<p>The ground track has two readings, with a switch in its corner:</p>
+<p>The ground track has three readings, with a switch in its corner:</p>
 <dl>
   <dt>Chart</dt>
   <dd>Metres north over metres east on equal axes, which makes the gap between the estimate and the GPS measurable.</dd>
   <dt>Satellite</dt>
   <dd>The same path over the map imagery, at the place it was actually flown (the field, the runway, the tree line the turn was flown around), through the same tile cache the map uses, so it works offline wherever those tiles were downloaded.</dd>
+  <dt>Speed</dt>
+  <dd>The path the aircraft flew over the same imagery, from green where it was slowest to red where it was fastest. Point at the path to read the speed there. The scale under the map names the slowest and the fastest. It is greyed out for a log that does not hold the speed.</dd>
 </dl>
 <p>
   A flight with no global reference (indoors, or without a fix) has no origin

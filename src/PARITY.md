@@ -155,6 +155,7 @@ otherwise; "native file" is in `src/`.
 | Every path of a file or folder on this computer is chosen with the system file dialog, not typed (a deliberate difference: the web page cannot open one); a backend side path is a text box for a remote `--server` | settings-transfer.js, sidenav.js, analysis.js, setup-parameters.js, setup-firmware.js, panel.js | ui/pathfield.rs, ui/filepicker.rs, settings/, analysis/, setup/, plugins/ssh_setup.rs | done: looked at in screenshots |
 | Analysis: logs, Flight Review, Telemetry Review, Live Messages | analysis.js | analysis/ | done |
 | Review ground track over satellite imagery: the Chart / Satellite switch, the layer rule, fit with 36 px padding, the key, the zoom buttons, ctrl + scroll to zoom with its hint | analysis.js | analysis/trackmap.rs, analysis/review.rs | done: seen against the simulator's flight log on the Esri layer; the imagery's square corners poke 2 px past the rounded border |
+| Review ground track by speed, the Speed segment beside Chart and Satellite (not on the web page) | none | analysis/trackmap.rs, map/speed.rs | done |
 
 ## Pills, badges and chips
 

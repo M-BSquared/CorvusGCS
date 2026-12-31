@@ -83,7 +83,11 @@
   },
   {
    "id": "speed_track",
+   "web": "speed-track",
    "title": "The flown track coloured by speed: slow green, fast red",
+   "ui": {
+    "speed_button": true
+   },
    "page": "home",
    "panel": "collapsed",
    "path": "figure_eight",
@@ -110,7 +114,16 @@
     ]
    },
    "takeoff": 8.0,
-   "settle": 140.0
+   "settle": 140.0,
+   "steps": [
+    {
+     "at": 149.0,
+     "move": [
+      866,
+      322
+     ]
+    }
+   ]
   },
   {
    "id": "three_d",
@@ -306,7 +319,7 @@
     {
      "at": 18,
      "click": [
-      1471,
+      1395,
       906
      ]
     },

@@ -629,7 +629,9 @@ share one config. Differences that follow from a native window:
 The review's ground track is drawn as a chart with equal axes, and has the web
 page's Chart / Satellite switch: the same path over imagery of the Home map's
 layer (or its provider's satellite layer when that is a street map), on the
-backend's tile proxy so it works offline. A ULog or DataFlash log from outside the download folder is opened by its path, and
+backend's tile proxy so it works offline. A third view, Speed, draws the flown
+path there in the colours of its speed (`map/speed.rs`, the same as the last
+flight on the Home map), from the `speed` the backend gives each track point. A ULog or DataFlash log from outside the download folder is opened by its path, and
 posted to the backend as bytes the way the web page posts a picked file.
 `--page analysis:ulog`, `analysis:tlog`, `analysis:review` and
 `analysis:scope` open a view, `--page logs` and `--page settings:map` the
