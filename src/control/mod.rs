@@ -355,15 +355,7 @@ impl Control {
         self.connected = state.get("connected") == Some(&Value::Bool(true));
         self.armed = state.get("armed") == Some(&Value::Bool(true));
         self.mode = state.get("mode").and_then(Value::as_str).unwrap_or("").to_string();
-        // A stack that takes no sticks (INAV): the pad says so once and sends
-        // nothing, and the gamepad's arm gesture is not one either.
-        let no_sticks = caps.refused("sticks").filter(|_| self.connected).map(str::to_string);
-        if no_sticks.is_some() != self.no_sticks && self.cfg.streaming() {
-            if let (Some(why), Ok(mut n)) = (&no_sticks, self.notes.lock()) {
-                n.push(why.clone());
-            }
-        }
-        self.no_sticks = no_sticks.is_some();
+        self.gate_sticks();
         self.settle_arm_wish(state, now_ms);
 
         if !home {
@@ -424,6 +416,22 @@ impl Control {
         self.publish(ctx);
     }
 
+    /// A stack that takes no sticks (INAV): the pad says so once and sends
+    /// nothing, and the gamepad's arm gesture is not one either.
+    fn gate_sticks(&mut self) {
+        let no_sticks = self
+            .caps
+            .refused("sticks")
+            .filter(|_| self.connected)
+            .map(str::to_string);
+        if no_sticks.is_some() != self.no_sticks && self.cfg.streaming() {
+            if let (Some(why), Ok(mut n)) = (&no_sticks, self.notes.lock()) {
+                n.push(why.clone());
+            }
+        }
+        self.no_sticks = no_sticks.is_some();
+    }
+
     /// Drops or carries out what the arm gesture asked for once it is known
     /// whether the vehicle armed. Any other arming, later or of another
     /// vehicle, is not the gesture's and must not lose its flight mode.
@@ -470,6 +478,7 @@ impl Control {
         self.connected = state.get("connected") == Some(&Value::Bool(true));
         self.armed = state.get("armed") == Some(&Value::Bool(true));
         self.mode = state.get("mode").and_then(Value::as_str).unwrap_or("").to_string();
+        self.gate_sticks();
         self.settle_arm_wish(state, now_ms);
         self.release_all();
         self.poll_gamepad(ctx);

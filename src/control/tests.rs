@@ -385,3 +385,27 @@ fn only_a_flight_key_asks_for_a_stick_mode() {
         assert_eq!(got.relock().iter().any(|b| b.contains("\"mode\"")), wanted);
     }
 }
+
+/// `update_hidden` reads the system's gamepad itself, so what is held here is
+/// the gate the gesture and the stream stand behind.
+#[test]
+fn a_hidden_window_follows_whether_the_stack_takes_sticks() {
+    let (server, _) = backend();
+    let mut c = control(
+        server,
+        Config {
+            gamepad: true,
+            ..Config::default()
+        },
+    );
+    let ctx = egui::Context::default();
+    let parked = json!({"connected": true, "armed": false, "vehicle_id": "main:1"});
+    let mut refusing = px4_caps();
+    refusing.refusals.insert("sticks".to_string(), "No sticks".to_string());
+    c.update_hidden(&ctx, &parked, &refusing, 0.0);
+    assert!(c.no_sticks);
+    assert_eq!(c.take_notes(), ["No sticks"]);
+    c.update_hidden(&ctx, &parked, &px4_caps(), 1000.0);
+    assert!(!c.no_sticks);
+    c.shut_down();
+}
