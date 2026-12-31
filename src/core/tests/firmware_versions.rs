@@ -152,7 +152,14 @@ fn px4_pages(values: &Values) -> Vec<(&'static str, Value)> {
 #[test]
 fn px4_pages_match_every_release() {
     let mut wrong: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (version, release) in load("px4_params.json.gz") {
+    for (version, mut release) in load("px4_params.json.gz") {
+        if version == "1.16" {
+            // Missing from the reference published for v1.16, but in the source
+            // of v1.16.0 to v1.16.2, which flies it (`rtl.cpp`).
+            let codes = release.get_mut("RTL_TYPE").and_then(|r| r[4].as_array_mut()).unwrap();
+            assert!(!codes.contains(&Value::from(4)));
+            codes.push(Value::from(4));
+        }
         for (page, mut built) in px4_pages(&px4_values(&release)) {
             releases::fit(&mut built, "px4", release_of(&version));
             let (mut fields, mut writes) = (Vec::new(), Vec::new());
