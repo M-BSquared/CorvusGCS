@@ -372,60 +372,6 @@
     </div>
   </section>
 
-  <section class="section" id="analysis" aria-labelledby="analysis-title">
-    <div class="wrap story-grid">
-      <div class="story reveal">
-        <h2 id="analysis-title">Find out what the flight did</h2>
-        <p>Logs from PX4 and ArduPilot and the telemetry Corvus recorded itself open in one place, on your computer.</p>
-        <ul class="story-points">
-          <li><strong>Review.</strong> Findings in plain words, each with the second it happened.</li>
-          <li><strong>Plot.</strong> Any signal of the log, all diagrams on one time axis.</li>
-          <li><strong>Compare.</strong> Up to four flights over each other, with the numbers and parameters that differ.</li>
-          <li><strong>Notes and PDF.</strong> Write down what happened and print it.</li>
-        </ul>
-        <a class="flow-link" href="guide/analysis.html">Logs and Flight Review<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#i-next"></use></svg></a>
-      </div>
-      <figure class="story-shot reveal">
-        <div class="mac-window">
-          <div class="mac-bar" aria-hidden="true"><span class="mac-dots"><i></i><i></i><i></i></span><span class="mac-title">Corvus GCS</span></div>
-          <img src="assets/images/log-compare-800.jpg"
-               srcset="assets/images/log-compare-800.jpg 800w, assets/images/log-compare.jpg 1600w"
-               sizes="(max-width: 900px) calc(100vw - 40px), 640px"
-               width="1600" height="1000" loading="lazy" decoding="async"
-               alt="The Compare tab with three flights in three colours, lined up at takeoff, in diagrams of vibration and current.">
-        </div>
-        <figcaption>Three flights over each other, lined up at takeoff. The one with the loose propeller stands out at once.</figcaption>
-      </figure>
-    </div>
-  </section>
-
-  <section class="section section-alt" id="ai-clients" aria-labelledby="ai-clients-title">
-    <div class="wrap story-grid story-flip">
-      <div class="story reveal">
-        <h2 id="ai-clients-title">An AI client, as far as you allow it</h2>
-        <p>Over MCP a language model of your choice can use the station: read telemetry, draw on the map, plan a mission, look for the cause of a crash. The server is off until you switch it on.</p>
-        <ul class="story-points">
-          <li><strong>You set the limits.</strong> One slider from read only to allow all, or each command on its own.</li>
-          <li><strong>Corvus asks.</strong> What you set to ask waits for your yes. No answer is a no.</li>
-          <li><strong>One press stops it.</strong> Stop on the map takes every permission to change the vehicle away.</li>
-          <li><strong>Works offline.</strong> With a model on your own computer nothing leaves it.</li>
-        </ul>
-        <a class="flow-link" href="guide/mcp.html">AI clients (MCP)<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#i-next"></use></svg></a>
-      </div>
-      <figure class="story-shot reveal">
-        <div class="mac-window">
-          <div class="mac-bar" aria-hidden="true"><span class="mac-dots"><i></i><i></i><i></i></span><span class="mac-title">Corvus GCS</span></div>
-          <img src="assets/images/mcp-question-800.jpg"
-               srcset="assets/images/mcp-question-800.jpg 800w, assets/images/mcp-question.jpg 1600w"
-               sizes="(max-width: 900px) calc(100vw - 40px), 640px"
-               width="1600" height="1000" loading="lazy" decoding="async"
-               alt="The map in flight with a question in the middle: a client wants to fly to a point, with the buttons to refuse or allow it.">
-        </div>
-        <figcaption>A client wants to fly to a point. Nothing is sent until you allow it.</figcaption>
-      </figure>
-    </div>
-  </section>
-
   <!-- ===================== SCREENSHOTS =====================
        Every picture here is a scene of corvus-scene (src/scene), which makes
        it again the same way. Each one has an 800 px copy (name-800.jpg) that the list loads;
@@ -769,7 +715,7 @@
           </section>
           <section class="gallery-group" id="shots-review" data-group="Review" role="tabpanel" aria-labelledby="tab-review">
             <h3 class="gallery-heading">Review</h3>
-            <p class="gallery-intro">Logs read on this computer and every message on the link.</p>
+            <p class="gallery-intro">Open logs from PX4 and ArduPilot and the telemetry Corvus recorded, all on your computer. Findings in plain words, any signal as a plot, and up to four flights compared. <a class="flow-link" href="guide/analysis.html">Logs and Flight Review<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#i-next"></use></svg></a></p>
             <div class="gallery">
               <figure class="shot">
                 <button class="shot-btn" type="button" data-full="assets/images/flight-review.jpg">
@@ -829,7 +775,7 @@
                        width="1600" height="1000" loading="lazy" decoding="async"
                        alt="The Compare tab with three flights in three colours, lined up at takeoff, in diagrams of vibration and current.">
                 </button>
-                <figcaption><strong>Compare flights.</strong> Up to four logs over each other, lined up at takeoff.</figcaption>
+                <figcaption><strong>Compare flights.</strong> Three flights lined up at takeoff. The one with the loose propeller stands out at once.</figcaption>
               </figure>
               <figure class="shot">
                 <button class="shot-btn" type="button" data-full="assets/images/log-compare-paths.jpg">
@@ -865,7 +811,7 @@
           </section>
           <section class="gallery-group" id="shots-ai" data-group="AI clients" role="tabpanel" aria-labelledby="tab-ai">
             <h3 class="gallery-heading">AI clients</h3>
-            <p class="gallery-intro">What a language model may do with the station, and how Corvus asks you.</p>
+            <p class="gallery-intro">Over MCP a language model of your choice can use the station. The server is off until you switch it on, you set the limits, and Stop on the map takes every permission to change the vehicle away. <a class="flow-link" href="guide/mcp.html">AI clients (MCP)<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#i-next"></use></svg></a></p>
             <div class="gallery">
               <figure class="shot">
                 <button class="shot-btn" type="button" data-full="assets/images/mcp-settings.jpg">
