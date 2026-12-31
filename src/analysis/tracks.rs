@@ -14,6 +14,16 @@ use crate::ui::form::{self, Form};
 use crate::ui::segmented::{self, Segment};
 use crate::ui::style::{self, Weight};
 
+/// How a ground track is shown.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    #[default]
+    Chart,
+    Satellite,
+    /// Over imagery, in the colours of the speed flown.
+    Speed,
+}
+
 /// Starts further apart than this many times the longest track say nothing
 /// about each other on one chart.
 const FAR: f64 = 10.0;
@@ -113,6 +123,7 @@ pub fn overlay(logs: &[Log<'_>], paths: &[Path], one_start: bool) -> (Option<Dia
             y,
             markers: false,
             step: false,
+            speed: Vec::new(),
         });
     }
     let diagram = (!series.is_empty()).then(|| Diagram {
@@ -161,8 +172,11 @@ impl Tracks {
             self.satellite = false;
             let (_, th) = form::head_title(ui, Pos2::new(inner.x, inner.y), &d.plot.title);
             inner.y += th + 8.0;
-        } else if let Some(on) = head(ui, &mut inner, &d.plot.title, self.satellite, "comparetrack") {
-            self.satellite = on;
+        } else {
+            let view = if self.satellite { View::Satellite } else { View::Chart };
+            if let Some(v) = head(ui, &mut inner, &d.plot.title, view, None, "comparetrack") {
+                self.satellite = v == View::Satellite;
+            }
         }
         let tall = 460.0f32.min(ui.ctx().content_rect().height() * 0.7);
         if self.satellite {
@@ -177,7 +191,7 @@ impl Tracks {
                 map
             });
             if ui.is_rect_visible(rect) {
-                map.show(ui, rect, usize::MAX);
+                map.show(ui, rect, usize::MAX, imagery.units);
             }
             inner.y = rect.bottom();
             if let Some(i) = key(ui, &mut inner, &map.key(), true) {
@@ -239,12 +253,30 @@ impl Tracks {
 }
 
 /// A track's title with the Chart and Satellite switch at its right, or under
-/// it where there is no room. Returns the view pressed.
-pub fn head(ui: &mut egui::Ui, inner: &mut Form, title: &str, satellite: bool, id: &str) -> Option<bool> {
-    let segs = [
+/// it where there is no room. `speed` adds the Speed view, and says whether the
+/// log knows the speeds it needs. Returns the view pressed.
+pub fn head(
+    ui: &mut egui::Ui,
+    inner: &mut Form,
+    title: &str,
+    view: View,
+    speed: Option<bool>,
+    id: &str,
+) -> Option<View> {
+    let mut views = vec![View::Chart, View::Satellite];
+    let mut segs = vec![
         Segment::new("Chart").icon("chart-spline"),
         Segment::new("Satellite").icon("satellite"),
     ];
+    if let Some(known) = speed {
+        let hint = if known {
+            "The path in the colours of the speed flown. Point at it to read the speed."
+        } else {
+            "This log does not say how fast the aircraft was along its path."
+        };
+        views.push(View::Speed);
+        segs.push(Segment::new("Speed").icon("gauge").enabled(known).hint(hint));
+    }
     let seg_w = segmented::width(ui, &segs, &segmented::Opts::FILTER);
     let g = style::galley(ui, &tr(title).to_uppercase(), 13.0, Weight::W600, style::text_2(), 0.6);
     let (tw, th) = (g.size().x, g.size().y + 9.0);
@@ -259,9 +291,10 @@ pub fn head(ui: &mut egui::Ui, inner: &mut Form, title: &str, satellite: bool, i
         (at, row_h)
     };
     let opts = segmented::Opts::FILTER;
-    let (_, pressed) = segmented::show(ui, at, &segs, usize::from(satellite), id, opts);
+    let selected = views.iter().position(|v| *v == view).unwrap_or(0);
+    let (_, pressed) = segmented::show(ui, at, &segs, selected, id, opts);
     inner.y += used + 8.0;
-    pressed.map(|n| n == 1)
+    pressed.and_then(|n| views.get(n).copied())
 }
 
 /// The key under a track map: a colour and a name per path. Returns the name

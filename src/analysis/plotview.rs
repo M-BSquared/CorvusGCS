@@ -168,6 +168,7 @@ impl Plotting {
                     y: y.clone(),
                     markers: false,
                     step: false,
+                    speed: Vec::new(),
                 },
                 unit: details.raw_unit(raw)?.to_string(),
                 group: raw.split('/').next().unwrap_or("").to_string(),

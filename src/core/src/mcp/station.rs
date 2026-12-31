@@ -68,7 +68,7 @@ const fn set(key: &'static str, label: &'static str, kind: Kind) -> Setting {
 const ON: Kind = Kind::Switch(true);
 const OFF: Kind = Kind::Switch(false);
 
-const SETTINGS: [Setting; 60] = [
+const SETTINGS: [Setting; 62] = [
     set("language", "Interface language", Kind::Language),
     set(
         "theme.name",
@@ -127,6 +127,12 @@ const SETTINGS: [Setting; 60] = [
     set("ui.solid_terminals", "Solid terminals", OFF),
     set("ui.measure_tool", "Distance tool on the map", ON),
     set("ui.regions_button", "Downloaded areas button on the map", OFF),
+    set(
+        "ui.speed_button",
+        "Button on the map that colours the last flight by speed",
+        OFF,
+    ),
+    set("ui.onboard_button", "Onboard view button on the map", ON),
     set("ui.track_earlier_flights", "Earlier flights in their own colour", ON),
     set("ui.track_rainbow", "Rainbow colours for earlier flights", OFF),
     set("ui.track_clear_on_restart", "Clear the track on restart", OFF),

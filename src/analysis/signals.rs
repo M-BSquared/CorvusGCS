@@ -354,6 +354,7 @@ pub(super) mod tests {
                 y: vec![1.0, 2.0],
                 markers: false,
                 step: false,
+                speed: Vec::new(),
             },
             unit: unit.into(),
             group: group.into(),

@@ -220,14 +220,17 @@ struct Message2 {
     text: String,
 }
 
+/// Latitude, longitude and the speed over ground there, m/s.
+type Fix = (f64, f64, Option<f64>);
+
 #[derive(Default)]
 struct Recording {
     series: Vec<(String, Series)>,
     modes: Vec<Mode>,
     armed: Vec<Span>,
     messages: Vec<Message2>,
-    fixes: Vec<(f64, f64)>,
-    gps_fixes: Vec<(f64, f64)>,
+    fixes: Vec<Fix>,
+    gps_fixes: Vec<Fix>,
     meta_sw: Option<String>,
     meta_hw: Option<String>,
     meta_frame: Option<String>,
@@ -570,9 +573,6 @@ fn walk(blob: &[u8], start: usize, system: Option<u8>, pilot: Option<u8>) -> Rec
                 "GLOBAL_POSITION_INT" => {
                     let lat = msg.int("lat", 0) as f64 / 1e7;
                     let lon = msg.int("lon", 0) as f64 / 1e7;
-                    if lat != 0.0 || lon != 0.0 {
-                        rec.fixes.push((lat, lon));
-                    }
                     rec.add("alt_amsl", now, msg.int("alt", 0) as f64 / 1000.0);
                     rec.add("alt_rel", now, msg.int("relative_alt", 0) as f64 / 1000.0);
                     let vx = msg.int("vx", 0) as f64 / 100.0;
@@ -581,6 +581,9 @@ fn walk(blob: &[u8], start: usize, system: Option<u8>, pilot: Option<u8>) -> Rec
                     rec.add("vel_e", now, vy);
                     rec.add("vel_d", now, msg.int("vz", 0) as f64 / 100.0);
                     rec.add("groundspeed", now, vx.hypot(vy));
+                    if lat != 0.0 || lon != 0.0 {
+                        rec.fixes.push((lat, lon, Some(vx.hypot(vy))));
+                    }
                 }
                 "ATTITUDE" => {
                     rec.add("roll", now, msg.float("roll", f64::NAN).to_degrees());
@@ -610,7 +613,9 @@ fn walk(blob: &[u8], start: usize, system: Option<u8>, pilot: Option<u8>) -> Rec
                     let lat = msg.int("lat", 0) as f64 / 1e7;
                     let lon = msg.int("lon", 0) as f64 / 1e7;
                     if lat != 0.0 || lon != 0.0 {
-                        rec.gps_fixes.push((lat, lon));
+                        let vel = msg.int_or("vel", 65535, 65535);
+                        rec.gps_fixes
+                            .push((lat, lon, (vel != 65535).then_some(vel as f64 / 100.0)));
                     }
                 }
                 "SYS_STATUS" => {
@@ -816,12 +821,13 @@ fn silences(rec: &Recording) -> Vec<(f64, f64)> {
 // Plots
 // ---------------------------------------------------------------------------
 
-fn project_points(points: &[(f64, f64)], name: &str, sin_lat0: f64, cos_lat0: f64, lon0: f64) -> Option<Value> {
+fn project_points(points: &[Fix], name: &str, sin_lat0: f64, cos_lat0: f64, lon0: f64) -> Option<Value> {
     if points.is_empty() {
         return None;
     }
     let (mut east, mut north): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
-    for &(lat_deg, lon_deg) in points {
+    let mut speeds = Vec::new();
+    for &(lat_deg, lon_deg, speed) in points {
         if !((-90.0..=90.0).contains(&lat_deg) && (-180.0..=180.0).contains(&lon_deg)) {
             continue;
         }
@@ -834,6 +840,7 @@ fn project_points(points: &[(f64, f64)], name: &str, sin_lat0: f64, cos_lat0: f6
         let scale = if angle.abs() > 1e-12 { angle / angle.sin() } else { 1.0 };
         north.push(scale * (cos_lat0 * sin_lat - sin_lat0 * cos_lat * d_lon.cos()) * EARTH_RADIUS_M);
         east.push(scale * cos_lat * d_lon.sin() * EARTH_RADIUS_M);
+        speeds.push(speed);
     }
     if east.is_empty() {
         return None;
@@ -845,12 +852,14 @@ fn project_points(points: &[(f64, f64)], name: &str, sin_lat0: f64, cos_lat0: f6
             .collect();
         east = picks.iter().map(|i| east[*i]).collect();
         north = picks.iter().map(|i| north[*i]).collect();
+        speeds = picks.iter().map(|i| speeds[*i]).collect();
     }
-    Some(json!({
+    let line = json!({
         "name": name,
         "x": east.iter().map(|v| num(round_to(*v, 2))).collect::<Vec<_>>(),
         "y": north.iter().map(|v| num(round_to(*v, 2))).collect::<Vec<_>>(),
-    }))
+    });
+    Some(super::flight_review::with_speeds(line, &speeds))
 }
 
 fn track(rec: &Recording) -> Option<Value> {

@@ -10,7 +10,10 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 use serde_json::Value;
 use walkers::{HttpOptions, HttpTiles, MapMemory, Plugin, Projector};
 
-use super::plot::{self, Plot};
+use super::plot::{self, Plot, Series};
+use crate::data::track::Point;
+use crate::data::units::Units;
+use crate::map::speed::{self, Scale};
 use crate::map::{describe, CorvusTiles};
 use crate::net::http::Server;
 use crate::ui::style::{self, Weight};
@@ -26,6 +29,7 @@ const FIT_PADDING: f64 = 36.0;
 pub struct Imagery<'a> {
     pub layer: &'a str,
     pub sources: &'a Value,
+    pub units: &'a Units,
 }
 
 /// One local-frame point back on the globe: the inverse of the backend's
@@ -104,6 +108,41 @@ pub fn track_paths(plot: &Plot) -> Vec<Path> {
             })
         })
         .collect()
+}
+
+/// The track drawn by speed: what the estimator said, else the GPS.
+fn speed_series(plot: &Plot) -> Option<&Series> {
+    let known = |s: &&Series| !s.markers && s.speed.iter().any(|v| v.is_finite());
+    let named = |start: &str| plot.series.iter().filter(known).find(|s| s.name.starts_with(start));
+    named("Estimated").or_else(|| named("GPS"))
+}
+
+/// Whether a track can be drawn in the colours of its speed.
+pub fn knows_speed(plot: &Plot) -> bool {
+    speed_series(plot).is_some()
+}
+
+/// The track with the speed at each of its points, and their scale.
+fn speed_track(plot: &Plot) -> Option<(Vec<Point>, Scale)> {
+    let origin = plot.origin?;
+    let s = speed_series(plot)?;
+    let speeds = s.speed.iter().copied().chain(std::iter::repeat(f64::NAN));
+    let flight: Vec<Point> =
+        s.x.iter()
+            .zip(&s.y)
+            .zip(speeds)
+            .filter_map(|((e, n), v)| {
+                let (lng, lat) = to_lng_lat(origin, *e, *n)?;
+                Some(Point {
+                    lng,
+                    lat,
+                    alt: None,
+                    speed: v.is_finite().then_some(v),
+                })
+            })
+            .collect();
+    let scale = Scale::of(&flight)?;
+    Some((flight, scale))
 }
 
 /// One layer of the catalogue `GET /api/tiles/sources` gave.
@@ -225,20 +264,41 @@ pub struct TrackMap {
     credit: crate::map::credit::Credit,
     max_zoom: u8,
     paths: Vec<Path>,
+    speed: Option<(Vec<Point>, Scale)>,
+    /// Draws the one track in the colours of its speed in place of every path.
+    pub by_speed: bool,
     fitted: bool,
     /// The path the map is fitted to; `None` fits all of them.
     only: Option<usize>,
     hint_at: f64,
 }
 
-struct Lines<'a>(&'a [Path]);
+struct Lines<'a> {
+    paths: &'a [Path],
+    /// Drawn in place of the paths, with the units its readout speaks.
+    speed: Option<&'a (Vec<Point>, Scale)>,
+    units: &'a Units,
+}
 
 impl Plugin for Lines<'_> {
     fn run(self: Box<Self>, ui: &mut egui::Ui, response: &egui::Response, projector: &Projector, _: &MapMemory) {
         let painter = ui.painter().with_clip_rect(response.rect);
         let casing = Color32::from_rgba_unmultiplied(0x0B, 0x0F, 0x14, (0.55 * 255.0) as u8);
         let dark = Color32::from_rgb(0x0B, 0x0F, 0x14);
-        for path in self.0 {
+        if let Some((flight, scale)) = self.speed {
+            let at = |p: &Point| projector.project(walkers::lon_lat(p.lng, p.lat)).to_pos2();
+            let line = speed::Line {
+                pts: flight.iter().map(at).collect(),
+                flight,
+                scale: *scale,
+            };
+            speed::paint(&painter, &line);
+            if let Some((at, p)) = response.hover_pos().and_then(|q| speed::nearest(&line, q)) {
+                speed::paint_readout(&painter, at, &p, *scale, self.units);
+            }
+            return;
+        }
+        for path in self.paths {
             let color = plot::series_color(path.slot);
             let pts: Vec<Pos2> = path
                 .coords
@@ -264,7 +324,9 @@ impl Plugin for Lines<'_> {
 impl TrackMap {
     /// Opens the map on the imagery layer for `plot`'s track.
     pub fn new(ctx: &egui::Context, server: &Server, sources: &Value, base_layer: &str, plot: &Plot) -> TrackMap {
-        TrackMap::with_paths(ctx, server, sources, base_layer, track_paths(plot))
+        let mut map = TrackMap::with_paths(ctx, server, sources, base_layer, track_paths(plot));
+        map.speed = speed_track(plot);
+        map
     }
 
     /// The same for paths made elsewhere.
@@ -295,6 +357,8 @@ impl TrackMap {
             credit: Default::default(),
             max_zoom,
             paths,
+            speed: None,
+            by_speed: false,
             fitted: false,
             only: None,
             hint_at: f64::NEG_INFINITY,
@@ -306,6 +370,11 @@ impl TrackMap {
         self.paths.iter().map(|p| (p.slot, p.name.as_str())).collect()
     }
 
+    /// The scale of the speeds while they are what is drawn.
+    pub fn speed_scale(&self) -> Option<Scale> {
+        self.speed.as_ref().filter(|_| self.by_speed).map(|(_, s)| *s)
+    }
+
     /// Shows path `i` alone, the next time the map is drawn.
     pub fn go_to(&mut self, i: usize) {
         self.only = Some(i);
@@ -313,7 +382,7 @@ impl TrackMap {
     }
 
     /// Draws the map into `rect`, the whole of `.review-track-map`.
-    pub fn show(&mut self, ui: &mut egui::Ui, rect: Rect, id: usize) {
+    pub fn show(&mut self, ui: &mut egui::Ui, rect: Rect, id: usize, units: &Units) {
         let radius = style::RADIUS_BTN;
         ui.painter()
             .rect_filled(rect, CornerRadius::same(radius), style::surface_2());
@@ -351,7 +420,11 @@ impl TrackMap {
             &mut self.memory,
             centre,
         )
-        .with_plugin(Lines(&self.paths))
+        .with_plugin(Lines {
+            paths: &self.paths,
+            speed: self.speed.as_ref().filter(|_| self.by_speed),
+            units,
+        })
         .zoom_with_ctrl(true)
         .panning(false)
         .double_click_to_zoom(true);
@@ -583,6 +656,7 @@ mod tests {
                     y: vec![0.0, 10.0],
                     markers: false,
                     step: false,
+                    speed: Vec::new(),
                 },
                 plot::Series {
                     name: "Empty".into(),
@@ -590,6 +664,7 @@ mod tests {
                     y: vec![f64::NAN],
                     markers: false,
                     step: false,
+                    speed: Vec::new(),
                 },
                 plot::Series {
                     name: "Setpoint".into(),
@@ -597,6 +672,7 @@ mod tests {
                     y: vec![5.0],
                     markers: true,
                     step: false,
+                    speed: Vec::new(),
                 },
             ],
         };
@@ -608,6 +684,27 @@ mod tests {
         let mut none = plot.clone();
         none.origin = None;
         assert!(!mappable(&none));
+    }
+
+    #[test]
+    fn the_speed_view_takes_the_estimated_track_and_keeps_speeds_with_their_points() {
+        let json = json!({"title": "Ground track", "equal": true, "origin": {"lat": 47.0, "lon": 8.0}, "series": [
+            {"name": "GPS (projected)", "x": [0, 5], "y": [0, 5], "speed": [9, 9]},
+            {"name": "Estimated", "x": [0, null, 10, 20], "y": [0, 1, 10, 20], "speed": [1, 99, null, 6]}]});
+        let mut plot = Plot::from_json(&json);
+        assert!(knows_speed(&plot));
+        let (flight, scale) = speed_track(&plot).unwrap();
+        let speeds: Vec<_> = flight.iter().map(|p| p.speed).collect();
+        assert_eq!(
+            speeds,
+            [Some(1.0), None, Some(6.0)],
+            "a point left out takes its speed with it"
+        );
+        assert_eq!((scale.lo, scale.hi), (1.0, 6.0));
+        plot.series[1].speed.clear();
+        assert_eq!(speed_track(&plot).unwrap().0[0].speed, Some(9.0), "else the GPS");
+        plot.series[0].speed.clear();
+        assert!(!knows_speed(&plot) && speed_track(&plot).is_none());
     }
 
     #[test]

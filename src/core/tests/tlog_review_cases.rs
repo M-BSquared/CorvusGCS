@@ -5,7 +5,7 @@ mod logs_util;
 
 use corvus_core::logs::flight_review::SENSITIVITIES;
 use corvus_core::logs::tlog_review::{clear_cache, review_bytes, review_file};
-use logs_util::{data_path, diff, load};
+use logs_util::{data_path, diff, load, without_track_speeds};
 use serde_json::{json, Value};
 
 const TOLERANCE: f64 = 1e-9;
@@ -28,7 +28,7 @@ fn every_recording_reviews_as_python_reviews_it() {
             let got = review_bytes(&blob, &format!("{name}.tlog"), sens);
             let got: Value = match got {
                 Err(e) => json!({"error": e.0}),
-                Ok(v) if sens == "normal" => v,
+                Ok(v) if sens == "normal" => without_track_speeds(v),
                 Ok(v) => json!({"summary": v["summary"], "findings": v["findings"]}),
             };
             let d = diff(want, &got, TOLERANCE);
@@ -42,6 +42,51 @@ fn every_recording_reviews_as_python_reviews_it() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// The recording with `vel` (cm/s, 65535 for unknown) in every GPS_RAW_INT.
+fn with_gps_speed(blob: &[u8], vel: i128) -> Vec<u8> {
+    use corvus_core::link::plain::frame::{encode, Proto};
+    use corvus_core::link::plain::Value as Wv;
+    let mut out = Vec::new();
+    let (mut stamp, mut n) = (0u64, 0u8);
+    corvus_core::logs::tlog_review::each_frame(blob, |_, frame, message| {
+        let mut message = message.clone();
+        if message.name() == "GPS_RAW_INT" {
+            message = message.with("vel", Wv::Int(vel));
+        }
+        stamp += 100_000;
+        n = n.wrapping_add(1);
+        out.extend_from_slice(&stamp.to_be_bytes());
+        out.extend_from_slice(&encode(Proto::V2, n, frame.sysid, frame.compid, &message, None).unwrap());
+    })
+    .unwrap();
+    out
+}
+
+#[test]
+fn a_track_from_either_position_says_how_fast_it_was_flown() {
+    let track = |blob: &[u8], name: &str| {
+        let review = review_bytes(blob, "a.tlog", "normal").unwrap();
+        let plots = review["plots"].as_array().unwrap();
+        let track = plots.iter().find(|p| p["id"] == "track").unwrap();
+        let series = track["series"].as_array().unwrap();
+        series.iter().find(|s| s["name"] == name).unwrap().clone()
+    };
+    let clean = std::fs::read(data_path("logs/clean.tlog")).unwrap();
+    let line = track(&clean, "Estimated position");
+    let speeds = line["speed"].as_array().unwrap();
+    assert_eq!(speeds.len(), line["x"].as_array().unwrap().len());
+    assert!(speeds
+        .iter()
+        .all(|v| v.as_f64().is_some_and(|v| (0.0..200.0).contains(&v))));
+    let gps = std::fs::read(data_path("logs/gps_only_track.tlog")).unwrap();
+    let line = track(&with_gps_speed(&gps, 850), "GPS");
+    let speeds = line["speed"].as_array().unwrap();
+    assert_eq!(speeds.len(), line["x"].as_array().unwrap().len());
+    assert!(speeds.iter().all(|v| *v == 8.5));
+    let unknown = track(&with_gps_speed(&gps, 65535), "GPS");
+    assert!(unknown.get("speed").is_none(), "an unknown speed is not a speed");
 }
 
 #[test]

@@ -45,7 +45,8 @@ impl SettingsPage {
 
     pub(super) fn logo_card(&mut self, ui: &mut egui::Ui, f: &mut Form) {
         let name = super::model::text(&self.cfg, "branding", "logo").to_string();
-        if !name.is_empty() && self.logo.is_none() && self.logo_load.is_none() {
+        let missing = self.logo_missing == Some(self.logo_rev);
+        if !name.is_empty() && self.logo.is_none() && self.logo_load.is_none() && !missing {
             let server = self.server.clone();
             let rev = self.logo_rev;
             self.logo_load = Some(crate::net::bg::Pending::spawn(ui.ctx(), move || {
@@ -54,6 +55,7 @@ impl SettingsPage {
         }
         if let Some(r) = self.logo_load.as_ref().and_then(|p| p.take()) {
             self.logo_load = None;
+            self.logo_missing = r.is_none().then_some(self.logo_rev);
             self.logo = r;
         }
         let msg = self.msgs.get("logo").cloned();
@@ -151,6 +153,8 @@ impl SettingsPage {
             return;
         }
         self.logo = None;
+        // An answer still on its way is about the logo before.
+        self.logo_load = None;
         ctx.forget_image(&format!("bytes://company-logo-{}.png", self.logo_rev));
         self.logo_rev += 1;
         if removing {

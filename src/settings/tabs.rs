@@ -192,6 +192,20 @@ pub(super) const REGIONS: Sw = ui_sw(
     "Off (the default), the map's right-hand bar has no button for the downloaded areas. You can still outline them from the Offline map dialog, under Downloaded areas. On, the button sits in the bar and switches the outlines on and off.",
 );
 
+pub(super) const SPEED_BUTTON: Sw = ui_sw(
+    "speed_button",
+    false,
+    "Show the speed colours button",
+    "Off (the default), the speed colours of the last flight are switched here only, under Flown track. On, a button below the 3D button on the Home map switches them on and off.",
+);
+
+pub(super) const ONBOARD_BUTTON: Sw = ui_sw(
+    "onboard_button",
+    true,
+    "Show the onboard view button",
+    "On (the default), the eye button on the Home map opens the onboard view, the 3D map from the aircraft. Off, the button is gone. An onboard view that is open stays open until you close it.",
+);
+
 const APP_ICON: [Sw; 2] = [
     ui_sw(
         "inverted_app_icon",
@@ -603,6 +617,8 @@ mod tests {
                 &COMPASS,
                 &MEASURE,
                 &REGIONS,
+                &SPEED_BUTTON,
+                &ONBOARD_BUTTON,
             ])
         {
             assert!(!keys.contains(&s.key), "{}", s.key);
@@ -614,21 +630,31 @@ mod tests {
             );
         }
         let by = |k: &str| {
-            [&MISSION, &BETAFLIGHT, &MEASURE, &REGIONS, &COMPASS, &TOP_BAR_DOTS]
-                .into_iter()
-                .chain(&SIDE_PANEL)
-                .chain(&HUD)
-                .chain(&TRACK)
-                .chain(&TOP_BAR_BLOCKS)
-                .find(|s| s.key == k)
-                .unwrap()
-                .default
+            [
+                &MISSION,
+                &BETAFLIGHT,
+                &MEASURE,
+                &REGIONS,
+                &SPEED_BUTTON,
+                &ONBOARD_BUTTON,
+                &COMPASS,
+                &TOP_BAR_DOTS,
+            ]
+            .into_iter()
+            .chain(&SIDE_PANEL)
+            .chain(&HUD)
+            .chain(&TRACK)
+            .chain(&TOP_BAR_BLOCKS)
+            .find(|s| s.key == k)
+            .unwrap()
+            .default
         };
         assert!(!by("mission_page") && by("measure_tool") && by("console_tab") && by("ssh_tab"));
         assert!(
             !by("betaflight_always"),
             "Betaflight shows only with a Betaflight aircraft by default"
         );
+        assert!(by("onboard_button") && !by("speed_button") && !by("regions_button"));
         assert!(by("flight_hud") && !by("hud_square") && !by("compass_nose_up"));
         assert!(
             by("track_earlier_flights") && !by("track_rainbow") && !by("track_clear_on_restart") && by("track_in_air")

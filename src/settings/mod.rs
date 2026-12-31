@@ -20,7 +20,7 @@ mod tabs;
 use std::collections::HashMap;
 
 use eframe::egui;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::data::units::Units;
 use crate::net::bg::Pending;
@@ -42,6 +42,8 @@ pub struct Effects {
     pub betaflight_always: bool,
     pub measure_tool: bool,
     pub regions_button: bool,
+    pub speed_button: bool,
+    pub onboard_button: bool,
     pub console_tab: bool,
     pub ssh_tab: bool,
     pub base_layer: String,
@@ -79,6 +81,8 @@ impl Effects {
             betaflight_always: model::flag(cfg, "ui", "betaflight_always", false),
             measure_tool: model::flag(cfg, "ui", "measure_tool", true),
             regions_button: model::flag(cfg, "ui", "regions_button", false),
+            speed_button: model::flag(cfg, "ui", "speed_button", false),
+            onboard_button: model::flag(cfg, "ui", "onboard_button", true),
             console_tab: model::flag(cfg, "ui", "console_tab", true),
             ssh_tab: model::flag(cfg, "ui", "ssh_tab", true),
             base_layer: model::text(cfg, "map", "base_layer").to_string(),
@@ -195,6 +199,8 @@ pub struct SettingsPage {
     dem_progress: std::sync::Arc<std::sync::Mutex<String>>,
     logo: Option<Vec<u8>>,
     logo_load: Option<Pending<Option<Vec<u8>>>>,
+    /// The revision that did not come, so it is not asked for on every frame.
+    logo_missing: Option<u32>,
     logo_rev: u32,
     import_bundle: Option<Value>,
     notes: Vec<String>,
@@ -231,6 +237,7 @@ impl SettingsPage {
             dem_progress: Default::default(),
             logo: None,
             logo_load: None,
+            logo_missing: None,
             logo_rev: 0,
             import_bundle: None,
             notes: Vec::new(),
@@ -257,6 +264,24 @@ impl SettingsPage {
         self.cfg = config;
         self.sync_effects();
         true
+    }
+
+    /// A switch of the `ui` section pressed on the map, which already shows it:
+    /// kept here and saved like one pressed on this page, without applying
+    /// the other settings again (they would undo a map layer picked since).
+    pub fn set_from_map(&mut self, ctx: &egui::Context, key: &str, on: bool) {
+        let patch = model::patch("ui", key, json!(on));
+        let undo = model::merge(&mut self.cfg, &patch);
+        self.effects = Effects::of(&self.cfg);
+        self.effects.company_logo_rev = self.logo_rev;
+        self.post(ctx, patch, undo, true);
+    }
+
+    /// Hears whether a setting was saved while another page is open.
+    pub fn settle(&mut self, ctx: &egui::Context) {
+        if self.calls.iter().any(|c| matches!(c.tag, Tag::Config(..))) {
+            self.poll(ctx);
+        }
     }
 
     /// Opens on a pill by its id (the `--page settings:map` flag).
@@ -629,6 +654,9 @@ mod tests {
                 && !set.track.speed_colors
         );
         assert!(set.compass_nose_up);
+        assert!(!none.speed_button && none.onboard_button);
+        let rail = Effects::of(&serde_json::json!({"ui": {"speed_button": true, "onboard_button": false}}));
+        assert!(rail.speed_button && !rail.onboard_button);
         assert_eq!(set.topbar_hidden, vec!["Altitude", "Vertical speed"]);
     }
 
@@ -712,6 +740,24 @@ mod tests {
         }
         assert_eq!(page.cfg["ui"]["scale"], 1.0);
         assert_eq!(page.take_effects().map(|e| e.scale), Some(1.0));
+        assert_eq!(page.take_errors().len(), 1);
+    }
+
+    #[test]
+    fn a_switch_pressed_on_the_map_is_kept_and_taken_back_when_it_was_not_saved() {
+        let ctx = egui::Context::default();
+        let mut page = SettingsPage::new(Server::local(1), &json!({}));
+        page.set_from_map(&ctx, "track_speed_colors", false);
+        assert_eq!(page.cfg["ui"]["track_speed_colors"], false);
+        assert!(page.take_effects().is_none(), "the map shows it already");
+        for _ in 0..100 {
+            page.settle(&ctx);
+            if page.calls.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(page.take_effects().map(|e| e.track.speed_colors), Some(true));
         assert_eq!(page.take_errors().len(), 1);
     }
 

@@ -22,6 +22,8 @@ pub struct Series {
     pub y: Vec<f64>,
     pub markers: bool,
     pub step: bool,
+    /// A track's speed over ground at each point, m/s, NaN where unknown; empty without any.
+    pub speed: Vec<f64>,
 }
 
 /// One plot of a review.
@@ -87,6 +89,7 @@ impl Plot {
                                 .get("shape")
                                 .and_then(Value::as_str)
                                 .is_some_and(|s| s.starts_with("hv")),
+                            speed: floats(s.get("speed")),
                         })
                         .collect()
                 })

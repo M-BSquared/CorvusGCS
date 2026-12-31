@@ -2,7 +2,7 @@
 //! `renderReview` of `python/src/js/analysis.js`): the backend reads one log into a
 //! summary, the flight modes, findings, plots and the aircraft's own
 //! messages, and this draws them in that order. The ground track has the web's
-//! Chart / Satellite switch (`trackmap.rs`).
+//! Chart / Satellite switch, and the path by speed (`trackmap.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -21,6 +21,7 @@ use super::trackmap::{self, Imagery, TrackMap};
 use super::tracks;
 use super::{lists, model, AnalysisPage, View};
 use crate::data::units::Units;
+use crate::map::speed;
 use crate::net::bg::Pending;
 use crate::net::http::{self, Server};
 use crate::ui::card::{self, Look};
@@ -51,7 +52,7 @@ pub struct ReviewData {
 /// review.
 #[derive(Default)]
 pub struct PlotView {
-    satellite: bool,
+    shown: tracks::View,
     map: Option<TrackMap>,
 }
 
@@ -1261,7 +1262,7 @@ fn finding_row(ui: &mut egui::Ui, f: &mut Form, fnd: &Value, open: bool) -> bool
 }
 
 /// One plot in its card. A track with an origin also has the Chart /
-/// Satellite switch in the head (`appendPlot`, `trackMapView`), a time plot
+/// Satellite / Speed switch in the head (`appendPlot`, `trackMapView`), a time plot
 /// the button that sets a note. Returns whether that was pressed, and the
 /// moment chosen.
 #[allow(clippy::too_many_arguments)]
@@ -1285,8 +1286,9 @@ fn plot_card(
     let mappable = trackmap::mappable(&p);
     if mappable {
         let view = &mut data.views[i];
-        if let Some(on) = tracks::head(ui, &mut inner, &p.title, view.satellite, &format!("trackview{i}")) {
-            view.satellite = on;
+        let speed = Some(trackmap::knows_speed(&p));
+        if let Some(v) = tracks::head(ui, &mut inner, &p.title, view.shown, speed, &format!("trackview{i}")) {
+            view.shown = v;
         }
     } else {
         let (_, th) = form::head_title(ui, Pos2::new(inner.x, inner.y), &p.title);
@@ -1297,17 +1299,23 @@ fn plot_card(
     }
     let h = if p.equal { 460.0f32.min(vh * 0.7) } else { 268.0 };
     let rect = inner.rect(h);
-    let show_map = mappable && data.views[i].satellite;
+    let show_map = mappable && data.views[i].shown != tracks::View::Chart;
     if show_map {
         let view = &mut data.views[i];
         let map = view
             .map
             .get_or_insert_with(|| TrackMap::new(ui.ctx(), server, imagery.sources, imagery.layer, &p));
+        map.by_speed = view.shown == tracks::View::Speed;
         if ui.is_rect_visible(rect) {
-            map.show(ui, rect, i);
+            map.show(ui, rect, i, imagery.units);
         }
         inner.y += h;
-        tracks::key(ui, &mut inner, &map.key(), false);
+        if let Some(scale) = map.speed_scale() {
+            inner.skip(8.0);
+            inner.y += speed::key(ui, Pos2::new(inner.x, inner.y), scale, imagery.units);
+        } else {
+            tracks::key(ui, &mut inner, &map.key(), false);
+        }
     } else {
         if ui.is_rect_visible(rect) {
             let bands = if p.is_time() { data.bands.clone() } else { Vec::new() };

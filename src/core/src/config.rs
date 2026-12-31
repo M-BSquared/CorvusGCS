@@ -494,6 +494,8 @@ const UI_BOOLS: &[&str] = &[
     "topbar_show_rangefinder",
     "measure_tool",
     "regions_button",
+    "speed_button",
+    "onboard_button",
     "console_tab",
     "ssh_tab",
     "plugin_tabs",

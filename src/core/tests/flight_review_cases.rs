@@ -4,7 +4,7 @@
 mod logs_util;
 
 use corvus_core::logs::flight_review::{clear_cache, review_bytes, SENSITIVITIES};
-use logs_util::{data_path, diff};
+use logs_util::{data_path, diff, without_track_speeds};
 use serde_json::{json, Value};
 
 const TOLERANCE: f64 = 1e-9;
@@ -23,7 +23,7 @@ fn check_dir(dir: &std::path::Path) {
             let got = review_bytes(&blob, &format!("{name}.ulg"), sens).unwrap_or_else(|e| panic!("{name}: {e:?}"));
             let want = &expected[sens];
             let got: Value = if sens == "normal" {
-                (*got).clone()
+                without_track_speeds((*got).clone())
             } else {
                 json!({"summary": got["summary"], "findings": got["findings"]})
             };
@@ -51,6 +51,39 @@ fn every_stored_flight_reviews_as_python_reviews_it() {
 fn every_flight_of_the_kit_reviews_as_python_reviews_it() {
     let dir = std::env::var("CORVUS_LOGS_FLIGHTS").expect("CORVUS_LOGS_FLIGHTS");
     check_dir(std::path::Path::new(&dir));
+}
+
+#[test]
+fn the_estimated_track_says_how_fast_each_point_was_flown() {
+    clear_cache();
+    let blob = std::fs::read(data_path("logs/clean_quad.ulg")).unwrap();
+    let review = review_bytes(&blob, "a.ulg", "normal").unwrap();
+    let plots = review["plots"].as_array().unwrap();
+    let of = |id: &str| {
+        plots.iter().find(|p| p["id"] == id).unwrap()["series"]
+            .as_array()
+            .unwrap()
+    };
+    let named = |id: &str, name: &str| of(id).iter().find(|s| s["name"] == name).unwrap();
+    let track = named("track", "Estimated");
+    let speeds = track["speed"].as_array().unwrap();
+    assert_eq!(speeds.len(), track["x"].as_array().unwrap().len());
+    let top = |v: &Value| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_f64)
+            .fold(0.0, f64::max)
+    };
+    let (flown, plotted) = (top(&track["speed"]), top(&named("velocity", "Ground speed")["y"]));
+    assert!(
+        flown > 0.0 && (flown - plotted).abs() < 0.2,
+        "{flown} against {plotted}"
+    );
+    assert!(of("track")
+        .iter()
+        .filter(|s| s["name"] == "Setpoint")
+        .all(|s| s.get("speed").is_none()));
 }
 
 #[test]

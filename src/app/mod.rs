@@ -49,6 +49,8 @@ struct App {
     mcp: crate::mcp::Mcp,
     /// The config, asked for again after an AI client changed a setting.
     config_again: Option<crate::net::bg::Pending<Result<Value, String>>>,
+    /// The map sources, asked for again after Settings changed them.
+    sources_again: Option<crate::net::bg::Pending<Result<Value, String>>>,
     drawings: crate::mcp::drawings::Drawings,
     update: crate::update::Update,
     updates_on: bool,
@@ -168,6 +170,8 @@ impl App {
         self.setup.betaflight_always = e.betaflight_always;
         self.rail.measure = e.measure_tool;
         self.rail.regions_button = e.regions_button;
+        self.rail.speed_button = e.speed_button;
+        self.rail.onboard_button = e.onboard_button;
         self.panel.console_tab = e.console_tab;
         self.panel.ssh_tab = e.ssh_tab;
         self.control.set_config(e.controls);
@@ -304,11 +308,19 @@ impl App {
                 }
             }
         }
+        self.settings.settle(ctx);
         if let Some(e) = self.settings.take_effects() {
             self.apply_effects(ctx, e);
         }
         if self.settings.take_sources_dirty() {
-            if let Ok(sources) = http::get_json(&self.server, "/api/tiles/sources") {
+            let server = self.server.clone();
+            self.sources_again = Some(crate::net::bg::Pending::spawn(ctx, move || {
+                http::get_json(&server, "/api/tiles/sources")
+            }));
+        }
+        if let Some(answer) = self.sources_again.as_ref().and_then(|p| p.take()) {
+            self.sources_again = None;
+            if let Ok(sources) = answer {
                 self.map.set_sources(sources);
             }
         }
@@ -728,7 +740,12 @@ impl App {
                     let t = ui.input(|i| i.time);
                     self.rail.cameras.poll(ui.ctx(), &self.server, t);
                     self.rail.open_cameras = self.setup.video_windows().ids();
+                    let coloured = self.map.look.speed_colors;
                     self.rail.show(&mut map_ui, main, &mut self.map, &state);
+                    let now_coloured = self.map.look.speed_colors;
+                    if now_coloured != coloured {
+                        self.settings.set_from_map(ui.ctx(), "track_speed_colors", now_coloured);
+                    }
                     for cmd in self.rail.cameras.take_cmds() {
                         self.apply_camera(ui.ctx(), cmd, now);
                     }
@@ -772,6 +789,7 @@ impl App {
                     let imagery = crate::analysis::trackmap::Imagery {
                         layer: &self.map.source,
                         sources: self.map.sources(),
+                        units: &self.units,
                     };
                     self.analysis.show(ui, main, &state, &self.units, &imagery);
                 } else if self.page == Page::Logs {
@@ -971,14 +989,9 @@ const WHEEL_GAIN: f32 = 0.5;
 
 const PLUGINS_COMING: &str = "The chosen plugins are being downloaded. Progress is under Settings, Plugins.";
 
-impl eframe::App for App {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        egui::Rgba::TRANSPARENT.to_array()
-    }
-
-    /// `CORVUS_GUI_HOVER=x,y` holds the pointer there, so a hover card or a
-    /// hint can be looked at without a hand on the mouse.
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+impl App {
+    /// What `raw_input_hook` does, apart so a panic in it can be caught.
+    fn before_frame(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         for event in &mut raw_input.events {
             if let egui::Event::MouseWheel { delta, modifiers, .. } = event {
                 if !(modifiers.ctrl || modifiers.command) {
@@ -1099,6 +1112,18 @@ impl eframe::App for App {
             }
         }
     }
+}
+
+impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::TRANSPARENT.to_array()
+    }
+
+    /// `CORVUS_GUI_HOVER=x,y` holds the pointer there, so a hover card or a
+    /// hint can be looked at without a hand on the mouse.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let _ = crate::crash::guarded(|| self.before_frame(ctx, raw_input));
+    }
 
     /// A minimised or covered window draws no frame, so `draw` does not run;
     /// the gamepad has to go on flying.
@@ -1106,9 +1131,11 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().visible()) != Some(false) {
             return;
         }
-        let state: Value = self.telemetry.state();
-        let caps = self.caps.get(ctx, &self.server, &state).clone();
-        self.control.update_hidden(ctx, &state, &caps, now_ms());
+        let _ = crate::crash::guarded(|| {
+            let state: Value = self.telemetry.state();
+            let caps = self.caps.get(ctx, &self.server, &state).clone();
+            self.control.update_hidden(ctx, &state, &caps, now_ms());
+        });
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1125,19 +1152,22 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        // Each step on its own: whatever one of them does, the next runs and the backend is stopped.
+        use crate::crash::guarded;
         if let Some(gl) = gl {
-            crate::ui::frost::destroy(gl);
-            crate::map3d::gpu::destroy(gl);
+            let _ = guarded(|| crate::ui::frost::destroy(gl));
+            let _ = guarded(|| crate::map3d::gpu::destroy(gl));
         }
-        self.telemetry.stop();
-        self.plugins.shut_down(&egui::Context::default(), &Value::Null);
-        self.fleet.shut_down();
-        self.control.shut_down();
-        self.mcp.shut_down();
-        self.drawings.shut_down();
-        self.media.shut_down();
-        self.panel.shut_down();
-        self.map.shut_down();
+        let _ = guarded(|| self.telemetry.stop());
+        let _ = guarded(|| self.plugins.shut_down(&egui::Context::default(), &Value::Null));
+        let _ = guarded(|| self.fleet.shut_down());
+        let _ = guarded(|| self.control.shut_down());
+        let _ = guarded(|| self.mcp.shut_down());
+        let _ = guarded(|| self.drawings.shut_down());
+        let _ = guarded(|| self.media.shut_down());
+        let _ = guarded(|| self.panel.shut_down());
+        let _ = guarded(|| self.map.shut_down());
+        corvus_api::net::reap::finish(std::time::Duration::from_secs(4));
         // Last, so nothing above asks a backend that is gone. Here and not only
         // in `main`: Quit from the macOS menu never gets back there.
         crate::net::backend::stop_own();
@@ -1200,6 +1230,8 @@ pub fn run(
     let betaflight_always = ui_flag("betaflight_always", false);
     let measure = ui_flag("measure_tool", true);
     let regions_button = ui_flag("regions_button", false);
+    let speed_button = ui_flag("speed_button", false);
+    let onboard_button = ui_flag("onboard_button", true);
     // The interface size (Settings > Interface), as --ui-scale zooms the page.
     let scale = config
         .get("ui")
@@ -1274,6 +1306,8 @@ pub fn run(
             let mut rail = MapRail::default();
             rail.measure = measure;
             rail.regions_button = regions_button;
+            rail.speed_button = speed_button;
+            rail.onboard_button = onboard_button;
             let logo = logo_source();
             Ok(Box::new(App {
                 server: server.clone(),
@@ -1284,6 +1318,7 @@ pub fn run(
                 caps: Default::default(),
                 mcp: crate::mcp::Mcp::start(server.clone(), &ctx),
                 config_again: None,
+                sources_again: None,
                 drawings: crate::mcp::drawings::Drawings::start(server.clone(), &ctx),
                 update: crate::update::Update::new(),
                 topbar_hidden: settings::Effects::of(&config).topbar_hidden,

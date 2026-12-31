@@ -300,6 +300,7 @@ impl Map {
                 track_color: color,
                 past_colors: Vec::new(),
                 in_air: false,
+                by_speed: None,
                 track_width: 1.0,
                 allow_pan: false,
                 pose,

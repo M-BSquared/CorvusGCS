@@ -60,14 +60,14 @@ impl Scale {
 }
 
 /// The drawn line: each point on screen and its speed.
-pub struct Line {
+pub struct Line<'a> {
     pub pts: Vec<Pos2>,
-    pub flight: Vec<Point>,
+    pub flight: &'a [Point],
     pub scale: Scale,
 }
 
 /// Paints the line: a dark casing, then the colours of its speed.
-pub fn paint(painter: &egui::Painter, line: &Line) {
+pub fn paint(painter: &egui::Painter, line: &Line<'_>) {
     let pts = &line.pts;
     if pts.len() < 2 {
         return;
@@ -76,28 +76,11 @@ pub fn paint(painter: &egui::Painter, line: &Line) {
         pts.clone(),
         Stroke::new(6.0, Color32::from_black_alpha(150)),
     ));
-    let bucket = |i: usize| -> usize {
-        let a = line.flight.get(i).and_then(|p| p.speed);
-        let b = line.flight.get(i + 1).and_then(|p| p.speed);
-        let s = match (a, b) {
-            (Some(a), Some(b)) => (a + b) / 2.0,
-            (Some(s), None) | (None, Some(s)) => s,
-            (None, None) => line.scale.lo,
-        };
-        ((line.scale.at(s) * BUCKETS as f32) as usize).min(BUCKETS - 1)
-    };
-    let mut run = vec![pts[0]];
-    let mut current = bucket(0);
-    for i in 0..pts.len() - 1 {
-        let b = bucket(i);
-        if b != current && run.len() >= 2 {
-            let last = run[run.len() - 1];
-            emit(painter, std::mem::replace(&mut run, vec![last]), current);
+    for (tone, run) in runs(line.flight, line.scale) {
+        if let Some(run) = pts.get(run) {
+            painter.add(Shape::line(run.to_vec(), Stroke::new(3.2, tone)));
         }
-        current = b;
-        run.push(pts[i + 1]);
     }
-    emit(painter, run, current);
     let ends = [(pts[0], 0), (pts[pts.len() - 1], pts.len() - 1)];
     for (p, i) in ends {
         let s = line.flight.get(i).and_then(|p| p.speed).unwrap_or(line.scale.lo);
@@ -105,15 +88,34 @@ pub fn paint(painter: &egui::Painter, line: &Line) {
     }
 }
 
-fn emit(painter: &egui::Painter, run: Vec<Pos2>, bucket: usize) {
-    let t = (bucket as f32 + 0.5) / BUCKETS as f32;
-    painter.add(Shape::line(run, Stroke::new(3.2, color(t))));
+/// The flight cut where its colour changes: each stretch's colour and its
+/// points. The last point of one stretch is the first of the next.
+pub fn runs(flight: &[Point], scale: Scale) -> Vec<(Color32, std::ops::Range<usize>)> {
+    let bucket = |i: usize| -> usize {
+        let s = match (flight[i].speed, flight[i + 1].speed) {
+            (Some(a), Some(b)) => (a + b) / 2.0,
+            (Some(s), None) | (None, Some(s)) => s,
+            (None, None) => scale.lo,
+        };
+        ((scale.at(s) * BUCKETS as f32) as usize).min(BUCKETS - 1)
+    };
+    let tone = |b: usize| color((b as f32 + 0.5) / BUCKETS as f32);
+    let mut out = Vec::new();
+    let mut start = 0;
+    let segments = flight.len().saturating_sub(1);
+    for i in 0..segments {
+        if i + 1 == segments || bucket(i + 1) != bucket(i) {
+            out.push((tone(bucket(i)), start..i + 2));
+            start = i + 1;
+        }
+    }
+    out
 }
 
 /// The place on the line nearest to `q`, within reach of the pointer: where
 /// it is on screen and the point flown there, its speed and height
 /// interpolated along the segment.
-pub fn nearest(line: &Line, q: Pos2) -> Option<(Pos2, Point)> {
+pub fn nearest(line: &Line<'_>, q: Pos2) -> Option<(Pos2, Point)> {
     let mut best: Option<(f32, Pos2, Point)> = None;
     for (i, w) in line.pts.windows(2).enumerate() {
         let (a, b) = (w[0], w[1]);
@@ -147,6 +149,41 @@ pub fn nearest(line: &Line, q: Pos2) -> Option<(Pos2, Point)> {
         best = Some((d, on, p));
     }
     best.and_then(|(_, on, p)| p.speed.map(|_| (on, p)))
+}
+
+/// The colours from slowest to fastest, left to right.
+fn paint_bar(painter: &egui::Painter, bar: egui::Rect) {
+    const STEPS: usize = 24;
+    for i in 0..STEPS {
+        let a = i as f32 / STEPS as f32;
+        let b = (i + 1) as f32 / STEPS as f32;
+        let r = egui::Rect::from_min_max(
+            Pos2::new(bar.left() + a * bar.width(), bar.top()),
+            Pos2::new(bar.left() + b * bar.width(), bar.bottom()),
+        );
+        painter.rect_filled(r, 0, color((a + b) / 2.0));
+    }
+}
+
+/// The key of a line in the colours of its speed: the slowest, the colours
+/// and the fastest, and what they are. Returns its height.
+pub fn key(ui: &egui::Ui, at: Pos2, scale: Scale, units: &Units) -> f32 {
+    let ink = style::text_2();
+    let text = |t: &str| style::galley(ui, t, 11.0, style::Weight::W400, ink, 0.0);
+    let title = text("Speed over ground");
+    let lo = text(&units.format_speed(scale.lo, 1, false, true));
+    let hi = text(&units.format_speed(scale.hi, 1, false, false));
+    let h = title.size().y;
+    let mut x = at.x + title.size().x + 12.0;
+    let painter = ui.painter();
+    painter.galley(at, title, ink);
+    let lo_w = lo.size().x;
+    painter.galley(Pos2::new(x, at.y), lo, ink);
+    x += lo_w + 6.0;
+    let bar = egui::Rect::from_min_size(Pos2::new(x, at.y + (h - 6.0) / 2.0), Vec2::new(140.0, 6.0));
+    paint_bar(painter, bar);
+    painter.galley(Pos2::new(bar.right() + 6.0, at.y), hi, ink);
+    h
 }
 
 /// The readout beside the pointer: the speed flown there, the height, and
@@ -226,16 +263,7 @@ pub fn paint_readout(painter: &egui::Painter, at: Pos2, p: &Point, scale: Scale,
         Pos2::new(x + lw + 6.0, y + (row - BAR_H) / 2.0),
         Vec2::new(BAR_W, BAR_H),
     );
-    let steps = 24;
-    for i in 0..steps {
-        let a = i as f32 / steps as f32;
-        let b = (i + 1) as f32 / steps as f32;
-        let r = egui::Rect::from_min_max(
-            Pos2::new(bar.left() + a * BAR_W, bar.top()),
-            Pos2::new(bar.left() + b * BAR_W, bar.bottom()),
-        );
-        painter.rect_filled(r, 0, color((a + b) / 2.0));
-    }
+    paint_bar(painter, bar);
     let tick = bar.left() + scale.at(speed) * BAR_W;
     painter.line_segment(
         [Pos2::new(tick, bar.top() - 2.5), Pos2::new(tick, bar.bottom() + 2.5)],
@@ -285,12 +313,23 @@ mod tests {
     }
 
     #[test]
+    fn a_line_is_cut_where_its_colour_changes_and_nowhere_open() {
+        let speeds = [1.0, 1.0, 1.0, 9.0, 9.0, 1.0];
+        let flight: Vec<Point> = speeds.iter().enumerate().map(|(i, s)| p(i as f64, Some(*s))).collect();
+        let runs = runs(&flight, Scale::of(&flight).expect("speeds"));
+        let ranges: Vec<_> = runs.iter().map(|r| r.1.clone()).collect();
+        assert_eq!(ranges, [0..3, 2..4, 3..5, 4..6]);
+        assert_eq!(runs[1].0, runs[3].0);
+        assert!(super::runs(&flight[..1], Scale { lo: 0.0, hi: 1.0 }).is_empty());
+    }
+
+    #[test]
     fn pointing_at_the_line_reads_the_speed_between_its_points() {
         let flight = vec![p(0.0, Some(4.0)), p(1.0, Some(12.0))];
         let line = Line {
             pts: vec![Pos2::new(0.0, 0.0), Pos2::new(100.0, 0.0)],
             scale: Scale::of(&flight).expect("speeds"),
-            flight,
+            flight: &flight,
         };
         let (on, hit) = nearest(&line, Pos2::new(25.0, 6.0)).expect("near the line");
         assert_eq!(on, Pos2::new(25.0, 0.0));

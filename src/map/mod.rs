@@ -130,7 +130,7 @@ impl Default for TrackLook {
 
 /// The one flight drawn in the colours of its speed.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum SpeedFlight {
+pub enum SpeedFlight {
     /// The flight in progress until the next arm.
     Current,
     /// The latest earlier flight, by its index.
@@ -148,6 +148,17 @@ fn speed_flight(on: bool, current: usize, past: usize) -> Option<SpeedFlight> {
     } else {
         past.checked_sub(1).map(SpeedFlight::Past)
     }
+}
+
+/// That flight, its points and their scale; none where no speed is known.
+fn coloured_flight(on: bool, track: &Track) -> Option<(SpeedFlight, &[Point], crate::map::speed::Scale)> {
+    let which = speed_flight(on, track.current.len(), track.past.len())?;
+    let flight = match which {
+        SpeedFlight::Current => &track.current,
+        SpeedFlight::Past(i) => track.past.get(i)?,
+    };
+    let scale = crate::map::speed::Scale::of(flight)?;
+    Some((which, flight, scale))
 }
 
 /// The colour of each earlier flight, oldest first (`pastColors`): the same
@@ -516,6 +527,9 @@ impl Map {
         let past_colors = past_colors(&self.look, flown_hex.as_deref().unwrap_or(""), self.track.past.len());
         let vehicle_color = self.others.flown_color.unwrap_or_else(style::vehicle);
         let flat = self.leaving && t.is_flat();
+        let landed = state.get("armed").and_then(Value::as_bool) != Some(true);
+        let by_speed = self.look.speed_colors && landed && !self.planner;
+        let by_speed = coloured_flight(by_speed, &self.track).map(|(which, _, scale)| (which, scale));
         let input = t.show(
             ui,
             rect,
@@ -530,6 +544,7 @@ impl Map {
                 track_color,
                 past_colors,
                 in_air: self.look.in_air,
+                by_speed,
                 track_width: self.look.width,
                 allow_pan: !self.plugins.suppress_map_pan(),
                 pose,
@@ -626,6 +641,12 @@ impl Map {
                     crate::map::flown::paint(&painter, &at, f);
                 }
                 self.tools.paint(&painter, &at, vehicle);
+            }
+            let hover = input.hover.filter(|_| input.over && !self.measure.active);
+            if let Some((q, (which, scale))) = hover.zip(by_speed) {
+                if let Some((at, p)) = t.speed_at(rect, q, which, scale, self.look.in_air) {
+                    crate::map::speed::paint_readout(&painter, at, &p, scale, &units);
+                }
             }
         }
         if std::env::var_os("CORVUS_GUI_3D_PANEL").is_some() {
@@ -1376,16 +1397,11 @@ impl Plugin for Layers<'_, '_> {
         // arm, else the latest earlier one) in the colours of its speed.
         let last_past = self.track.past.len().checked_sub(1);
         let by_speed = flown && self.look.speed_colors && self.landed;
-        let speed_flight = match speed_flight(by_speed, self.track.current.len(), self.track.past.len()) {
-            Some(SpeedFlight::Current) => Some(&self.track.current),
-            Some(SpeedFlight::Past(i)) => self.track.past.get(i),
-            None => None,
-        };
-        let speed_line = speed_flight.and_then(|f| {
-            let scale = crate::map::speed::Scale::of(f)?;
-            let flight = track::smooth(f);
-            let pts = flight.iter().map(|p| screen(projector, rect, p)).collect();
-            Some(crate::map::speed::Line { pts, flight, scale })
+        let speed_flight = coloured_flight(by_speed, self.track).map(|(_, f, scale)| (track::smooth(f), scale));
+        let speed_line = speed_flight.as_ref().map(|(flight, scale)| crate::map::speed::Line {
+            pts: flight.iter().map(|p| screen(projector, rect, p)).collect(),
+            flight,
+            scale: *scale,
         });
         let past_is_speed = speed_line.is_some() && self.track.current.len() < 2;
         for (i, (flight, color)) in self.track.past.iter().zip(&past).enumerate().filter(|_| flown) {

@@ -107,6 +107,8 @@ pub struct Layers3d<'a> {
     pub past_colors: Vec<Color32>,
     /// A line at the height flown, above the track on the ground.
     pub in_air: bool,
+    /// The flight in the colours of its speed, and their scale.
+    pub by_speed: Option<(crate::map::SpeedFlight, crate::map::speed::Scale)>,
     /// How wide the flown track is drawn, 1 the normal width.
     pub track_width: f64,
     /// False while a marker drag owns the primary pointer so the camera does not pan underneath it.
@@ -2134,7 +2136,11 @@ impl Map3d {
                 layers.track_color,
                 false,
             )));
+        let by_speed = layers.by_speed.map(|(which, scale)| (trail_key(which), scale));
         for (key, raw, color, past) in flights {
+            let scale = by_speed.filter(|(k, _)| *k == key).map(|(_, s)| s);
+            // By speed the last flight is the one to look at, not a quieter earlier one.
+            let past = past && scale.is_none();
             let mut trail = self.trails.remove(&key).unwrap_or_default();
             trail.follow(raw, generation);
             trail.lay(&|lng, lat| self.ground_at(lng, lat), until);
@@ -2151,23 +2157,37 @@ impl Map3d {
                     })
                     .collect();
                 let strokes = trail_strokes(past, air, layers.in_air, rgb(color));
-                for (width, color, alpha) in strokes {
+                let coloured = scale.filter(|_| air || !layers.in_air).map(|scale| {
+                    let flight: Vec<_> = trail.laid().map(|(p, _)| *p).collect();
+                    speed_runs(&flight, &local, scale)
+                });
+                let mut meshes = Vec::new();
+                for (i, (width, color, alpha)) in strokes.into_iter().enumerate() {
                     let width = width * layers.track_width;
-                    if let Some((verts, indices)) = ribbon::build(&local, width, &self.cam, self.cam.ground) {
-                        items.push(gpu::Item {
-                            mesh: Arc::new(gpu::MeshData::new(verts, indices)),
-                            origin: centre,
-                            texture: None,
-                            uv: [0.0, 0.0, 1.0, 1.0],
-                            fallback: None,
-                            previous: None,
-                            flat: false,
-                            color,
-                            alpha,
-                            transient: true,
-                            volume: false,
-                        });
+                    match coloured.as_ref().filter(|_| i == 1) {
+                        Some(tones) => meshes.extend(tones.iter().filter_map(|(tone, runs)| {
+                            let mesh = overlays::ribbons(runs, width, &self.cam, self.cam.ground)?;
+                            Some((mesh, rgb(*tone), alpha))
+                        })),
+                        None => meshes.extend(
+                            ribbon::build(&local, width, &self.cam, self.cam.ground).map(|mesh| (mesh, color, alpha)),
+                        ),
                     }
+                }
+                for ((verts, indices), color, alpha) in meshes {
+                    items.push(gpu::Item {
+                        mesh: Arc::new(gpu::MeshData::new(verts, indices)),
+                        origin: centre,
+                        texture: None,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        fallback: None,
+                        previous: None,
+                        flat: false,
+                        color,
+                        alpha,
+                        transient: true,
+                        volume: false,
+                    });
                 }
             }
             self.trails.insert(key, trail);
@@ -2175,6 +2195,50 @@ impl Map3d {
         let frame = self.frame;
         self.trails.retain(|_, t| t.used + 2 >= frame);
         items
+    }
+
+    /// The place on the flight coloured by speed nearest to the pointer `q`,
+    /// where it is on screen and what was flown there; none behind a hill.
+    pub fn speed_at(
+        &self,
+        rect: Rect,
+        q: Pos2,
+        which: crate::map::SpeedFlight,
+        scale: crate::map::speed::Scale,
+        in_air: bool,
+    ) -> Option<(Pos2, crate::data::track::Point)> {
+        use crate::map::speed::{nearest, Line};
+        let up = |p: &crate::data::track::Point| if in_air { p.alt.unwrap_or(0.0) } else { 0.0 };
+        let trail = self.trails.get(&trail_key(which))?;
+        let (mut pts, mut flight) = (Vec::new(), Vec::new());
+        let mut best: Option<(Pos2, crate::data::track::Point)> = None;
+        let mut look = |pts: &mut Vec<Pos2>, flight: &mut Vec<_>| {
+            let line = Line {
+                pts: std::mem::take(pts),
+                flight,
+                scale,
+            };
+            if let Some(hit) = nearest(&line, q) {
+                if best.is_none_or(|b| hit.0.distance(q) < b.0.distance(q)) {
+                    best = Some(hit);
+                }
+            }
+            flight.clear();
+        };
+        // A stretch behind the camera cuts the line in two.
+        for (p, ground) in trail.laid() {
+            match self.screen_of(rect.min, self.cam.local_of(p.lng, p.lat, ground + up(p))) {
+                Some(at) => {
+                    pts.push(at);
+                    flight.push(*p);
+                }
+                None => look(&mut pts, &mut flight),
+            }
+        }
+        look(&mut pts, &mut flight);
+        let (at, p) = best?;
+        let ground = self.ground_at(p.lng, p.lat);
+        (!self.hidden(self.cam.local_of(p.lng, p.lat, ground + up(&p)))).then_some((at, p))
     }
 
     /// The highest thing at a place, above sea level: the ground (with
@@ -2389,6 +2453,34 @@ fn waiting(ui: &egui::Ui, rect: Rect) {
     let pill = Rect::from_center_size(rect.center(), g.size() + Vec2::new(32.0, 18.0));
     crate::ui::style::glass_panel(&painter, "fly-waiting", pill, egui::CornerRadius::same(255), 0.5);
     painter.galley(pill.center() - g.size() / 2.0, g, crate::ui::style::text_2());
+}
+
+/// Which trail holds a flight: an earlier one its index, the one in progress the last key.
+fn trail_key(which: crate::map::SpeedFlight) -> usize {
+    match which {
+        crate::map::SpeedFlight::Current => usize::MAX,
+        crate::map::SpeedFlight::Past(i) => i,
+    }
+}
+
+/// The stretches of a flight by their colour, one entry a colour: `local` is
+/// where each point of `flight` is drawn.
+fn speed_runs(
+    flight: &[crate::data::track::Point],
+    local: &[V3],
+    scale: crate::map::speed::Scale,
+) -> Vec<(Color32, Vec<Vec<V3>>)> {
+    let mut tones: Vec<(Color32, Vec<Vec<V3>>)> = Vec::new();
+    for (tone, range) in crate::map::speed::runs(flight, scale) {
+        let Some(run) = local.get(range).map(<[V3]>::to_vec) else {
+            continue;
+        };
+        match tones.iter_mut().find(|(t, _)| *t == tone) {
+            Some((_, runs)) => runs.push(run),
+            None => tones.push((tone, vec![run])),
+        }
+    }
+    tones
 }
 
 /// Whether the ground, as `ground` gives its height above sea level at a
@@ -2751,6 +2843,25 @@ mod tests {
                 assert!(line[1].0 >= 3.0, "{} px is too thin to see", line[1].0);
             }
         }
+    }
+
+    #[test]
+    fn a_flight_by_speed_is_one_mesh_a_colour_however_often_it_changes() {
+        use crate::data::track::Point;
+        let flight: Vec<Point> = (0..400)
+            .map(|i| Point {
+                lng: 11.6 + f64::from(i) * 1e-4,
+                lat: 48.0,
+                alt: Some(20.0),
+                speed: Some(f64::from(i % 20)),
+            })
+            .collect();
+        let local: Vec<V3> = (0..400).map(|i| [f64::from(i), 0.0, 20.0]).collect();
+        let scale = crate::map::speed::Scale::of(&flight).expect("speeds");
+        let tones = speed_runs(&flight, &local, scale);
+        assert!(tones.len() <= 32, "{} meshes", tones.len());
+        let segments: usize = tones.iter().flat_map(|(_, r)| r).map(|r| r.len() - 1).sum();
+        assert_eq!(segments, 399, "no stretch is left out");
     }
 
     #[test]

@@ -1315,6 +1315,21 @@ fn degrees(value: f64) -> Option<f64> {
 struct Path {
     xs: Vec<f64>,
     ys: Vec<f64>,
+    /// The speed over ground at each point, m/s.
+    speeds: Vec<Option<f64>>,
+}
+
+/// Gives a track the speed over ground flown at each of its points, m/s and
+/// null where it is not known; a track without any speed goes without.
+pub(crate) fn with_speeds(mut series: Value, speeds: &[Option<f64>]) -> Value {
+    let known = |v: &Option<f64>| v.filter(|v| v.is_finite() && *v >= 0.0);
+    if speeds.iter().any(|v| known(v).is_some()) {
+        let list = speeds
+            .iter()
+            .map(|v| known(v).map_or(Value::Null, |v| num(round_to(v, 2))));
+        series["speed"] = list.collect();
+    }
+    series
 }
 
 impl<'a> Ctx<'a> {
@@ -1354,14 +1369,16 @@ impl<'a> Ctx<'a> {
             return None;
         }
         let (north, east) = (north?, east?);
+        let speed = self.col(topic, "vx", 0).zip(self.col(topic, "vy", 0));
         let step = 1.max(span / MAX_POINTS);
-        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        let (mut xs, mut ys, mut speeds) = (Vec::new(), Vec::new(), Vec::new());
         let mut index = 0;
         while index < span {
             if let (Some(x), Some(y)) = (east.f64_at(index), north.f64_at(index)) {
                 if !(x).is_nan() && !(y).is_nan() {
                     xs.push(round_to(x, 2));
                     ys.push(round_to(y, 2));
+                    speeds.push(speed.and_then(|(n, e)| Some(n.f64_at(index)?.hypot(e.f64_at(index)?))));
                 }
             }
             index += step;
@@ -1369,7 +1386,7 @@ impl<'a> Ctx<'a> {
         if xs.len() < 2 {
             return None;
         }
-        Some(Path { xs, ys })
+        Some(Path { xs, ys, speeds })
     }
 
     fn gps_path(&self, projection: &Projection) -> Option<Path> {
@@ -1408,7 +1425,11 @@ impl<'a> Ctx<'a> {
         if xs.len() < 2 {
             return None;
         }
-        Some(Path { xs, ys })
+        Some(Path {
+            xs,
+            ys,
+            speeds: Vec::new(),
+        })
     }
 
     fn waypoints(&self, projection: Option<&Projection>) -> Option<Value> {
@@ -1479,16 +1500,24 @@ impl<'a> Ctx<'a> {
         }
         let projection = self.local_origin();
         let path_value = |name: &str, p: Path| {
-            json!({"name": name, "x": p.xs.iter().map(|v| num(*v)).collect::<Vec<_>>(),
-                   "y": p.ys.iter().map(|v| num(*v)).collect::<Vec<_>>()})
+            let line = json!({"name": name, "x": p.xs.iter().map(|v| num(*v)).collect::<Vec<_>>(),
+                   "y": p.ys.iter().map(|v| num(*v)).collect::<Vec<_>>()});
+            with_speeds(line, &p.speeds)
         };
         let series = vec![
             projection
                 .as_ref()
                 .and_then(|p| self.gps_path(p))
                 .map(|p| path_value("GPS (projected)", p)),
-            self.xy_path("vehicle_local_position_setpoint", "x", "y")
-                .map(|p| path_value("Setpoint", p)),
+            self.xy_path("vehicle_local_position_setpoint", "x", "y").map(|p| {
+                path_value(
+                    "Setpoint",
+                    Path {
+                        speeds: Vec::new(),
+                        ..p
+                    },
+                )
+            }),
             Some(path_value("Estimated", estimate)),
             self.waypoints(projection.as_ref()),
         ];
