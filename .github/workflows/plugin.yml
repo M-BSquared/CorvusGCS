@@ -11,7 +11,11 @@
 # the plugin's commit at plugins/<id>, tests it, and lets the published program
 # of that version load the module. Only then is it attached to the release
 # "plugin" of the plugin's repository, which is where Corvus GCS looks. The list
-# there keeps the versions older stations still need.
+# there keeps the versions older stations still need, and the text of the release shows
+# it as a table.
+#
+# Corvus GCS offers an update only for a higher version, so a module that changed under
+# a version that is published already would reach nobody: it is refused.
 #
 # The releases "abi-..." that 2026.11.93 reads are left as they are.
 # =============================================================================
@@ -117,6 +121,7 @@ jobs:
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.which.outputs.tag }}
         run: |
           set -euo pipefail
           tools() { cargo run -q --release --locked -p corvus_tools --bin corvus-build -- "$@"; }
@@ -126,12 +131,27 @@ jobs:
           mkdir -p build/published
           keep=()
           if gh release view "$release" --repo "$repo" >/dev/null 2>&1; then
-            if gh release download "$release" --repo "$repo" --pattern plugins-index.json --dir build/published; then
+            # A list that is there and does not arrive ends the job: published without it, the new
+            # one would drop every version an older station still needs.
+            assets="$(gh release view "$release" --repo "$repo" --json assets --jq '.assets[].name')"
+            if grep -Fxq plugins-index.json <<<"$assets"; then
+              gh release download "$release" --repo "$repo" --pattern plugins-index.json --dir build/published
               keep=(--keep build/published/plugins-index.json)
             fi
           else
             gh release create "$release" --repo "$repo" --target "$GITHUB_SHA" --title "Plugin" \
               --notes "Install it in Corvus GCS under Settings, Plugins."
+          fi
+          # Here and not in corvus-build: that one is of the version checked out above.
+          if [ "${#keep[@]}" -gt 0 ]; then
+            changed="$(jq -r --slurpfile new <(jq -s . dist/plugins/*.entry.json) '
+              .plugins[] as $old | $new[0][]
+              | select(.id == $old.id and .version == $old.version and .sha256 != $old.sha256)
+              | .version' build/published/plugins-index.json)"
+            if [ -n "$changed" ]; then
+              echo "::error::Version $changed is published already and this module is another one. Raise \"version\" in plugin.json."
+              exit 1
+            fi
           fi
           tools plugin-index --out dist/plugins "${keep[@]}"
           upload() {
@@ -145,7 +165,19 @@ jobs:
           # list that names the new ones is there.
           for f in dist/plugins/*.wasm; do upload "$f"; done
           upload dist/plugins/plugins-index.json
-          gh release edit "$release" --repo "$repo" --notes "Built from $GITHUB_SHA with Corvus GCS ${{ needs.which.outputs.tag }}. Install it in Corvus GCS under Settings, Plugins."
+          {
+            echo "Install it in Corvus GCS under Settings, Plugins. It takes the newest version that runs in yours."
+            echo
+            echo "| Plugin version | Runs in Corvus GCS |"
+            echo "| --- | --- |"
+            jq -r 'def nums: split(".") | map(tonumber? // 0);
+              .plugins | sort_by(.version | nums) | reverse[]
+              | "| [\(.version)](https://github.com/\(env.GITHUB_REPOSITORY)/releases/download/plugin/\(.file)) | \(.min_corvus) and newer |"' \
+              dist/plugins/plugins-index.json
+            echo
+            echo "Last built from $GITHUB_SHA with Corvus GCS $TAG."
+          } > build/notes.md
+          gh release edit "$release" --repo "$repo" --notes-file build/notes.md
           # What the list no longer names.
           named="$(jq -r '.plugins[].file' dist/plugins/plugins-index.json)"
           gh release view "$release" --repo "$repo" --json assets --jq '.assets[].name' | while read -r name; do
