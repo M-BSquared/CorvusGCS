@@ -263,6 +263,7 @@ fn fly(port: u16, me: &Shared) {
                     me.mission.lock().unwrap().clear();
                     Some(ack(0))
                 }
+                "COMMAND_INT" if me.autopilot == 12 => Some(done(number(&msg, "command"), 0)),
                 "COMMAND_INT" if me.major == 9 => {
                     // Frame GLOBAL is what it knows; a height above home is not.
                     Some(done(192, if number(&msg, "frame") == 0 { 0 } else { 3 }))
@@ -538,6 +539,36 @@ fn version_10_arms_returns_and_flies_to_a_point() {
     rig.until("the return", |r| r.is("mode", json!("RTL")));
     assert!(rig.bridge.arm(false), "{}", rig.why());
     rig.inav.heard_only_what_it_takes();
+}
+
+/// A link left on `fc=inav` with a PX4 plugged in: the heartbeat wins, and none
+/// of what INAV is refused is held against the PX4.
+#[test]
+fn a_px4_on_a_link_left_on_inav_is_a_px4() {
+    let mut rig = Rig::new(10, 3);
+    let link = rig.bridge.connection_string();
+    let port = link.split([':', '?']).nth(2).unwrap().parse().unwrap();
+    rig.inav.shared.stop.store(true, Ordering::SeqCst);
+    rig.inav = Inav::start(port, 10, 12);
+    rig.until("the PX4", |r| r.is("autopilot_stack", json!("px4")));
+    assert!(rig.is("autopilot", json!("PX4")));
+    let b = &rig.bridge;
+    for action in Action::ALL {
+        assert_eq!(b.refusal(action), None, "{action:?}");
+    }
+    assert!(b.set_home(48.1, 11.7), "{}", rig.why());
+    assert!(b.motor_test(1, 10.0, 1.0), "{}", rig.why());
+    assert!(b.manual_control(0.1, 0.0, 0.5, 0.0, 0), "{}", rig.why());
+    assert!(b.shell_command("ver all"), "{}", rig.why());
+    assert!(b.request_param_list(), "{}", rig.why());
+    rig.until("all of it on the wire", |r| {
+        let names = r.inav.names();
+        ["MANUAL_CONTROL", "SERIAL_CONTROL", "PARAM_REQUEST_LIST"]
+            .iter()
+            .all(|n| names.iter().any(|m| m == n))
+    });
+    let sent = |name: &str, command: i64| rig.inav.all(name).iter().any(|m| number(m, "command") == command);
+    assert!(sent("COMMAND_INT", 179) && sent("COMMAND_LONG", 310));
 }
 
 /// "Upload and fly" uploads nothing when the vehicle cannot be started, and

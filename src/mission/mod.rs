@@ -123,7 +123,7 @@ pub struct MissionPage {
     pattern_origin: Option<PatternGrab>,
     return_token: u32,
     was_connected: bool,
-    refusal_stack: Option<String>,
+    refusal_vehicle: Option<String>,
     had_ending: bool,
     fit_pending: bool,
     last_plan: Option<String>,
@@ -152,6 +152,17 @@ pub fn view_box(centre: (f64, f64), zoom: f64, size: (f32, f32)) -> [f64; 4] {
 /// `boxesOverlap`: two `[w, s, e, n]` boxes share some ground.
 pub fn boxes_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+}
+
+/// Which vehicle a list of refused items is for, "" while none is known. Its
+/// type belongs to it: on one stack a rover refuses the takeoff a copter needs.
+fn refusal_key(state: &Value, connected: bool) -> String {
+    let text = |k: &str| state.get(k).and_then(Value::as_str).unwrap_or("");
+    if !connected || text("autopilot_stack").is_empty() {
+        return String::new();
+    }
+    let vehicle = crate::data::capabilities::cache_key(state);
+    format!("{vehicle}|{}", text("vehicle_type"))
 }
 
 /// `lngLatPoint`: a telemetry `[lon, lat]`, or None for none or 0/0.
@@ -205,7 +216,7 @@ impl MissionPage {
             pattern_origin: None,
             return_token: 0,
             was_connected: false,
-            refusal_stack: None,
+            refusal_vehicle: None,
             had_ending: false,
             fit_pending: false,
             last_plan: None,
@@ -291,24 +302,18 @@ impl MissionPage {
             self.was_connected = connected;
             self.load_return(ctx);
         }
-        let kind_changed = self.plan.sync_drives(true);
-        let moved = self.plan.follow_vehicle_start(self.link.start, false);
-        let stack = if connected {
-            state
-                .get("autopilot_stack")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
-        } else {
-            String::new()
-        };
-        if self.refusal_stack.as_deref() != Some(stack.as_str()) {
-            self.refusal_stack = Some(stack.clone());
+        // Before the plan adapts: what the last vehicle refused must not decide
+        // whether this one gets its takeoff.
+        let vehicle = refusal_key(state, connected);
+        if self.refusal_vehicle.as_deref() != Some(vehicle.as_str()) {
+            self.refusal_vehicle = Some(vehicle.clone());
             self.plan.refusals.clear();
-            if !stack.is_empty() {
-                self.send(ctx, Job::Capabilities { stack });
+            if !vehicle.is_empty() {
+                self.send(ctx, Job::Capabilities { vehicle });
             }
         }
+        let kind_changed = self.plan.sync_drives(true);
+        let moved = self.plan.follow_vehicle_start(self.link.start, false);
         let progress = self.tracker.on_frame(&self.plan, state);
         if moved || adopted || kind_changed || progress {
             self.refresh();
@@ -473,8 +478,8 @@ impl MissionPage {
                         self.refresh();
                     }
                 }
-                (Job::Capabilities { stack }, Ok(caps)) => {
-                    if self.refusal_stack.as_deref() == Some(stack.as_str()) {
+                (Job::Capabilities { vehicle }, Ok(caps)) => {
+                    if self.refusal_vehicle.as_deref() == Some(vehicle.as_str()) {
                         self.plan.refusals = backend::read_refusals(&caps).into_iter().collect();
                         self.refresh();
                     }

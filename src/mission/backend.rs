@@ -30,9 +30,9 @@ pub enum Job {
     Return {
         token: u32,
     },
-    /// What the connected stack will not fly; `stack` drops a stale answer.
+    /// What the connected vehicle will not fly; `vehicle` drops a stale answer.
     Capabilities {
-        stack: String,
+        vehicle: String,
     },
 }
 
@@ -224,7 +224,11 @@ mod tests {
             ("/api/mission/return", None)
         );
         assert_eq!(
-            Job::Capabilities { stack: "px4".into() }.request(&plan, "").0,
+            Job::Capabilities {
+                vehicle: "px4|main:1".into()
+            }
+            .request(&plan, "")
+            .0,
             "/api/mavlink/capabilities"
         );
     }

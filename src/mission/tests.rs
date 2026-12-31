@@ -372,3 +372,51 @@ fn a_plan_of_an_ai_client_can_be_given_back_and_closes_a_question_about_the_old_
         "the client's own steps are not what is given back"
     );
 }
+
+/// A telemetry frame of a connected vehicle standing at 11.0, 48.0.
+fn vehicle_frame(stack: &str, id: &str, kind: &str) -> Value {
+    json!({
+        "connected": true, "autopilot_stack": stack, "vehicle_id": id, "vehicle_type": kind,
+        "position": [11.0, 48.0], "home": [11.0, 48.0],
+    })
+}
+
+/// What a vehicle refuses is asked per vehicle: a rover's answer once stayed for
+/// the PX4 copter flown next, and its plan came without a takeoff.
+#[test]
+fn the_vehicle_flown_next_is_not_held_to_what_the_last_one_refused() {
+    let ctx = egui::Context::default();
+    let units = Units::default();
+    let copter = vehicle_frame("px4", "main:2", "QUADROTOR");
+    for last in [
+        vehicle_frame("px4", "main:1", "GROUNDED_ROVER"),
+        vehicle_frame("ardupilot", "main:1", "GROUNDED_ROVER"),
+        vehicle_frame("inav", "main:2", "QUADROTOR"),
+    ] {
+        let mut p = page();
+        p.follow_telemetry(&ctx, &last, &units);
+        p.plan.refusals.insert("takeoff".into(), "It does not take off".into());
+        p.plan.place_start(11.0, 48.0, false);
+        assert!(p.plan.items.is_empty(), "{last}");
+        p.follow_telemetry(&ctx, &copter, &units);
+        assert!(p.plan.refusals.is_empty(), "{last}");
+        p.plan.remove_start();
+        p.plan.place_start(11.0, 48.0, false);
+        assert_eq!(p.plan.items.first().map(|i| i.kind), Some(Kind::Takeoff), "{last}");
+    }
+}
+
+#[test]
+fn a_plan_that_becomes_a_copters_gets_its_takeoff_whatever_the_rover_said() {
+    let ctx = egui::Context::default();
+    let mut p = page();
+    p.follow_telemetry(
+        &ctx,
+        &vehicle_frame("px4", "main:1", "GROUNDED_ROVER"),
+        &Units::default(),
+    );
+    p.plan.refusals.insert("takeoff".into(), "A rover drives".into());
+    p.plan.place_start(11.0, 48.0, false);
+    p.follow_telemetry(&ctx, &vehicle_frame("px4", "main:2", "QUADROTOR"), &Units::default());
+    assert_eq!(p.plan.items.first().map(|i| i.kind), Some(Kind::Takeoff));
+}

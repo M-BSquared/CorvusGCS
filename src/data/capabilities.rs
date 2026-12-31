@@ -179,12 +179,23 @@ impl Capabilities {
     }
 }
 
-static CURRENT: std::sync::RwLock<Option<Capabilities>> = std::sync::RwLock::new(None);
+/// The document in hand and the `cache_key` it is for.
+static CURRENT: std::sync::RwLock<Option<(String, Capabilities)>> = std::sync::RwLock::new(None);
 
 /// What is cached right now (`Corvus.capabilities.peek()`): the permissive
 /// default until a document has come.
 pub fn peek() -> Capabilities {
-    CURRENT.read().ok().and_then(|c| c.clone()).unwrap_or_default()
+    let held = CURRENT.read().ok();
+    held.and_then(|c| c.as_ref().map(|(_, caps)| caps.clone()))
+        .unwrap_or_default()
+}
+
+/// Drops a document that is another vehicle's: its refusals would grey the
+/// controls of the one flown now.
+fn drop_other(held: &mut Option<(String, Capabilities)>, want: &str) {
+    if held.as_ref().is_some_and(|(key, _)| key != want) {
+        *held = None;
+    }
 }
 
 /// The document for the stack and vehicle now connected, fetched once per
@@ -209,17 +220,26 @@ impl Cache {
     /// the vehicle changed. Until the answer comes it is the permissive
     /// default.
     pub fn get(&mut self, ctx: &eframe::egui::Context, server: &Server, state: &Value) -> &Capabilities {
-        if let Some((key, caps)) = self.load.as_ref().and_then(Pending::take) {
-            self.load = None;
-            self.key = Some(key);
-            if let Ok(mut c) = CURRENT.write() {
-                *c = Some(caps.clone());
-            }
-            self.caps = caps;
-        }
         let want = cache_key(state);
         let connected = state.get("connected") == Some(&Value::Bool(true));
-        if connected && self.load.is_none() && self.key.as_deref() != Some(want.as_str()) {
+        if let Some((key, caps)) = self.load.as_ref().and_then(Pending::take) {
+            self.load = None;
+            if !connected || key == want {
+                if let Ok(mut c) = CURRENT.write() {
+                    *c = Some((key.clone(), caps.clone()));
+                }
+                self.key = Some(key);
+                self.caps = caps;
+            }
+        }
+        if connected && self.key.as_deref().is_some_and(|key| key != want) {
+            self.key = None;
+            self.caps = Capabilities::default();
+            if let Ok(mut c) = CURRENT.write() {
+                drop_other(&mut c, &want);
+            }
+        }
+        if connected && self.load.is_none() && self.key.is_none() {
             let s = server.clone();
             let stack = state
                 .get("autopilot_stack")
@@ -321,5 +341,26 @@ mod tests {
         assert_eq!(cache_key(&a), "px4|main:1");
         assert_ne!(cache_key(&a), cache_key(&b));
         assert_eq!(cache_key(&json!({})), "|");
+    }
+
+    /// An INAV aircraft greys the takeoff; the PX4 flown next has to have it
+    /// before its own document is in.
+    #[test]
+    fn a_new_vehicle_is_not_held_to_the_last_ones_document() {
+        let inav = Capabilities::from_json(&json!({"refusals": {"takeoff": "INAV takes off by hand"}}));
+        let mut cache = Cache {
+            key: Some("inav|main:1".into()),
+            caps: inav,
+            load: None,
+        };
+        let ctx = eframe::egui::Context::default();
+        let px4 = json!({"connected": true, "autopilot_stack": "px4", "vehicle_id": "main:1"});
+        let caps = cache.get(&ctx, &Server::local(1), &px4);
+        assert_eq!(caps.refused("takeoff"), None);
+        let mut held = Some(("px4|main:1".to_string(), Capabilities::default()));
+        drop_other(&mut held, "px4|main:1");
+        assert!(held.is_some(), "its own document stays");
+        drop_other(&mut held, "px4|link-2:1");
+        assert!(held.is_none());
     }
 }
