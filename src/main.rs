@@ -161,7 +161,9 @@ fn main() -> ExitCode {
         }
     };
 
-    let code = app::run(server, &CONTEXT, args.page.as_deref(), args.scroll);
+    // Guarded: a panic that reached here would end the program with the backend still running.
+    let code =
+        crash::guarded(|| app::run(server, &CONTEXT, args.page.as_deref(), args.scroll)).unwrap_or(ExitCode::FAILURE);
     // The interface (and with it the telemetry thread) is gone; now the
     // backend: the core is stopped and its threads joined, a Python child
     // gets SIGTERM first.

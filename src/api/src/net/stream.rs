@@ -54,6 +54,14 @@ impl Stream {
         Stream { stop, thread }
     }
 
+    /// Stops the thread without waiting for it, for a caller that may not block.
+    pub fn retire(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            crate::net::reap::later(t);
+        }
+    }
+
     /// Stops the thread and waits for it.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);

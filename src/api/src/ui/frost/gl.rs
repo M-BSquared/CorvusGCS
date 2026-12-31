@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
@@ -9,13 +10,34 @@ use egui::{self, CornerRadius, Rect};
 
 use super::Filter;
 
+/// The backdrop under one panel, as it was copied last.
+struct Copied {
+    texture: glow::Texture,
+    region: [i32; 4],
+    at: Instant,
+}
+
+/// A panel not drawn for this long is gone, and its texture with it: every
+/// toast is a panel of its own.
+const UNUSED: Duration = Duration::from_secs(2);
+
+/// Takes out what was last used longer than `UNUSED` before `now`.
+fn take_unused<T>(held: &mut HashMap<u64, T>, now: Instant, at: impl Fn(&T) -> Instant) -> Vec<T> {
+    let old: Vec<u64> = held
+        .iter()
+        .filter(|(_, v)| now.duration_since(at(v)) > UNUSED)
+        .map(|(id, _)| *id)
+        .collect();
+    old.iter().filter_map(|id| held.remove(id)).collect()
+}
+
 struct Resources {
     program: glow::Program,
     vao: glow::VertexArray,
     /// One texture per panel: the backdrop is copied before the panel's
     /// shadow is drawn and filtered back after it, because a browser draws
     /// a box-shadow outside the box only, and egui's would darken the copy.
-    textures: HashMap<u64, (glow::Texture, [i32; 4])>,
+    textures: HashMap<u64, Copied>,
     u_region: Option<glow::UniformLocation>,
     u_rect: Option<glow::UniformLocation>,
     u_radius: Option<glow::UniformLocation>,
@@ -178,11 +200,14 @@ unsafe fn copy(info: &egui::PaintCallbackInfo, gl: &glow::Context, id: u64, filt
     let (_, m) = margin(info, filter);
     let panel = [vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px];
     let Some(reg) = region(panel, m, info.screen_size_px) else {
-        res.textures.remove(&id);
+        if let Some(gone) = res.textures.remove(&id) {
+            gl.delete_texture(gone.texture);
+        }
         return;
     };
+    let now = Instant::now();
     let texture = match res.textures.get(&id) {
-        Some((t, _)) => *t,
+        Some(held) => held.texture,
         None => match gl.create_texture() {
             Ok(t) => t,
             Err(_) => return,
@@ -200,14 +225,27 @@ unsafe fn copy(info: &egui::PaintCallbackInfo, gl: &glow::Context, id: u64, filt
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-    res.textures.insert(id, (texture, reg));
+    let copied = Copied {
+        texture,
+        region: reg,
+        at: now,
+    };
+    res.textures.insert(id, copied);
+    for gone in take_unused(&mut res.textures, now, |c| c.at) {
+        gl.delete_texture(gone.texture);
+    }
 }
 
 /// Draws the copy of panel `id` back inside its rounded rect, filtered.
 unsafe fn draw(info: &egui::PaintCallbackInfo, gl: &glow::Context, id: u64, radius: CornerRadius, filter: Filter) {
     let mut guard = resources(gl);
     let Some(Ok(res)) = guard.as_mut() else { return };
-    let Some(&(texture, [rx, ry, rw, rh])) = res.textures.get(&id) else {
+    let Some(&Copied {
+        texture,
+        region: [rx, ry, rw, rh],
+        ..
+    }) = res.textures.get(&id)
+    else {
         return;
     };
     let ppp = info.pixels_per_point;
@@ -291,8 +329,8 @@ pub fn destroy(gl: &glow::Context) {
         unsafe {
             gl.delete_program(res.program);
             gl.delete_vertex_array(res.vao);
-            for (texture, _) in res.textures.into_values() {
-                gl.delete_texture(texture);
+            for held in res.textures.into_values() {
+                gl.delete_texture(held.texture);
             }
         }
     }
@@ -301,6 +339,16 @@ pub fn destroy(gl: &glow::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panel_no_longer_drawn_gives_its_texture_back() {
+        let start = Instant::now();
+        let mut held: HashMap<u64, Instant> = (0..50).map(|id| (id, start)).collect();
+        let later = start + UNUSED + Duration::from_millis(1);
+        held.insert(50, later);
+        assert_eq!(take_unused(&mut held, later, |at| *at).len(), 50);
+        assert_eq!(held.into_keys().collect::<Vec<_>>(), [50]);
+    }
 
     #[test]
     fn the_copied_region_stays_on_screen() {

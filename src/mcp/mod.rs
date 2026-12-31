@@ -155,7 +155,8 @@ impl Question {
             } else {
                 String::new()
             },
-            deadline: now + Duration::from_secs_f64(secs),
+            // A day at most: a Duration cannot hold every number.
+            deadline: now + Duration::from_secs_f64(secs.min(86_400.0)),
             // a yes to a section is a yes to more than what is asked for
             important: section.is_some() || is_important(s("permission"), s("tool")),
             section,
@@ -201,7 +202,6 @@ struct Shared {
     calls: Vec<(String, String, String, Value)>,
     status: Value,
     questions: Vec<Question>,
-    closed: Vec<String>,
     notes: Vec<(String, String)>,
     /// A client changed a setting.
     settings: bool,
@@ -251,7 +251,6 @@ fn take_event(shared: &Mutex<Shared>, e: &Value) {
         Some("confirm_done") => {
             if let Some(id) = e.get("id").and_then(Value::as_str) {
                 g.questions.retain(|q| q.id != id);
-                g.closed.push(id.to_string());
             }
         }
         Some("call") => {
@@ -764,6 +763,8 @@ mod tests {
             ("An AI client", "land", "land")
         );
         assert!(Question::from_event(&json!({"tool": "x"}), now).is_none());
+        let endless = Question::from_event(&json!({"id": "c3", "expires_in_s": 1e300}), now).expect("a question");
+        assert!(!endless.expired(now), "a time no clock can hold is a long one");
     }
 
     #[test]

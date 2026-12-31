@@ -229,8 +229,9 @@ mod native {
     impl Drop for Running {
         fn drop(&mut self) {
             self.cancel.cancel();
+            // Not joined here: a page or a plugin drops this on the interface thread.
             if let Some(t) = self.thread.take() {
-                let _ = t.join();
+                crate::net::reap::later(t);
             }
         }
     }

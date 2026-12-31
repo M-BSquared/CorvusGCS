@@ -154,6 +154,7 @@ impl Sampler {
             return None;
         }
         self.tries = MAX_TRIES;
+        t.trim();
         if heights.iter().all(Option::is_none) {
             return Some(Found {
                 ground: None,

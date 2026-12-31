@@ -491,9 +491,18 @@ pub fn check_caps(c: &Caps) -> Result<(), String> {
     Ok(())
 }
 
+/// Drops the errors so far. Bounded: a lost context answers with one for ever.
+unsafe fn clear_errors(gl: &glow::Context) {
+    for _ in 0..64 {
+        if gl.get_error() == glow::NO_ERROR {
+            break;
+        }
+    }
+}
+
 unsafe fn read_caps(gl: &glow::Context) -> Caps {
     let version = egui_glow::ShaderVersion::get(gl);
-    while gl.get_error() != glow::NO_ERROR {}
+    clear_errors(gl);
     let mut depth = gl.get_framebuffer_attachment_parameter_i32(
         glow::FRAMEBUFFER,
         glow::DEPTH,
@@ -507,7 +516,7 @@ unsafe fn read_caps(gl: &glow::Context) -> Caps {
         let old = gl.get_parameter_i32(glow::DEPTH_BITS);
         depth = if gl.get_error() == glow::NO_ERROR { old } else { 0 };
     }
-    while gl.get_error() != glow::NO_ERROR {}
+    clear_errors(gl);
     let mut stencil = gl.get_framebuffer_attachment_parameter_i32(
         glow::FRAMEBUFFER,
         glow::STENCIL,
@@ -520,9 +529,9 @@ unsafe fn read_caps(gl: &glow::Context) -> Caps {
         let old = gl.get_parameter_i32(glow::STENCIL_BITS);
         stencil = if gl.get_error() == glow::NO_ERROR { old } else { stencil };
     }
-    while gl.get_error() != glow::NO_ERROR {}
+    clear_errors(gl);
     let max_texture = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE);
-    while gl.get_error() != glow::NO_ERROR {}
+    clear_errors(gl);
     Caps {
         new_glsl: version.is_new_shader_interface(),
         depth_bits: (depth >= 0).then_some(depth),
@@ -562,7 +571,14 @@ unsafe fn create(gl: &glow::Context) -> Result<Gpu, String> {
             return Err(e);
         }
     };
-    let program = gl.create_program()?;
+    let program = match gl.create_program() {
+        Ok(program) => program,
+        Err(e) => {
+            gl.delete_shader(vs);
+            gl.delete_shader(fs);
+            return Err(e);
+        }
+    };
     gl.attach_shader(program, vs);
     gl.attach_shader(program, fs);
     gl.bind_attrib_location(program, 0, "a_pos");
@@ -585,7 +601,7 @@ unsafe fn create(gl: &glow::Context) -> Result<Gpu, String> {
         .iter()
         .any(|e| e.ends_with("texture_filter_anisotropic"))
         .then(|| gl.get_parameter_f32(0x84FF).clamp(1.0, 8.0));
-    while gl.get_error() != glow::NO_ERROR {}
+    clear_errors(gl);
     Ok(Gpu {
         uniforms: Uniforms {
             mvp: u("u_mvp"),

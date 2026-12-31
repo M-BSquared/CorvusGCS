@@ -399,6 +399,10 @@ impl Frame {
     }
 }
 
+/// Far more passes than a mission holds. The sweep is drawn on every frame
+/// while its area is, so an area drawn on a map of a continent has to end.
+const SWEEP_LINES_MAX: usize = 20_000;
+
 /// The back and forth sweep over a polygon of metres: parallel passes
 /// `spacing` apart along the polygon's longest edge, alternating direction.
 pub fn sweep_polygon(ring: &[[f64; 2]], spacing: f64) -> Vec<[f64; 2]> {
@@ -428,7 +432,7 @@ pub fn sweep_polygon(ring: &[[f64; 2]], spacing: f64) -> Vec<[f64; 2]> {
     let lines = (((hi - lo) / spacing).ceil() as usize).max(1);
     let step = (hi - lo) / lines as f64;
     let mut out = Vec::new();
-    for k in 0..lines {
+    for k in 0..lines.min(SWEEP_LINES_MAX) {
         let y = lo + (k as f64 + 0.5) * step;
         let mut xs = Vec::new();
         for (i, a) in rot.iter().enumerate() {
@@ -841,6 +845,8 @@ mod tests {
         assert!(near(path[2], [100.0, 37.5]) && near(path[3], [0.0, 37.5]));
         assert!(sweep_polygon(&square()[..2], 25.0).is_empty());
         assert!(sweep_polygon(&square(), 0.0).is_empty());
+        let continent = [[0.0, 0.0], [5e6, 0.0], [5e6, 5e6], [0.0, 5e6]];
+        assert_eq!(sweep_polygon(&continent, 5.0).len(), 2 * SWEEP_LINES_MAX);
     }
 
     #[test]

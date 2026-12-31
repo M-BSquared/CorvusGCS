@@ -263,9 +263,8 @@ impl Control {
         self.pads = None;
         {
             let (lock, cv) = &*self.link;
-            if let Ok(mut g) = lock.lock() {
-                g.stop = true;
-            }
+            // Also after a panic under the lock: a stop that is not set is waited for below.
+            lock.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
             cv.notify_all();
         }
         if let Some(t) = self.thread.take() {

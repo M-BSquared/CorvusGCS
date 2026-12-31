@@ -193,6 +193,9 @@ fn read_stream(server: &Server, shared: &Mutex<Shared>, stop: &AtomicBool, chang
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
+        if line.len() > sse::LINE_MAX {
+            return Err(io::Error::other("a line of the stream is too long"));
+        }
         if line.last() != Some(&b'\n') {
             continue;
         }
@@ -203,8 +206,8 @@ fn read_stream(server: &Server, shared: &Mutex<Shared>, stop: &AtomicBool, chang
         if event.name != "state" {
             continue;
         }
-        // A frame that does not parse is dropped; the next one replaces it.
-        if let Ok(next) = serde_json::from_str::<Value>(&event.data) {
+        // A frame that does not parse, or is no object, is dropped; the next one replaces it.
+        if let Some(next) = serde_json::from_str::<Value>(&event.data).ok().filter(Value::is_object) {
             let mut s = shared.lock().expect("telemetry lock");
             s.state = next;
             s.error_reported = false;
@@ -261,6 +264,31 @@ mod tests {
             "stop took {:?}",
             begun.elapsed()
         );
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn a_state_that_is_no_object_does_not_end_the_reader() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = Server::local(listener.local_addr().unwrap().port());
+        let srv = std::thread::spawn(move || {
+            for frame in ["[1, 2]", "{\"connected\": true, \"mode\": \"HOLD\"}"] {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = std::io::Read::read(&mut s, &mut buf);
+                let text = format!(
+                    "HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: state\ndata: {frame}\n\n"
+                );
+                std::io::Write::write_all(&mut s, text.as_bytes()).unwrap();
+            }
+        });
+        let mut t = Telemetry::start(server, || {});
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while t.state()["mode"] != "HOLD" && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(t.state()["mode"], "HOLD", "the reader went on after the damaged frame");
+        t.stop();
         srv.join().unwrap();
     }
 
