@@ -503,6 +503,9 @@ pub struct McpService {
     /// Held while the settings are read, changed and saved.
     changing: Mutex<()>,
     control_wake: Condvar,
+    /// Held while the control thread ends a stream with its hold and while a new one begins, so
+    /// the two take turns. Taken before `state`, never after.
+    handover: Mutex<()>,
     /// Asked by everything that waits, so a window that closes does not wait for it.
     closing: OnceLock<Closing>,
     listeners: Mutex<Vec<(u64, Listener)>>,
@@ -531,6 +534,7 @@ impl McpService {
             state: Mutex::new(State::default()),
             changing: Mutex::new(()),
             control_wake: Condvar::new(),
+            handover: Mutex::new(()),
             closing: OnceLock::new(),
             listeners: Mutex::new(Vec::new()),
             next_listener: Mutex::new(0),
@@ -1971,6 +1975,13 @@ impl McpService {
             body.insert("frame".into(), frame);
             (body, "/api/mavlink/velocity")
         };
+        // A hold under way is waited for: the thread that holds is the one that feeds the stream,
+        // and the time of this command starts when it can be fed.
+        let turn = lock(&self.handover);
+        // Stop may have been pressed while this waited.
+        if self.taken_back(kind, who) {
+            return Err(ToolError("The operator stopped the AI client.".into()));
+        }
         // The first frame goes now, through the endpoint, so a refusal (wrong
         // mode, a plane, no link) is the agent's answer rather than a silent
         // stream of failures.
@@ -1993,16 +2004,14 @@ impl McpService {
             }
             st.stopping
         };
+        drop(turn);
         if closing {
             self.hold(vehicle.as_deref(), "Corvus GCS is closing");
             return Err(ToolError("Corvus GCS is closing.".into()));
         }
         // Stop may have been pressed during the first frame, when there was no
         // control to end yet. It takes the permission away before it looks.
-        let settings = self.settings();
-        if !McpService::admitted(&settings, who)
-            || control_tool(kind).is_some_and(|t| McpService::tool_level_of(&settings, t, who) == "off")
-        {
+        if self.taken_back(kind, who) {
             self.end_control_of(who, "stopped by the operator");
             return Err(ToolError("The operator stopped the AI client.".into()));
         }
@@ -2021,6 +2030,13 @@ impl McpService {
         self.control_wake.notify_all();
         self.emit_status();
         Ok(json!({"ok": true, "holds_after_s": seconds}))
+    }
+
+    /// Whether `who` may no longer steer this way.
+    fn taken_back(&self, kind: &str, who: Caller) -> bool {
+        let settings = self.settings();
+        !McpService::admitted(&settings, who)
+            || control_tool(kind).is_some_and(|t| McpService::tool_level_of(&settings, t, who) == "off")
     }
 
     /// Ends direct control and holds.
@@ -2080,7 +2096,7 @@ impl McpService {
     fn control_loop(&self) {
         let period = Duration::from_secs_f64(1.0 / CONTROL_RATE_HZ);
         loop {
-            let (path, body, vehicle, expired) = {
+            {
                 let mut st = lock(&self.state);
                 while st.control.is_none() && !st.stopping {
                     st = self
@@ -2089,6 +2105,11 @@ impl McpService {
                         .unwrap_or_else(|e| e.into_inner())
                         .0;
                 }
+            }
+            // Read after any command that is just beginning, so its hold is not this one's.
+            let turn = lock(&self.handover);
+            let (path, body, vehicle, expired) = {
+                let mut st = lock(&self.state);
                 if st.stopping {
                     return;
                 }
@@ -2104,6 +2125,7 @@ impl McpService {
                 self.hold(vehicle.as_deref(), "no new command");
                 continue;
             }
+            drop(turn);
             let (status, reply) = (self.dispatch)("POST", path, Some(body));
             if status >= 400 {
                 eprintln!("corvus: mcp: control frame refused: {}", fmt(reply.get("error")));

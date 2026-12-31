@@ -993,9 +993,11 @@ fn an_mcp_client_flies_a_px4_over_http() {
     assert_eq!((sp.f("vx"), sp.f("vz"), sp.f("coordinate_frame")), (1.5, -0.5, 1.0));
     assert_eq!(sp.f("type_mask") as i64 & 0b111_000, 0, "velocity is not masked out");
 
+    // Sent while the hold that ended the velocity stream is still being confirmed, which takes
+    // this PX4 1.16 half a second: the sticks are still fed for all of their own, shorter time.
     ai.ok(
         "manual_control",
-        json!({"x": 0.5, "y": 0, "z": 0.5, "r": 0, "duration_s": 0.5}),
+        json!({"x": 0.5, "y": 0, "z": 0.5, "r": 0, "duration_s": 0.4}),
     );
     wait_for("the stick stream", Duration::from_secs(3), || {
         vehicle
