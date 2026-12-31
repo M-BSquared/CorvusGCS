@@ -224,6 +224,9 @@ pub struct Installed {
     pub sha256: String,
     /// What the module may do, as the operator saw it when it was installed.
     pub permissions: Vec<String>,
+    /// The oldest Corvus GCS it runs in; empty when an earlier version installed it, which did
+    /// not write it down.
+    pub min_corvus: String,
     /// The file beside the program it was installed from, and what that looked like
     /// (`store::follow_beside`); empty for one from a release or from anywhere else.
     pub origin: String,
@@ -251,6 +254,7 @@ pub fn read_manifest(folder: &Path) -> Result<Installed, String> {
             .flatten()
             .filter_map(|p| p.as_str().map(str::to_string))
             .collect(),
+        min_corvus: s("min_corvus"),
         origin: s("origin"),
         origin_stamp: s("origin_stamp"),
     })

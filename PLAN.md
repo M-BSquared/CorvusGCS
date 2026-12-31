@@ -215,8 +215,8 @@ CI has no Python job left (`rust-gui`, `rust-windows`, the three bundle jobs,
   since the last release NuttX Console and Trajectory Viewer) are gone after an update until they
   are installed from Settings, Plugins. Tell the operator: release notes, manual, and perhaps a
   notice where a saved config of one is found.
-* P2 An update or a removal of a plugin that runs waits for the next start; a banner that says a
-  restart is due is open.
+* P3 Take the pictures of Settings, Plugins again (`corvus-scene`, `settings-plugins`): they show the
+  two lists it had before there was one.
 * P3 `bundled::ENTRIES` in `src/core/src/plugins/registry.rs` still lists Vibration Monitor as bundled for the backend list (Settings hides it unless it is installed); move it to the store once the web plugin list is retired.
 
 ### 0.5a TAK (`src/core/src/tak/`, `plugins/tak/`)

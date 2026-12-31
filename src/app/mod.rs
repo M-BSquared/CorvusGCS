@@ -4,6 +4,7 @@
 
 pub mod nav;
 pub mod popout;
+pub mod relaunch;
 pub mod responsive;
 pub mod scene;
 pub mod soak;
@@ -280,6 +281,12 @@ impl App {
         self.touch = touch::Touch::load();
     }
 
+    /// Whether the vehicle flown or any other of the fleet is armed, as far as is known.
+    fn any_armed(&self) -> bool {
+        self.telemetry.state().get("armed") == Some(&Value::Bool(true))
+            || self.fleet.snapshot().vehicles.iter().any(|v| v.armed)
+    }
+
     fn apply_settings(&mut self, ctx: &egui::Context) {
         if let Some(on) = self.settings.take_touch() {
             self.touch.set_enabled(on);
@@ -294,6 +301,16 @@ impl App {
         }
         if self.settings.take_reset() {
             self.forget_station(ctx);
+        }
+        // Asked again here: a vehicle may have been armed since the button was drawn.
+        if self.settings.take_restart() && !self.any_armed() {
+            match relaunch::prepare() {
+                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(e) => self
+                    .plugins
+                    .store
+                    .say(format!("Corvus GCS could not be restarted: {e}."), false),
+            }
         }
         if self.mcp.take_settings_changed() {
             self.ask_config_again(ctx);
@@ -796,6 +813,7 @@ impl App {
                     let transcript = self.panel.console_transcript();
                     self.logs.show(ui, main, &transcript);
                 } else if self.page == Page::Settings {
+                    self.settings.restart_blocked = self.any_armed();
                     self.settings.show(ui, main, &mut self.plugins, &state);
                 } else {
                     nav::placeholder(ui, main, self.page);
@@ -1171,6 +1189,7 @@ impl eframe::App for App {
         // Last, so nothing above asks a backend that is gone. Here and not only
         // in `main`: Quit from the macOS menu never gets back there.
         crate::net::backend::stop_own();
+        relaunch::go();
     }
 }
 

@@ -301,6 +301,14 @@ impl Index {
             })
     }
 
+    /// The newest module of plugin `id`, whatever Corvus GCS it needs.
+    pub fn newest(&self, id: &str) -> Option<&Entry> {
+        self.plugins
+            .iter()
+            .filter(|e| e.manifest.id == id)
+            .max_by_key(|e| plugin_version(&e.manifest.version))
+    }
+
     /// The oldest Corvus GCS any module of `id` runs in.
     pub fn needs(&self, id: &str) -> Option<&str> {
         self.plugins
@@ -429,6 +437,11 @@ mod tests {
         assert_eq!(of("2028.01.01"), Some("3.0.0"));
         assert_eq!(index.needs("vibration"), Some("2026.11.94"));
         assert_eq!(index.best("tak", "2028.01.01"), None);
+        assert_eq!(
+            index.newest("vibration").map(|e| e.manifest.version.as_str()),
+            Some("3.0.0")
+        );
+        assert_eq!(index.newest("tak"), None);
     }
 
     #[test]

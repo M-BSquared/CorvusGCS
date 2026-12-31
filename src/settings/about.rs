@@ -4,8 +4,9 @@
 use eframe::egui::{self, Pos2, Rect, Stroke, Vec2};
 use serde_json::{json, Value};
 
+use super::model::PluginLine;
 use super::{credits, model, Dialog, SettingsPage};
-use crate::plugins::store::{Doing, From};
+use crate::plugins::store::{Change, Doing, From, Row};
 use crate::plugins::Registry;
 use crate::ui::form::{self, Form};
 use crate::ui::kit::{Button, Variant};
@@ -14,11 +15,11 @@ use crate::ui::style::{self, Weight};
 
 const PLUGIN_FOLDER_INFO: &str = "One folder per plugin, each with a plugin.json. After copying one in, changing one or deleting one, press Reload plugins.\nEach plugin keeps its settings in its own config.json in there (<id>/config.json), apart from the app's config. Copy that file to the same place on another computer to set it up the same way.\nThe folder's own README.md describes the format, and the plugins that ship with Corvus are worked examples.";
 
-const PLUGIN_UPDATES_INFO: &str = "Checks each installed or listed plugin against its repository on GitHub at start and in the list below. Switch off to stay pinned on the installed versions and skip fetching from the release server. Installing from a file still works.";
+const PLUGIN_UPDATES_INFO: &str = "Checks each plugin of the list against its repository on GitHub once after a start and when you press Refresh list. Only a version that runs in this Corvus GCS counts as an update. Switch off to stay pinned on the installed versions and skip fetching from the release server. Installing from a file still works.";
 
 const UPDATES_INFO: &str = "Compares the running version against the published releases on GitHub and shows a notice when a newer one exists. Nothing is downloaded and nothing is sent about this machine beyond the request itself. The check never runs while the vehicle is armed, and with no internet it fails silently. Corvus never needs the network to fly.";
 
-const STORE_INFO: &str = "Install only what you need. A plugin runs only with the permissions listed under it, loaded from GitHub over HTTPS, the plugin folder beside the program, or a local file. A new plugin starts at once; an update or removal applies on restart. Plugins run code from outside Corvus GCS and can contain bugs or misuse permissions: check what a plugin may do before installing it.";
+const STORE_INFO: &str = "Install only what you need. A plugin runs only with the permissions listed under it, loaded from GitHub over HTTPS, the plugin folder beside the program, or a local file. A new plugin starts at once; an update or removal of a running one applies on restart. Plugins run code from outside Corvus GCS and can contain bugs or misuse permissions: check what a plugin may do before installing it.";
 
 impl SettingsPage {
     /// The gear's dialog: a plugin's options, each in force and saved at once.
@@ -54,53 +55,108 @@ impl SettingsPage {
             .and_then(Value::as_str)
             .unwrap_or("~/.corvus/plugins")
             .to_string();
-        let store_rows = registry.store.rows();
-        let store_busy = registry.store.busy();
+        let rows = registry.store.rows();
+        let lines = model::plugin_lines(&rows, &plugins, |id| registry.package_of(id).is_some());
+        let (busy, acting) = (registry.store.busy(), registry.store.acting());
         let fetch_on = registry.store.fetch_enabled();
+        let looking = registry.store.loading() && fetch_on;
+        let waiting = registry.store.waiting_for_download();
+        let updates: Vec<String> = rows
+            .iter()
+            .filter(|r| r.update_available())
+            .map(|r| r.id.clone())
+            .collect();
+        let restart_due = registry.restart_due(&rows);
+        let missing = rows
+            .iter()
+            .any(|r| r.offer.is_none() && r.installed.is_none() && r.later.is_none());
+        let problem = registry.store.problem().filter(|_| missing).map(str::to_string);
+        let message = registry.store.message().cloned();
+        let blocked = self.restart_blocked;
         let plugin_updates = model::flag(&self.cfg, "updates", "plugins", true);
         let msg = self.msgs.get("plugins").cloned();
         let (reloading, opening) = (self.is_busy("plugins_reload"), self.is_busy("plugins_folder"));
         let mut hit = None;
-        let mut gear: Option<String> = None;
-        let mut update_plugin: Option<String> = None;
+        let mut pressed: Option<(Press, String)> = None;
+        let mut list_hit: Option<ListButton> = None;
+        let mut restart = false;
         let mut toggled_updates: Option<bool> = None;
         form::section(ui, f, "Plugins", |ui, f| {
             form::card(ui, f, "", |ui, f| {
+                form::desc_info(ui, f, STORE_INFO, 1, "storeinfo");
+                f.skip(8.0);
                 if failed {
                     form::desc(ui, f, "Plugin list unavailable.");
-                } else if data.is_none() {
-                    form::desc(ui, f, "Loading\u{2026}");
-                } else if plugins.is_empty() {
-                    form::desc(ui, f, "No plugins installed.");
                 }
-                for (i, p) in plugins.iter().enumerate() {
-                    let id = p.get("id").and_then(Value::as_str).unwrap_or("");
-                    let s_row = store_rows.iter().find(|r| r.id == id);
-                    let offer_version = s_row.filter(|r| r.update_available()).map(|r| r.version.as_str());
-                    let doing = registry.store.doing(id);
-                    let restart_ready = s_row.is_some_and(|r| {
-                        !r.update_available()
-                            && r.installed
-                                .as_ref()
-                                .is_some_and(|m| registry.package_of(id).is_some_and(|sha| sha != m.sha256))
-                    });
-                    match plugin_row(
+                if restart_due {
+                    let text = if blocked {
+                        "Changes to running plugins take effect after a restart. Restarting is locked while a vehicle is armed."
+                    } else {
+                        "Changes to running plugins take effect after a restart."
+                    };
+                    form::message(ui, f, text, Tone::Warn);
+                    f.skip(10.0);
+                    let button = Button::new("Restart Corvus GCS", Variant::Primary)
+                        .icon("refresh-cw")
+                        .enabled(!blocked && !acting);
+                    restart = form::actions(ui, f, vec![button]).is_some();
+                    f.skip(10.0);
+                }
+                if let Some((t, ok)) = &message {
+                    form::message(ui, f, t, if *ok { Tone::Ok } else { Tone::Warn });
+                    f.skip(10.0);
+                }
+                if !fetch_on {
+                    form::desc(
                         ui,
                         f,
-                        p,
-                        PluginRowState {
-                            first: i == 0,
-                            offer_version,
-                            doing,
-                            busy: store_busy,
-                            restart_ready,
-                        },
-                    ) {
-                        PluginAction::Gear => gear = Some(id.to_string()),
-                        PluginAction::Update => update_plugin = Some(id.to_string()),
-                        PluginAction::None => {}
+                        "Plugin update checks are off. Turn on Check for plugin updates below or install from a file.",
+                    );
+                    f.skip(8.0);
+                } else if let Some(why) = &problem {
+                    form::message(
+                        ui,
+                        f,
+                        &format!("Some plugins cannot be downloaded now: {why}."),
+                        Tone::Warn,
+                    );
+                    f.skip(10.0);
+                }
+                for (i, line) in lines.iter().enumerate() {
+                    let id = line.id();
+                    let now = Now {
+                        running: registry.package_of(id),
+                        refused: registry.refused.iter().find(|x| x.id == id).map(|x| x.why.as_str()),
+                        doing: registry.store.doing(id),
+                        looking,
+                        acting,
+                        waiting: waiting.iter().any(|w| w == id),
+                        preparing: registry.is_preparing(id),
+                    };
+                    if let Some(press) = plugin_line(ui, f, line, &now, i == 0) {
+                        pressed = Some((press, id.to_string()));
                     }
                 }
+                f.skip(12.0);
+                let mut kinds = vec![ListButton::Refresh, ListButton::File];
+                let mut buttons = vec![
+                    Button::new("Refresh list", Variant::Secondary)
+                        .icon("refresh-cw")
+                        .enabled(!busy && fetch_on),
+                    Button::new("Install from file", Variant::Secondary)
+                        .icon("folder-open")
+                        .enabled(!acting),
+                ];
+                if updates.len() > 1 {
+                    kinds.insert(0, ListButton::UpdateAll);
+                    buttons.insert(
+                        0,
+                        Button::new("Update all", Variant::Primary)
+                            .icon("download")
+                            .enabled(!acting),
+                    );
+                }
+                list_hit = form::actions(ui, f, buttons).and_then(|i| kinds.get(i).copied());
                 f.skip(18.0);
                 toggled_updates = form::switch_field(
                     ui,
@@ -163,12 +219,26 @@ impl SettingsPage {
         } else if registry.store.fetch_enabled() != fetch_on {
             registry.store.set_fetch_enabled(fetch_on);
         }
-        if let Some(id) = update_plugin {
-            registry.store.install(&id);
+        self.restart_request |= restart;
+        match pressed {
+            Some((Press::Change, id)) => registry.store.install(&id),
+            Some((Press::Remove, id)) => registry.store.remove(&id),
+            Some((Press::Gear, id)) => self.plugin_dialog = Some(id),
+            None => {}
         }
-        self.store_section(ui, f, registry);
-        if gear.is_some() {
-            self.plugin_dialog = gear;
+        match list_hit {
+            Some(ListButton::Refresh) => registry.store.refresh(ui.ctx()),
+            Some(ListButton::UpdateAll) => updates.iter().for_each(|id| registry.store.install(id)),
+            Some(ListButton::File) => {
+                let filter = crate::ui::filepicker::Filter {
+                    name: "Corvus plugin",
+                    extensions: &[corvus_package::EXTENSION],
+                };
+                if let Some(path) = crate::ui::filepicker::pick_file(PLUGIN_FILE, Some(filter), None) {
+                    registry.store.install_file(path);
+                }
+            }
+            None => {}
         }
         match hit {
             Some(0) => {
@@ -400,19 +470,21 @@ fn kit_wrapped_path(ui: &egui::Ui, text: &str, w: f32) -> std::sync::Arc<egui::G
     ui.painter().layout_job(job)
 }
 
-struct PluginRowState<'a> {
-    first: bool,
-    offer_version: Option<&'a str>,
-    doing: Option<Doing>,
-    busy: bool,
-    restart_ready: bool,
+/// What was pressed on a plugin's line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Press {
+    /// Install or update.
+    Change,
+    Remove,
+    Gear,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PluginAction {
-    None,
-    Gear,
-    Update,
+/// A button under the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListButton {
+    UpdateAll,
+    Refresh,
+    File,
 }
 
 enum RowControl<'a> {
@@ -490,204 +562,9 @@ fn paint_row_head<'a>(
     (head_h, hit)
 }
 
-/// One plugin: its name, where it came from, update action, and what it does.
-fn plugin_row(ui: &mut egui::Ui, f: &mut Form, p: &Value, state: PluginRowState<'_>) -> PluginAction {
-    let id = p.get("id").and_then(Value::as_str).unwrap_or("");
-    let name = p
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|n| !n.is_empty())
-        .or_else(|| (!id.is_empty()).then_some(id))
-        .unwrap_or("");
-    let cur_version = p.get("version").and_then(Value::as_str).unwrap_or("");
-    let raw_status = match (state.doing, state.offer_version, state.restart_ready) {
-        (Some(Doing::Installing(step)), _, _) => step.words(),
-        (Some(Doing::Removing), _, _) => "removing\u{2026}".to_string(),
-        (Some(Doing::Waiting), _, _) => "waiting\u{2026}".to_string(),
-        (None, Some(next), _) if !next.is_empty() && next != cur_version => {
-            format!("{cur_version} \u{b7} {next} available")
-        }
-        (None, Some(_), _) => format!("{cur_version} \u{b7} needs an update"),
-        (None, None, true) => format!("{cur_version} \u{b7} runs after the next start"),
-        (None, None, false) => String::new(),
-    };
-    let status = if raw_status.is_empty() {
-        model::plugin_origin(p)
-    } else {
-        crate::i18n::tr_joined(&raw_status)
-    };
-    let mut controls = Vec::new();
-    let has_update = state.offer_version.is_some() && state.doing.is_none();
-    if has_update {
-        controls.push(RowControl::Btn {
-            id: ("pluginupd", id, true),
-            button: Button::new("Update", Variant::Primary).small().enabled(!state.busy),
-        });
-    }
-    if p.get("gear").and_then(Value::as_bool).unwrap_or(false) {
-        controls.push(RowControl::Gear {
-            id,
-            tip: format!("Settings of {name}"),
-        });
-    }
-    let top = f.y + if state.first { 2.0 } else { 14.0 };
-    let (head_h, hit) = paint_row_head(ui, f, top, name, &status, controls);
-    let action = match hit {
-        Some(0) if has_update => PluginAction::Update,
-        Some(_) => PluginAction::Gear,
-        None => PluginAction::None,
-    };
-    let mut y = top + head_h;
-    if let Some(d) = p.get("description").and_then(Value::as_str).filter(|d| !d.is_empty()) {
-        y += 4.0 + form::desc_info_at(ui, f.x, y + 4.0, f.w, d, 2, ("plugindesc", id));
-    }
-    if let Some(Doing::Installing(step)) = state.doing {
-        y += 10.0;
-        let bar = Rect::from_min_size(Pos2::new(f.x, y), Vec2::new(f.w, 6.0));
-        crate::notify::overlay::bar(ui, bar, step.fraction());
-        y += 6.0;
-    }
-    y += 14.0;
-    ui.painter().hline(
-        egui::Rangef::new(f.x, f.x + f.w),
-        y + 0.5,
-        Stroke::new(1.0, style::border_soft()),
-    );
-    f.y = y + 1.0;
-    action
-}
-
 const PLUGIN_FILE: &str = "Install a plugin from a file";
 
-impl SettingsPage {
-    /// The plugins on offer, each with its Install, Update or Remove button.
-    fn store_section(&mut self, ui: &mut egui::Ui, f: &mut Form, registry: &mut Registry) {
-        let rows = registry.store.rows();
-        let running: Vec<Option<String>> = rows
-            .iter()
-            .map(|r| registry.package_of(&r.id).map(str::to_string))
-            .collect();
-        let doing: Vec<Option<Doing>> = rows.iter().map(|r| registry.store.doing(&r.id)).collect();
-        let refused: Vec<Option<String>> = rows
-            .iter()
-            .map(|r| registry.refused.iter().find(|x| x.id == r.id).map(|x| x.why.clone()))
-            .collect();
-        let missing = rows.iter().any(|r| r.offer.is_none() && r.installed.is_none());
-        let updates: Vec<String> = rows
-            .iter()
-            .filter(|r| r.update_available())
-            .map(|r| r.id.clone())
-            .collect();
-        let waiting = registry.store.waiting_for_download();
-        let preparing: Vec<bool> = rows.iter().map(|r| registry.is_preparing(&r.id)).collect();
-        let busy = registry.store.busy();
-        let fetch_on = registry.store.fetch_enabled();
-        let problem = registry.store.problem().map(str::to_string);
-        let loading = registry.store.loading();
-        let message = registry.store.message().cloned();
-        let mut act: Option<(bool, String)> = None;
-        let (mut refresh, mut update_all, mut file) = (false, false, false);
-        form::section(ui, f, "Available plugins", |ui, f| {
-            form::card(ui, f, "", |ui, f| {
-                form::desc_info(ui, f, STORE_INFO, 1, "storeinfo");
-                f.skip(8.0);
-                if !fetch_on {
-                    form::desc(
-                        ui,
-                        f,
-                        "Plugin update checks are off. Turn on Check for plugin updates above or install from a file.",
-                    );
-                    f.skip(8.0);
-                } else if let (Some(why), true) = (&problem, missing) {
-                    form::message(
-                        ui,
-                        f,
-                        &format!("Some plugins cannot be downloaded now: {why}."),
-                        Tone::Warn,
-                    );
-                    f.skip(10.0);
-                }
-                for (i, row) in rows.iter().enumerate() {
-                    let now = Now {
-                        running: running[i].as_deref(),
-                        refused: refused[i].as_deref(),
-                        doing: doing[i],
-                        looking: loading && fetch_on,
-                        busy,
-                        waiting: row.installed.is_none() && waiting.contains(&row.id),
-                        preparing: preparing[i],
-                    };
-                    if let Some(install) = store_row(ui, f, row, &now, i == 0) {
-                        act = Some((install, row.id.clone()));
-                    }
-                }
-                f.skip(12.0);
-                let mut x = f.x;
-                let mut tall = 0.0_f32;
-                let mut buttons = vec![(
-                    "storerefresh",
-                    Button::new("Refresh list", Variant::Secondary)
-                        .icon("refresh-cw")
-                        .enabled(!busy && fetch_on),
-                )];
-                buttons.push((
-                    "storefile",
-                    Button::new("Install from file", Variant::Secondary)
-                        .icon("folder-open")
-                        .enabled(!busy),
-                ));
-                if updates.len() > 1 {
-                    buttons.push((
-                        "storeupdate",
-                        Button::new("Update all", Variant::Primary)
-                            .icon("download")
-                            .enabled(!busy),
-                    ));
-                }
-                for (id, b) in buttons {
-                    let (w, h) = (b.width(ui), b.height());
-                    if b.show(ui, Rect::from_min_size(Pos2::new(x, f.y), Vec2::new(w, h)), id) {
-                        refresh |= id == "storerefresh";
-                        update_all |= id == "storeupdate";
-                        file |= id == "storefile";
-                    }
-                    x += w + 8.0;
-                    tall = tall.max(h);
-                }
-                f.skip(tall + 2.0);
-                if let Some((t, ok)) = &message {
-                    f.skip(12.0);
-                    form::message(ui, f, t, if *ok { Tone::Ok } else { Tone::Warn });
-                }
-            });
-        });
-        let ctx = ui.ctx().clone();
-        if refresh && fetch_on {
-            registry.store.refresh(&ctx);
-        }
-        if file {
-            let filter = crate::ui::filepicker::Filter {
-                name: "Corvus plugin",
-                extensions: &[corvus_package::EXTENSION],
-            };
-            if let Some(path) = crate::ui::filepicker::pick_file(PLUGIN_FILE, Some(filter), None) {
-                registry.store.install_file(path);
-            }
-        }
-        match act {
-            Some((true, id)) => registry.store.install(&id),
-            Some((false, id)) => registry.store.remove(&id),
-            None => {}
-        }
-        if update_all {
-            for id in updates {
-                registry.store.install(&id);
-            }
-        }
-    }
-}
-
-/// What is going on with a plugin of the store.
+/// What is going on with a plugin.
 struct Now<'a> {
     /// The checksum of the module it runs from.
     running: Option<&'a str>,
@@ -697,24 +574,18 @@ struct Now<'a> {
     doing: Option<Doing>,
     /// Where it can be had is still being looked up.
     looking: bool,
-    busy: bool,
+    /// Something is being installed or removed.
+    acting: bool,
     /// Asked for and not downloaded yet.
     waiting: bool,
     /// Installed, and still being compiled.
     preparing: bool,
 }
 
-/// One plugin of the store. `Some(true)` when Install or Update was pressed, `Some(false)` for Remove.
-fn store_row(
-    ui: &mut egui::Ui,
-    f: &mut Form,
-    row: &crate::plugins::store::Row,
-    now: &Now,
-    first: bool,
-) -> Option<bool> {
-    let top = f.y + if first { 2.0 } else { 14.0 };
-    let busy = now.busy;
-    let state = match (&row.installed, now.running) {
+/// The state of a plugin of the store, on the right of its name.
+fn store_state(row: &Row, listed: Option<&Value>, now: &Now) -> String {
+    let version = &row.version;
+    match (&row.installed, now.running) {
         _ if now.doing.is_some() => match now.doing {
             Some(Doing::Installing(step)) => step.words(),
             Some(Doing::Removing) => "removing\u{2026}".to_string(),
@@ -722,69 +593,105 @@ fn store_row(
         },
         (None, Some(_)) => "removed, runs until the next start".to_string(),
         (None, None) => match row.offer {
-            Some((From::Beside, _)) => format!("{} \u{b7} on this computer", row.version),
-            Some((From::Release, _)) => row.version.clone(),
+            Some((From::Beside, _)) => format!("{version} \u{b7} on this computer"),
+            Some((From::Release, _)) => version.clone(),
             None if now.looking => "looking\u{2026}".to_string(),
             None if now.waiting => "waiting for a download".to_string(),
             None => "not available".to_string(),
         },
-        (Some(m), _) if row.update_available() && m.version != row.version => {
-            format!("{} \u{b7} {} available", m.version, row.version)
-        }
-        (Some(m), _) if row.update_available() => format!("{} \u{b7} needs an update", m.version),
+        (Some(m), _) if row.update_available() => format!("{} \u{b7} {version} available", m.version),
         (Some(m), Some(sha)) if sha != m.sha256 => format!("{} \u{b7} runs after the next start", m.version),
-        (Some(m), Some(_)) => format!("{} \u{b7} installed", m.version),
+        (Some(m), Some(_)) => {
+            let is = |k: &str| listed.and_then(|p| p.get(k)).and_then(Value::as_bool) == Some(true);
+            let tab = if is("in_tab") { " \u{b7} own tab" } else { "" };
+            let state = if is("stopped") {
+                "stopped after an error"
+            } else {
+                "installed"
+            };
+            format!("{} \u{b7} {state}{tab}", m.version)
+        }
         (Some(m), None) if now.preparing => format!("{} \u{b7} being prepared", m.version),
         (Some(m), None) => format!("{} \u{b7} not loaded", m.version),
-    };
-    let status = crate::i18n::tr_joined(&state);
-    let primary = match &row.installed {
-        None => Some("Install"),
-        Some(_) if row.update_available() => Some("Update"),
-        Some(_) => None,
-    };
-    let mut actions = Vec::new();
-    if let Some(label) = primary {
-        actions.push(RowControl::Btn {
-            id: ("storebtn", &row.id, true),
-            button: Button::new(label, Variant::Primary)
-                .small()
-                .enabled(!busy && row.offer.is_some()),
-        });
     }
-    if row.installed.is_some() {
-        actions.push(RowControl::Btn {
-            id: ("storebtn", &row.id, false),
-            button: Button::new("Remove", Variant::Secondary).small().enabled(!busy),
-        });
-    } else if now.waiting && now.doing.is_none() {
-        // Takes it off the list of what is downloaded later.
-        actions.push(RowControl::Btn {
-            id: ("storebtn", &row.id, false),
-            button: Button::new("Cancel", Variant::Secondary).small().enabled(!busy),
-        });
+}
+
+/// What stands in the way of a plugin, or of a newer version of it, in sentences.
+fn store_notes(row: &Row, refused: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    match (&row.installed, &row.too_new) {
+        (Some(m), Some(min)) => out.push(format!("{} needs Corvus GCS {min} or newer.", m.version)),
+        (Some(_), None) => out.extend(refused.map(|w| format!("Not loaded: {w}."))),
+        (None, _) => out.extend(row.why_not.as_ref().map(|w| format!("Not available: {w}."))),
     }
-    let is_install: Vec<bool> = actions
-        .iter()
-        .map(|a| matches!(a, RowControl::Btn { id: (_, _, install), .. } if *install))
-        .collect();
-    let (head_h, hit) = paint_row_head(ui, f, top, &row.name, &status, actions);
-    let pressed = hit.and_then(|idx| is_install.get(idx).copied());
+    if let Some(l) = &row.later {
+        out.push(format!("{} needs Corvus GCS {} or newer.", l.version, l.min_corvus));
+    }
+    out
+}
+
+/// One plugin: its name and state, its buttons, what it does and what it may do.
+fn plugin_line(ui: &mut egui::Ui, f: &mut Form, line: &PluginLine<'_>, now: &Now, first: bool) -> Option<Press> {
+    let id = line.id();
+    let of = |k: &str| line.listed.and_then(|p| p.get(k)).and_then(Value::as_str).unwrap_or("");
+    let name = match line.row {
+        Some(r) => r.name.as_str(),
+        None => Some(of("name")).filter(|n| !n.is_empty()).unwrap_or(id),
+    };
+    let state = match (line.row, line.listed) {
+        (Some(r), listed) => store_state(r, listed, now),
+        (None, Some(p)) => model::plugin_origin(p),
+        (None, None) => String::new(),
+    };
+    let (mut controls, mut presses) = (Vec::new(), Vec::new());
+    if let Some(row) = line.row.filter(|_| now.doing.is_none()) {
+        let label = match row.change() {
+            Some(Change::Install) => Some("Install"),
+            Some(Change::Update) => Some("Update"),
+            // Greyed, with the reason under it.
+            None => row.installed.is_none().then_some("Install"),
+        };
+        if let Some(label) = label {
+            controls.push(RowControl::Btn {
+                id: ("storebtn", id, true),
+                button: Button::new(label, Variant::Primary)
+                    .small()
+                    .enabled(!now.acting && row.change().is_some()),
+            });
+            presses.push(Press::Change);
+        }
+        // Cancel takes it off the list of what is downloaded later.
+        let label = match row.installed {
+            Some(_) => Some("Remove"),
+            None => now.waiting.then_some("Cancel"),
+        };
+        if let Some(label) = label {
+            controls.push(RowControl::Btn {
+                id: ("storebtn", id, false),
+                button: Button::new(label, Variant::Secondary).small().enabled(!now.acting),
+            });
+            presses.push(Press::Remove);
+        }
+    }
+    if line.listed.and_then(|p| p.get("gear")).and_then(Value::as_bool) == Some(true) {
+        controls.push(RowControl::Gear {
+            id,
+            tip: format!("Settings of {name}"),
+        });
+        presses.push(Press::Gear);
+    }
+    let top = f.y + if first { 2.0 } else { 14.0 };
+    let (head_h, hit) = paint_row_head(ui, f, top, name, &crate::i18n::tr_joined(&state), controls);
     let mut y = top + head_h;
-    let why = match (&row.installed, now.refused, &row.why_not) {
-        (Some(_), Some(w), _) => Some(format!("Not loaded: {w}.")),
-        (None, _, Some(w)) => Some(format!("Not available: {w}.")),
-        _ => None,
-    };
-    let may = crate::plugins::wasm::permissions::line(row);
-    let description = Some(row.description.as_str()).filter(|d| !d.is_empty());
-    // Full permission list opens in a hovercard past 2 lines.
-    for (i, (text, lines)) in [(description, 2), (may.as_deref(), 2), (why.as_deref(), 3)]
-        .into_iter()
-        .filter_map(|(text, lines)| Some((text?, lines)))
-        .enumerate()
-    {
-        y += 4.0 + form::desc_info_at(ui, f.x, y + 4.0, f.w, text, lines, ("storedesc", &row.id, i));
+    let description = line.row.map_or(of("description"), |r| r.description.as_str());
+    let mut texts = vec![(description.to_string(), 2)];
+    if let Some(row) = line.row {
+        texts.extend(crate::plugins::wasm::permissions::line(row).map(|t| (t, 2)));
+        texts.extend(store_notes(row, now.refused).into_iter().map(|t| (t, 3)));
+    }
+    // The whole text opens in a hovercard when it is cut.
+    for (i, (text, rows)) in texts.iter().filter(|(t, _)| !t.is_empty()).enumerate() {
+        y += 4.0 + form::desc_info_at(ui, f.x, y + 4.0, f.w, text, *rows, ("storedesc", id, i));
     }
     if let Some(Doing::Installing(step)) = now.doing {
         y += 10.0;
@@ -799,5 +706,90 @@ fn store_row(
         Stroke::new(1.0, style::border_soft()),
     );
     f.y = y + 1.0;
-    pressed
+    hit.and_then(|i| presses.get(i).copied())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::loader::Installed;
+    use crate::plugins::store::Later;
+
+    fn row(installed: Option<&str>, offer: Option<&str>) -> Row {
+        Row {
+            id: "tak".into(),
+            name: "TAK".into(),
+            description: "d".into(),
+            version: offer.unwrap_or("2.0.0").into(),
+            offer: offer.map(|v| (From::Release, format!("sum of {v}"))),
+            installed: installed.map(|v| Installed {
+                id: "tak".into(),
+                version: v.into(),
+                sha256: format!("sum of {v}"),
+                ..Default::default()
+            }),
+            permissions: Vec::new(),
+            why_not: None,
+            too_new: None,
+            later: None,
+        }
+    }
+
+    fn now(running: Option<&str>) -> Now<'_> {
+        Now {
+            running,
+            refused: None,
+            doing: None,
+            looking: false,
+            acting: false,
+            waiting: false,
+            preparing: false,
+        }
+    }
+
+    #[test]
+    fn a_plugin_too_new_for_this_program_says_what_fits() {
+        let mut r = row(Some("2.3.0"), Some("2.0.0"));
+        r.too_new = Some("2026.12.08".into());
+        assert_eq!(store_state(&r, None, &now(None)), "2.3.0 \u{b7} 2.0.0 available");
+        assert_eq!(
+            store_notes(&r, Some("it needs a newer one")),
+            ["2.3.0 needs Corvus GCS 2026.12.08 or newer."],
+            "said once"
+        );
+        r.offer = None;
+        assert_eq!(
+            store_state(&r, None, &now(None)),
+            "2.3.0 \u{b7} not loaded",
+            "nothing is promised that cannot be had"
+        );
+    }
+
+    #[test]
+    fn a_newer_version_for_a_newer_program_is_a_note_and_no_update() {
+        let mut r = row(Some("2.0.0"), Some("2.0.0"));
+        r.later = Some(Later {
+            version: "2.3.0".into(),
+            min_corvus: "2026.12.08".into(),
+        });
+        assert_eq!(
+            store_state(&r, None, &now(Some("sum of 2.0.0"))),
+            "2.0.0 \u{b7} installed"
+        );
+        assert_eq!(store_notes(&r, None), ["2.3.0 needs Corvus GCS 2026.12.08 or newer."]);
+    }
+
+    #[test]
+    fn an_update_and_a_restart_that_is_due_are_told_apart() {
+        let r = row(Some("2.0.0"), Some("2.3.0"));
+        assert_eq!(
+            store_state(&r, None, &now(Some("sum of 2.0.0"))),
+            "2.0.0 \u{b7} 2.3.0 available"
+        );
+        let r = row(Some("2.3.0"), Some("2.3.0"));
+        assert_eq!(
+            store_state(&r, None, &now(Some("sum of 2.0.0"))),
+            "2.3.0 \u{b7} runs after the next start"
+        );
+    }
 }

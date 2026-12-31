@@ -167,11 +167,13 @@
   always change the answer here.
 </p>
 <p>
-  Open <strong>Settings</strong>, <strong>Plugins</strong>. Under
-  <strong>Available plugins</strong> stand all plugins of your version of Corvus.
+  Open <strong>Settings</strong>, <strong>Plugins</strong>. One list holds all plugins of your
+  version of Corvus: first those on this computer, then those you can install.
   <strong>Install</strong> fetches the plugin from its own repository on GitHub, checks it and starts it at once. A bar
   shows how much has arrived, there and at the top right of the other pages. An update
-  or a removal takes effect the next time Corvus starts. The download needs the internet
+  or a removal of a plugin that runs takes effect the next time Corvus starts:
+  <strong>Restart Corvus GCS</strong> above the list does that at once, and is locked while a
+  vehicle is armed. The download needs the internet
   once, so install what you need before you go into the field; after that nothing does.
   Settings of a plugin stay when you remove it.
 </p>
@@ -207,7 +209,7 @@
   from the release <em>plugin</em> in the <a href="#more">plugin's repository</a>, the same one
   for every system. Then choose <strong>Install from file</strong>. Or put a folder named <code>corvus-plugins</code> with
   the files beside the program: they are then offered with the note
-  <em>on this computer</em>, and no download is tried for them. A plugin that was installed
+  <em>on this computer</em>, unless the repository has a newer version. A plugin that was installed
   from there follows what lies there the next time Corvus starts. A build from source offers
   the plugins that were built with it in the same way.
 </p>
@@ -215,8 +217,18 @@
 <p>
   Every plugin names the oldest version of Corvus it runs in, and every later version takes it.
   An update of Corvus leaves your installed plugins as they are: nothing has to be downloaded
-  again. A newer plugin that needs a newer Corvus is not offered to an older one, which goes on
-  getting the last version that fits it. <code>--no-plugins</code> on the command line starts
+  again. An older Corvus goes on getting the last plugin version that runs in it. A newer one that
+  needs a newer Corvus is only named under the plugin, for example
+  <em>2.3.0 needs Corvus GCS 2026.12.08 or newer</em>, with no dot and no button. Nothing is
+  updated without your press: <strong>Update</strong> takes one plugin,
+  <strong>Update all</strong> takes every one that has an update.
+</p>
+<p>
+  Every Corvus on a computer uses the same plugin folder. If you start an older Corvus after a
+  newer one, some installed plugins can be too new for it. They are not loaded, and
+  <strong>Update</strong> replaces such a plugin with the newest one that runs in this Corvus. The older plugin may not read everything the newer one saved. Which plugin
+  version runs in which Corvus stands on the release page of each
+  <a href="#more">plugin's repository</a>. <code>--no-plugins</code> on the command line starts
   Corvus without any installed plugin.
 </p>
 <p>

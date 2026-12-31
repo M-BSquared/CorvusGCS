@@ -6,13 +6,18 @@
 //! places:
 //!
 //! * Beside the program: the folder `corvus-plugins` next to it, or where a build left it
-//!   (`./run.sh`). Needs no network, and is taken first.
+//!   (`./run.sh`). Needs no network, and is taken unless the release has a newer version.
 //! * The plugin's own repository on GitHub: its release [`corvus_package::RELEASE_TAG`], whose
 //!   `plugins-index.json` names the modules, several versions of the plugin if need be. The newest
 //!   one this program is new enough for is taken. Read over HTTPS when the operator opens the
 //!   page. A module is written only after its size and SHA-256 match the list. There is no
 //!   signing key: what is trusted is the plugin's repository on GitHub.
 //! * A file the operator picks, for a computer without internet.
+//!
+//! One rule decides what is on offer, and everything shows and installs that ([`Row::change`]):
+//! the newest version this program can run. It is an update when it is higher than the installed
+//! one, or when the installed one needs a newer program than this and does not run at all (a newer
+//! program shares the folder). Nothing changes without the operator's press.
 //!
 //! What a plugin may do is shown before it is installed, and a module that asks for more than was
 //! shown is not installed.
@@ -31,7 +36,7 @@
 //! What the setup asked for and could not be had, for want of a connection, is written down
 //! ([`WANTED`]) and tried again at the next start.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -111,7 +116,7 @@ impl Source {
             corvus: corvus_core::version::version().to_string(),
             dir: loader::packages_dir()?,
             beside: std::env::current_exe()
-                .map(|exe| beside(&exe, std::env::var_os("APPIMAGE").map(PathBuf::from).as_deref()))
+                .map(|exe| beside(&exe, crate::app::relaunch::appimage().map(|a| a.file).as_deref()))
                 .unwrap_or_default(),
             offered: super::OFFERED,
             sandbox,
@@ -248,8 +253,24 @@ fn release_of(src: &Source, o: &Offered) -> String {
     }
 }
 
-/// The newest module the repository of plugin `o` offers that this program takes.
-pub fn fetch(src: &Source, o: &Offered) -> Result<Entry, String> {
+/// A published version that needs a newer Corvus GCS than this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Later {
+    pub version: String,
+    pub min_corvus: String,
+}
+
+/// What the repository of a plugin holds for this program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    /// The newest module this program takes.
+    pub entry: Option<Entry>,
+    /// A newer one that it does not take.
+    pub later: Option<Later>,
+}
+
+/// Asks the repository of plugin `o` what it holds.
+fn look_up(src: &Source, o: &Offered) -> Result<(Published, Index), String> {
     let list = get(
         &format!("{}/{INDEX_FILE}", release_of(src, o)),
         INDEX_CAP,
@@ -257,8 +278,30 @@ pub fn fetch(src: &Source, o: &Offered) -> Result<Entry, String> {
         &mut |_, _| (),
     )?;
     let index = Index::parse(&list)?;
-    if let Some(best) = index.best(o.id, &src.corvus) {
-        return Ok(best.clone());
+    let entry = index.best(o.id, &src.corvus).cloned();
+    let later = index
+        .newest(o.id)
+        .filter(|n| !n.manifest.fits(&src.corvus))
+        .filter(|n| {
+            entry
+                .as_ref()
+                .is_none_or(|e| is_newer(&n.manifest.version, &e.manifest.version))
+        })
+        .map(|n| Later {
+            version: n.manifest.version.clone(),
+            min_corvus: n.manifest.min_corvus.clone(),
+        });
+    if entry.is_none() && later.is_none() {
+        return Err(NOT_PUBLISHED.into());
+    }
+    Ok((Published { entry, later }, index))
+}
+
+/// The newest module the repository of plugin `o` offers that this program takes.
+pub fn fetch(src: &Source, o: &Offered) -> Result<Entry, String> {
+    let (published, index) = look_up(src, o)?;
+    if let Some(best) = published.entry {
+        return Ok(best);
     }
     Err(match index.needs(o.id) {
         Some(min) => format!("this plugin needs Corvus GCS {min} or newer, this is {}", src.corvus),
@@ -267,12 +310,15 @@ pub fn fetch(src: &Source, o: &Offered) -> Result<Entry, String> {
 }
 
 /// What the repositories of `wanted` answered.
-pub type Answers = BTreeMap<String, Result<Entry, String>>;
+pub type Answers = BTreeMap<String, Result<Published, String>>;
 
 /// Asks them all at once: one that does not answer holds nobody up.
 pub fn fetch_all(src: &Source, wanted: &[Offered]) -> Answers {
     std::thread::scope(|s| {
-        let asked: Vec<_> = wanted.iter().map(|o| (o.id, s.spawn(move || fetch(src, o)))).collect();
+        let asked: Vec<_> = wanted
+            .iter()
+            .map(|o| (o.id, s.spawn(move || look_up(src, o).map(|(p, _)| p))))
+            .collect();
         asked
             .into_iter()
             .map(|(id, t)| {
@@ -345,20 +391,31 @@ impl Meter {
     }
 }
 
+/// Whether plugin version `a` is a later one than `b`.
+fn is_newer(a: &str, b: &str) -> bool {
+    corvus_package::plugin_version(a) > corvus_package::plugin_version(b)
+}
+
 /// Whether `asks` names nothing that `seen` does not.
 fn within(asks: &[String], seen: &[String]) -> bool {
     asks.iter().all(|p| seen.contains(p))
 }
 
-/// Installs plugin `id`: the module beside the program, else the one of the release. `seen` is
-/// what the operator was shown it may do.
-pub fn install(src: &Source, id: &str, seen: &[String], meter: &Meter) -> Result<Done, String> {
+/// Installs plugin `id` from where it was on offer; where that was not known yet, the module
+/// beside the program, else the one of the release. `seen` is what the operator was shown it
+/// may do.
+pub fn install(src: &Source, id: &str, seen: &[String], offer: Option<From>, meter: &Meter) -> Result<Done, String> {
     let o = src
         .offered
         .iter()
         .find(|o| o.id == id)
         .ok_or("there is no such plugin")?;
-    if let Some(l) = find_beside(src, o) {
+    let local = if offer == Some(From::Release) {
+        None
+    } else {
+        find_beside(src, o)
+    };
+    if let Some(l) = local {
         if !within(&l.manifest.permissions, seen) {
             return Err(ASKS_MORE.into());
         }
@@ -428,7 +485,7 @@ fn write_package(src: &Source, m: &Manifest, bytes: &[u8], origin: Option<(&Path
     let module = format!("{}.{}", &sha256[..16], corvus_package::EXTENSION);
     let mut manifest = json!({
         "id": m.id, "name": m.name, "version": m.version, "module": module, "sha256": sha256,
-        "permissions": m.permissions,
+        "permissions": m.permissions, "min_corvus": m.min_corvus,
     });
     if let Some((path, stamp)) = origin {
         manifest["origin"] = json!(path.to_string_lossy());
@@ -540,6 +597,12 @@ pub fn installed(dir: &Path) -> BTreeMap<String, Installed> {
     out
 }
 
+/// The Corvus GCS the installed plugin `m` needs, when `corvus` is too old for it. One whose
+/// need cannot be read is the loader's to tell of.
+fn too_new(m: &Installed, corvus: &str) -> Option<String> {
+    (!m.min_corvus.is_empty() && !corvus_package::fits(&m.min_corvus, corvus)).then(|| m.min_corvus.clone())
+}
+
 /// What still waits to be downloaded, and what the operator saw each may do.
 pub type Wanted = BTreeMap<String, Vec<String>>;
 
@@ -585,6 +648,14 @@ pub enum From {
     Release,
 }
 
+/// What a press on a plugin's button would do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Install,
+    /// To a higher version, or from one that needs a newer Corvus GCS to the newest that runs.
+    Update,
+}
+
 /// A line of the store's list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
@@ -599,20 +670,27 @@ pub struct Row {
     pub installed: Option<Installed>,
     /// What the version on offer may do.
     pub permissions: Vec<String>,
-    /// Why it cannot be had, when its repository could say.
+    /// Why it cannot be had, when its repository could not say.
     pub why_not: Option<String>,
+    /// The Corvus GCS the installed one needs, when this one is too old for it.
+    pub too_new: Option<String>,
+    /// A newer version, for a newer Corvus GCS than this one.
+    pub later: Option<Later>,
 }
 
 impl Row {
-    /// Another module than the installed one is on offer, and no older one.
-    pub fn update_available(&self) -> bool {
-        match (&self.installed, &self.offer) {
-            (Some(m), Some((_, sha256))) => {
-                m.sha256 != *sha256
-                    && corvus_package::plugin_version(&self.version) >= corvus_package::plugin_version(&m.version)
-            }
-            _ => false,
+    /// What can be done with the version on offer. The same version built again is no update.
+    pub fn change(&self) -> Option<Change> {
+        self.offer.as_ref()?;
+        match &self.installed {
+            None => Some(Change::Install),
+            Some(m) => (self.too_new.is_some() || is_newer(&self.version, &m.version)).then_some(Change::Update),
         }
+    }
+
+    /// Whether [`Row::change`] is an update.
+    pub fn update_available(&self) -> bool {
+        self.change() == Some(Change::Update)
     }
 
     /// What the version on offer may do that the installed one may not.
@@ -630,8 +708,8 @@ impl Row {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Act {
-    /// With what the operator was shown it may do.
-    Install(String, Vec<String>),
+    /// With what the operator was shown it may do, and where it was on offer.
+    Install(String, Vec<String>, Option<From>),
     File(PathBuf),
     Remove(String),
 }
@@ -640,7 +718,7 @@ impl Act {
     /// What it is about, for a message.
     fn subject(&self) -> String {
         match self {
-            Act::Install(id, _) | Act::Remove(id) => id.clone(),
+            Act::Install(id, ..) | Act::Remove(id) => id.clone(),
             Act::File(p) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         }
     }
@@ -680,6 +758,11 @@ pub struct Store {
     entries: Option<Answers>,
     fetch_enabled: bool,
     have: BTreeMap<String, Installed>,
+    /// The Corvus GCS each installed module needs, by its checksum, where an earlier version
+    /// did not write it down: read out of the module once.
+    needs: HashMap<String, String>,
+    /// The list turned out to be older than what is published.
+    outdated: bool,
     /// What waits for its download, also across starts.
     wanted: Wanted,
     job: Option<Job>,
@@ -711,6 +794,8 @@ impl Store {
             entries: None,
             fetch_enabled: true,
             have: BTreeMap::new(),
+            needs: HashMap::new(),
+            outdated: false,
             job: None,
             waiting: VecDeque::new(),
             asked: 0,
@@ -767,13 +852,8 @@ impl Store {
         if let Some(found) = self.scan.as_ref().and_then(Pending::take) {
             self.scan = None;
             self.look();
-            // What lies beside the program is not asked for.
-            let wanted: Vec<Offered> = self
-                .offered()
-                .iter()
-                .filter(|o| !found.contains_key(o.id))
-                .copied()
-                .collect();
+            // Also for what lies beside the program: the release may have a newer one.
+            let wanted: Vec<Offered> = self.offered().to_vec();
             match &self.source {
                 Some(src) if self.fetch_enabled && !wanted.is_empty() => {
                     let src = src.clone();
@@ -793,25 +873,30 @@ impl Store {
                 self.over += 1;
                 match (r, &act) {
                     (Ok((id, _)), Act::Remove(_)) => {
-                        self.say(format!("{id} was removed. Restart Corvus GCS to finish."), true)
+                        let name = self.name_of(&id);
+                        self.say(format!("{name} was removed. Restart Corvus GCS to finish."), true)
                     }
                     (Ok(done), _) => {
                         self.forget(&done.0);
                         self.done.push_back(done);
                     }
-                    (Err(e), Act::Install(id, _)) if self.wanted.contains_key(id) => {
-                        let name = self
-                            .offered()
-                            .iter()
-                            .find(|o| o.id == id)
-                            .map_or(id.as_str(), |o| o.name);
+                    (Err(e), Act::Install(id, ..)) if self.wanted.contains_key(id) => {
+                        let name = self.name_of(id);
                         let text = format!("{name} is not downloaded yet: {e}. It is tried again at the next start.");
                         self.say(text, false)
                     }
-                    (Err(e), _) => self.say(format!("{}: {e}.", act.subject()), false),
+                    (Err(e), _) => {
+                        // Not for a lost connection: asking again would only wait again.
+                        self.outdated |= matches!(act, Act::Install(..)) && !e.starts_with(UNREACHED);
+                        self.say(format!("{}: {e}.", self.name_of(&act.subject())), false)
+                    }
                 }
                 self.look();
             }
+        }
+        if self.outdated && !self.busy() {
+            self.outdated = false;
+            self.refresh(ctx);
         }
         if self.job.is_none() {
             if let (Some(act), Some(src)) = (self.waiting.pop_front(), self.source.clone()) {
@@ -825,7 +910,7 @@ impl Store {
                 });
                 let m = meter.clone();
                 let answer = Pending::spawn(ctx, move || match what {
-                    Act::Install(id, seen) => install(&src, &id, &seen, &m),
+                    Act::Install(id, seen, offer) => install(&src, &id, &seen, offer, &m),
                     Act::File(path) => install_file(&src, &path),
                     Act::Remove(id) => remove(&src.dir, &id).map(|()| (id, String::new())),
                 });
@@ -835,7 +920,28 @@ impl Store {
     }
 
     fn look(&mut self) {
-        self.have = self.source.as_ref().map(|s| installed(&s.dir)).unwrap_or_default();
+        let Some(src) = &self.source else {
+            return;
+        };
+        self.have = installed(&src.dir);
+        let mut needs = HashMap::new();
+        for (id, m) in self.have.iter_mut().filter(|(_, m)| m.min_corvus.is_empty()) {
+            let min = self.needs.remove(&m.sha256).unwrap_or_else(|| {
+                read_module(&src.dir.join(id).join(&m.module))
+                    .and_then(|bytes| Manifest::of_module(&bytes))
+                    .map(|found| found.min_corvus)
+                    .unwrap_or_default()
+            });
+            m.min_corvus.clone_from(&min);
+            needs.insert(m.sha256.clone(), min);
+        }
+        self.needs = needs;
+    }
+
+    /// What the operator knows plugin `id` by.
+    pub fn name_of(&self, id: &str) -> String {
+        let offered = self.offered().iter().find(|o| o.id == id);
+        offered.map_or_else(|| id.to_string(), |o| o.name.to_string())
     }
 
     /// The next plugin whose install has finished, once.
@@ -866,18 +972,23 @@ impl Store {
         self.job.is_some() || self.list.is_some() || self.scan.is_some() || !self.waiting.is_empty()
     }
 
+    /// Whether something is being installed or removed.
+    pub fn acting(&self) -> bool {
+        self.job.is_some() || !self.waiting.is_empty()
+    }
+
     /// Whether something is done or about to be done with plugin `id`.
     pub fn working_on(&self, id: &str) -> bool {
         self.job
             .iter()
             .map(|j| &j.act)
             .chain(&self.waiting)
-            .any(|a| matches!(a, Act::Install(x, _) | Act::Remove(x) if x == id))
+            .any(|a| matches!(a, Act::Install(x, ..) | Act::Remove(x) if x == id))
     }
 
     /// What is being done for plugin `id`.
     pub fn doing(&self, id: &str) -> Option<Doing> {
-        let about = |a: &Act| matches!(a, Act::Install(x, _) | Act::Remove(x) if x == id);
+        let about = |a: &Act| matches!(a, Act::Install(x, ..) | Act::Remove(x) if x == id);
         match &self.job {
             Some(j) if about(&j.act) => Some(match j.act {
                 Act::Remove(_) => Doing::Removing,
@@ -890,10 +1001,8 @@ impl Store {
     /// The install under way, when one is.
     pub fn progress(&self) -> Option<Progress> {
         let j = self.job.as_ref().filter(|j| !matches!(j.act, Act::Remove(_)))?;
-        let subject = j.act.subject();
-        let name = self.offered().iter().find(|o| o.id == subject);
         Some(Progress {
-            name: name.map_or(subject, |o| o.name.to_string()),
+            name: self.name_of(&j.act.subject()),
             step: j.meter.now(),
             nth: self.over + 1,
             of: self.asked,
@@ -944,8 +1053,14 @@ impl Store {
             .iter()
             .map(|o| {
                 let answer = self.entries.as_ref().and_then(|e| e.get(o.id));
-                let entry = answer.and_then(|a| a.as_ref().ok());
-                let beside = self.beside.as_ref().and_then(|b| b.get(o.id));
+                let published = answer.and_then(|a| a.as_ref().ok());
+                let entry = published.and_then(|p| p.entry.as_ref());
+                let beside = self
+                    .beside
+                    .as_ref()
+                    .and_then(|b| b.get(o.id))
+                    .filter(|l| !entry.is_some_and(|e| is_newer(&e.manifest.version, &l.manifest.version)));
+                let installed = self.have.get(o.id).cloned();
                 let (offer, version, permissions) = match (beside, entry) {
                     (Some(l), _) => (
                         Some((From::Beside, l.sha256.clone())),
@@ -963,13 +1078,19 @@ impl Store {
                         o.permissions.iter().map(|p| p.to_string()).collect(),
                     ),
                 };
+                let later = published
+                    .and_then(|p| p.later.clone())
+                    // What is installed says it itself.
+                    .filter(|l| !installed.as_ref().is_some_and(|m| !is_newer(&l.version, &m.version)));
                 Row {
                     id: o.id.into(),
                     name: o.name.into(),
                     description: o.description.into(),
                     version,
                     offer,
-                    installed: self.have.get(o.id).cloned(),
+                    too_new: installed.as_ref().and_then(|m| too_new(m, &src.corvus)),
+                    installed,
+                    later,
                     permissions,
                     why_not: answer
                         .and_then(|a| a.as_ref().err())
@@ -991,8 +1112,10 @@ impl Store {
                     version: m.version.clone(),
                     offer: None,
                     permissions: m.permissions.clone(),
+                    too_new: too_new(m, &src.corvus),
                     installed: Some(m.clone()),
                     why_not: None,
+                    later: None,
                 });
             }
         }
@@ -1000,27 +1123,27 @@ impl Store {
         rows
     }
 
-    /// What the operator sees plugin `id` may do.
-    fn shown(&self, id: &str) -> Vec<String> {
+    /// What the operator sees plugin `id` may do, and where it is on offer.
+    fn shown(&self, id: &str) -> (Vec<String>, Option<From>) {
         self.rows()
             .into_iter()
             .find(|r| r.id == id)
-            .map(|r| r.permissions)
+            .map(|r| (r.permissions, r.offer.map(|(from, _)| from)))
             .unwrap_or_default()
     }
 
     /// Installs or updates plugin `id`; one thing at a time, in the order asked.
     pub fn install(&mut self, id: &str) {
         if !self.working_on(id) {
-            let seen = self.shown(id);
-            self.queue(Act::Install(id.to_string(), seen));
+            let (seen, offer) = self.shown(id);
+            self.queue(Act::Install(id.to_string(), seen, offer));
         }
     }
 
     /// [`install`](Self::install) for the setup: asked for once, it is tried again at later
     /// starts until it is there, since a station may be set up without a connection.
     pub fn install_when_possible(&mut self, id: &str) {
-        let seen = self.shown(id);
+        let (seen, _) = self.shown(id);
         self.wanted.insert(id.to_string(), seen);
         self.keep_wanted();
         self.install(id);
@@ -1041,7 +1164,7 @@ impl Store {
         let waiting: Vec<(String, Vec<String>)> = self.wanted.clone().into_iter().collect();
         for (id, seen) in waiting {
             if !self.working_on(&id) {
-                self.queue(Act::Install(id, seen));
+                self.queue(Act::Install(id, seen, None));
             }
         }
     }
@@ -1229,7 +1352,7 @@ mod tests {
     }
 
     fn get_it(src: &Source) -> Result<Done, String> {
-        install(src, "vibration", &seen(), &Meter::default())
+        install(src, "vibration", &seen(), None, &Meter::default())
     }
 
     #[test]
@@ -1552,6 +1675,107 @@ mod tests {
                     o.id
                 );
             }
+        }
+    }
+
+    fn listed(src: &Source) -> (Store, Row) {
+        let ctx = egui::Context::default();
+        let mut store = Store::with_source(Some(src.clone()));
+        store.want(&ctx);
+        until(&mut store, &ctx, "the list", |s| !s.busy());
+        let row = store.rows().remove(0);
+        (store, row)
+    }
+
+    fn put_in(src: &Source, m: &Manifest) {
+        write_package(src, m, &module(m), None).unwrap();
+    }
+
+    #[test]
+    fn a_plugin_too_new_for_this_program_is_updated_to_the_newest_that_runs() {
+        let ctx = egui::Context::default();
+        let newer = manifest("2.3.0", "2026.12.08", &["telemetry.rates"]);
+        let src = source(serve(release(&[usual(), module(&newer)], None)), "fit");
+        put_in(&src, &newer);
+        // As an earlier version wrote it down, without what it needs.
+        let file = src.dir.join("vibration").join(loader::MANIFEST);
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("min_corvus");
+        std::fs::write(&file, v.to_string()).unwrap();
+
+        let (mut store, row) = listed(&src);
+        assert_eq!(row.change(), Some(Change::Update));
+        assert_eq!(
+            (row.version.as_str(), row.too_new.as_deref()),
+            ("2.0.0", Some("2026.12.08"))
+        );
+        assert_eq!(store.updates_available(), 1);
+        assert_eq!(row.later, None, "the installed one says it itself");
+        store.install("vibration");
+        until(&mut store, &ctx, "the install", |s| !s.busy());
+        assert_eq!(installed(&src.dir)["vibration"].version, "2.0.0");
+        let row = store.rows().remove(0);
+        assert_eq!((row.change(), row.too_new), (None, None));
+        assert_eq!(store.updates_available(), 0, "and it stays quiet from then on");
+        clean(&src);
+    }
+
+    #[test]
+    fn a_version_for_a_newer_program_is_told_of_and_never_offered() {
+        let newer = module(&manifest("2.3.0", "2026.12.08", &["telemetry.rates"]));
+        let src = source(serve(release(&[usual(), newer.clone()], None)), "later");
+        put_in(&src, &manifest("2.0.0", NOW, &["telemetry.rates"]));
+        let (store, row) = listed(&src);
+        assert_eq!((row.change(), store.updates_available()), (None, 0));
+        let later = Later {
+            version: "2.3.0".into(),
+            min_corvus: "2026.12.08".into(),
+        };
+        assert_eq!(row.later.as_ref(), Some(&later));
+        clean(&src);
+        // Nothing for this program at all: no failure of the download either.
+        let src = source(serve(release(&[newer], None)), "only-later");
+        let (store, row) = listed(&src);
+        assert_eq!((row.change(), row.later), (None, Some(later)));
+        assert_eq!(store.problem(), None);
+        clean(&src);
+    }
+
+    #[test]
+    fn the_same_version_built_again_is_no_update() {
+        let mut again = manifest("2.0.0", NOW, &["telemetry.rates"]);
+        again.description = "built on another computer".into();
+        let src = source(serve(release(&[usual()], None)), "again");
+        put_in(&src, &again);
+        let (store, row) = listed(&src);
+        assert_ne!(row.installed.as_ref().unwrap().sha256, row.offer.as_ref().unwrap().1);
+        assert_eq!((row.change(), store.updates_available()), (None, 0));
+        clean(&src);
+    }
+
+    #[test]
+    fn a_newer_release_is_taken_over_what_lies_beside_the_program() {
+        let ctx = egui::Context::default();
+        let newer = module(&manifest("2.5.0", NOW, &["telemetry.rates"]));
+        for (tag, published, version, from) in [
+            ("over", newer, "2.5.0", From::Release),
+            ("same", usual(), "2.0.0", From::Beside),
+        ] {
+            let src = source(serve(release(&[published], None)), tag);
+            std::fs::create_dir_all(&src.beside[0]).unwrap();
+            let name = corvus_package::built_name(&OFFERED[0].package());
+            std::fs::write(src.beside[0].join(name), usual()).unwrap();
+            let (mut store, row) = listed(&src);
+            assert_eq!(row.offer.as_ref().map(|o| o.0), Some(from));
+            assert_eq!(row.version, version, "what is shown");
+            store.install("vibration");
+            until(&mut store, &ctx, "the install", |s| !s.busy());
+            assert_eq!(
+                installed(&src.dir)["vibration"].version,
+                version,
+                "is what is installed"
+            );
+            clean(&src);
         }
     }
 

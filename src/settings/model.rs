@@ -574,7 +574,52 @@ pub fn plugin_origin(p: &Value) -> String {
     )
 }
 
-/// The rows of Settings, Plugins: what the backend lists, each marked with
+/// A plugin in Settings, Plugins: what the store knows of it, what the backend and the registry
+/// know, or both.
+pub struct PluginLine<'a> {
+    pub row: Option<&'a crate::plugins::store::Row>,
+    pub listed: Option<&'a Value>,
+}
+
+impl PluginLine<'_> {
+    pub fn id(&self) -> &str {
+        match self.row {
+            Some(r) => &r.id,
+            None => self
+                .listed
+                .and_then(|p| p.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        }
+    }
+}
+
+/// The one list of Settings, Plugins: every plugin once, first what is on this computer, then
+/// what can be installed.
+pub fn plugin_lines<'a>(
+    rows: &'a [crate::plugins::store::Row],
+    listed: &'a [Value],
+    runs: impl Fn(&str) -> bool,
+) -> Vec<PluginLine<'a>> {
+    let id_of = |p: &'a Value| p.get("id").and_then(Value::as_str).unwrap_or("");
+    let (here, on_offer): (Vec<_>, Vec<_>) = rows
+        .iter()
+        .map(|r| PluginLine {
+            row: Some(r),
+            listed: listed.iter().find(|p| id_of(p) == r.id),
+        })
+        .partition(|l| l.row.is_some_and(|r| r.installed.is_some()) || runs(l.id()));
+    let others = listed
+        .iter()
+        .filter(|p| !rows.iter().any(|r| r.id == id_of(p)))
+        .map(|p| PluginLine {
+            row: None,
+            listed: Some(p),
+        });
+    here.into_iter().chain(others).chain(on_offer).collect()
+}
+
+/// What Settings, Plugins knows beside the store: what the backend lists, each marked with
 /// what the registry knows of it (loaded, in a tab, has a gear), then the
 /// compiled-in plugins the backend does not list. A plugin of the backend's
 /// folder that is not compiled in cannot run here and reads "not loaded".
@@ -954,5 +999,32 @@ mod tests {
         for (t, id) in THEMES.iter().zip(crate::ui::style::THEME_IDS) {
             assert_eq!(t.0, id);
         }
+    }
+
+    #[test]
+    fn every_plugin_is_on_the_list_once_and_what_is_here_comes_first() {
+        use crate::plugins::{loader::Installed, store::Row};
+        let row = |id: &str, installed: bool| Row {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            version: "1.0.0".into(),
+            offer: None,
+            installed: installed.then(Installed::default),
+            permissions: Vec::new(),
+            why_not: None,
+            too_new: None,
+            later: None,
+        };
+        let rows = [row("a", false), row("b", true), row("c", false)];
+        let listed = [
+            json!({"id": "folder", "loaded": false}),
+            json!({"id": "b", "gear": true}),
+        ];
+        // "c" was removed and runs until the next start.
+        let lines = plugin_lines(&rows, &listed, |id| id == "c");
+        let ids: Vec<&str> = lines.iter().map(PluginLine::id).collect();
+        assert_eq!(ids, ["b", "c", "folder", "a"]);
+        assert!(lines[0].row.is_some() && lines[0].listed.is_some());
     }
 }

@@ -628,9 +628,7 @@ impl Session {
             .filter(|r| offered.contains(&r.id.as_str()) && self.picked.contains(&r.id))
             .filter(|r| {
                 let missing = r.installed.is_none();
-                loading
-                    || (r.offer.is_some() && (missing || r.update_available()))
-                    || (missing && self.used.contains(&r.id))
+                loading || r.change().is_some() || (missing && self.used.contains(&r.id))
             })
             .map(|r| r.id)
             .collect()
@@ -703,7 +701,7 @@ impl Session {
 
     fn plugin_rows(&mut self, ui: &mut egui::Ui, f: &mut Form, rows: &[crate::plugins::store::Row], loading: bool) {
         for (i, row) in rows.iter().enumerate() {
-            let installed = row.installed.is_some() && !row.update_available();
+            let installed = row.installed.is_some() && row.change().is_none();
             let remembered = self.used.contains(&row.id);
             let available = !installed && (row.offer.is_some() || remembered);
             let why = if installed {

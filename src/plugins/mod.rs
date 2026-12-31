@@ -46,7 +46,7 @@ pub const STOPPED: &str = "The plugin stopped after an internal error. The rest 
 
 /// What the operator reads when installed plugins were left out for needing a newer program.
 pub const NEEDS_NEWER: &str =
-    "Some installed plugins need a newer version of Corvus GCS and are not loaded. Settings, Plugins says which.";
+    "Some installed plugins need a newer Corvus GCS and are not loaded. Update them in Settings, Plugins.";
 
 /// A save of one option still on its way: what to put back if it fails.
 struct Saving {
@@ -173,12 +173,6 @@ impl Registry {
         let mut registry = Registry::with_plugins(server, ctx, config, plugins);
         registry.sandbox = Some(sandbox.clone());
         registry.packaged = packaged;
-        if found.refused.iter().any(|r| r.needs_newer) {
-            registry
-                .out
-                .notices
-                .push(("Plugins".into(), "warning", NEEDS_NEWER.into()));
-        }
         registry.refused = found.refused;
         if !found.waiting.is_empty() {
             registry.preparing = Some(preparing::Preparing::start(sandbox.clone(), ctx, found.waiting));
@@ -235,20 +229,21 @@ impl Registry {
                 return;
             };
             self.refused.retain(|r| r.id != id);
+            let name = self.store.name_of(&id);
             if self.index_of(&id).is_some() {
                 let same = loader::read_manifest(&dir.join(&id))
                     .is_ok_and(|m| self.package_of(&id) == Some(m.sha256.as_str()));
                 let text = if same {
-                    format!("{id} {version} is installed and ready.")
+                    format!("{name} {version} is installed and ready.")
                 } else {
-                    format!("{id} {version} is installed. Restart Corvus GCS to load it.")
+                    format!("{name} {version} is installed. Restart Corvus GCS to load it.")
                 };
                 self.store.say(text, true);
                 continue;
             }
             let Some(sandbox) = self.sandbox.clone() else {
                 self.store
-                    .say(format!("{id}: plugins cannot run on this computer."), false);
+                    .say(format!("{name}: plugins cannot run on this computer."), false);
                 continue;
             };
             match loader::load_package(&sandbox, &dir, &id) {
@@ -257,10 +252,11 @@ impl Registry {
                         preparing.forget(&id);
                     }
                     self.add(p);
-                    self.store.say(format!("{id} {version} is installed and ready."), true);
+                    self.store
+                        .say(format!("{name} {version} is installed and ready."), true);
                 }
                 Err(r) => {
-                    let text = format!("{id}: {}.", r.why);
+                    let text = format!("{name}: {}.", r.why);
                     self.store.say(text, false);
                     self.refused.push(r);
                 }
@@ -312,6 +308,22 @@ impl Registry {
                 }
             }
         }
+    }
+
+    /// Whether an installed plugin was left out because it needs a newer Corvus GCS.
+    pub fn some_need_newer(&self) -> bool {
+        self.refused.iter().any(|r| r.needs_newer)
+    }
+
+    /// Whether an update or a removal of a plugin that runs waits for the next start.
+    pub fn restart_due(&self, rows: &[store::Row]) -> bool {
+        // From what runs: one that was installed from a file has no row any more once it is removed.
+        self.packaged.iter().any(|(id, sha)| {
+            rows.iter()
+                .find(|r| r.id == *id)
+                .and_then(|r| r.installed.as_ref())
+                .is_none_or(|m| m.sha256 != *sha)
+        })
     }
 
     /// Whether installed plugin `id` is still being compiled.
@@ -833,6 +845,33 @@ mod tests {
         fn mcp_take(&mut self, _token: u64) -> Option<Result<Value, String>> {
             None
         }
+    }
+
+    /// One from a file is on no list, so nothing of it is left there once it is removed.
+    #[test]
+    fn a_restart_is_due_while_something_else_runs_than_what_is_installed() {
+        let row = |id: &str, sha256: &str| store::Row {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            version: "1.0.0".into(),
+            offer: None,
+            installed: Some(loader::Installed {
+                sha256: sha256.into(),
+                ..Default::default()
+            }),
+            permissions: Vec::new(),
+            why_not: None,
+            too_new: None,
+            later: None,
+        };
+        let ctx = egui::Context::default();
+        let mut r = Registry::with_plugins(Server::local(1), &ctx, &json!({}), Vec::new());
+        assert!(!r.restart_due(&[row("new", "a")]), "a new one starts at once");
+        r.packaged = vec![("from-file".into(), "a".into())];
+        assert!(!r.restart_due(&[row("from-file", "a")]));
+        assert!(r.restart_due(&[row("from-file", "b")]), "updated");
+        assert!(r.restart_due(&[]), "removed");
     }
 
     #[test]

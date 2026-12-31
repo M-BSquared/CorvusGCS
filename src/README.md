@@ -434,13 +434,25 @@ Packages live in `~/.corvus/plugins-wasm/<id>/` on the computer the window runs 
 one rename. A module comes from (`src/plugins/store.rs`):
 
 * **beside the program**: the folder it is in and `corvus-plugins` in it, beside it, beside the
-  `.app` and beside the AppImage. `./run.sh` and the build scripts fill it. Taken first, and a
-  rebuilt module is followed at the next start.
+  `.app` and beside the AppImage. `./run.sh` and the build scripts fill it. Taken unless the
+  release has a higher version, and a rebuilt module is followed at the next start. A plugin that
+  was installed from a release is not followed: to go over to the local build of the same version,
+  remove it and install it again.
 * **the plugin's repository**: the release `plugin` there, whose `plugins-index.json` names the
   modules, several versions if need be. The newest one this program is new enough for is taken.
   Size and SHA-256 are checked against the list. There is no signing key: what is trusted is the
   plugin's repository on GitHub.
 * **a file** the operator picks.
+
+**What is an update.** `Row::change` is the one rule, for the dots, the list, the setup and the
+install: on offer is the newest version this program can run. It is an update when its number is
+higher than the installed one, or when the installed one needs a newer Corvus GCS and does not run
+(an older program was started on the same folder). The same version built again is none, so
+`plugin.yml` refuses to publish a changed module under a published version. A published version for
+a newer Corvus GCS is a note (`Later`). The text of each plugin's release has the table of versions,
+made from its `plugins-index.json`; `min_corvus` in `plugin.json` is the only place to say it.
+**Restart Corvus GCS** (`src/app/relaunch.rs`) closes the window on the normal exit path and starts
+the program again as its last step; it is locked while any vehicle is armed.
 
 **What an earlier version had.** Up to 2026.11.83 the plugins were part of the program; 92 and 93
 installed native libraries under `~/.corvus/plugin-packages`, which is left as it is so that going

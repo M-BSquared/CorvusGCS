@@ -116,7 +116,7 @@ pub fn says(name: &str) -> String {
 /// something, what it adds. `None` when it may do nothing of the kind.
 pub fn line(row: &crate::plugins::store::Row) -> Option<String> {
     let new = row.new_permissions();
-    let (head, names): (&str, Vec<&str>) = if row.update_available() && !new.is_empty() {
+    let (head, names): (&str, Vec<&str>) = if row.change().is_some() && !new.is_empty() {
         ("New with this update:", new)
     } else if row.permissions.is_empty() {
         return None;

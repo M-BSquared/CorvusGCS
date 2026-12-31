@@ -171,6 +171,10 @@ pub struct SettingsPage {
     touch_request: Option<bool>,
     /// A factory reset went through: the window forgets what it remembered.
     reset_request: bool,
+    /// Restart Corvus GCS was pressed.
+    restart_request: bool,
+    /// A vehicle is armed, so nothing here restarts the program. The window says so.
+    pub restart_blocked: bool,
     /// The full screen switch was pressed.
     fullscreen_request: Option<bool>,
     cfg: Value,
@@ -212,6 +216,8 @@ impl SettingsPage {
             server,
             touch_request: None,
             reset_request: false,
+            restart_request: false,
+            restart_blocked: false,
             fullscreen_request: None,
             cfg: config.clone(),
             slid: None,
@@ -326,6 +332,11 @@ impl SettingsPage {
     /// True once after a factory reset.
     pub fn take_reset(&mut self) -> bool {
         std::mem::take(&mut self.reset_request)
+    }
+
+    /// True once after Restart Corvus GCS was pressed.
+    pub fn take_restart(&mut self) -> bool {
+        std::mem::take(&mut self.restart_request)
     }
 
     /// The tablet mode switch, once, when it was pressed.

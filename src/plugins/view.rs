@@ -66,12 +66,17 @@ impl Registry {
         let cards: Vec<usize> = self.by_place().into_iter().filter(|&i| !self.is_part(i)).collect();
         let preparing = self.preparing();
         let shown: Vec<usize> = cards.iter().copied().filter(|&i| !self.in_tab(i)).collect();
+        let note = if preparing {
+            Some(PREPARING)
+        } else {
+            self.some_need_newer().then_some(super::NEEDS_NEWER)
+        };
         if shown.is_empty() {
             crate::panel::plugins_empty(
                 ui,
                 rect,
-                if preparing {
-                    PREPARING
+                if let Some(note) = note {
+                    note
                 } else if cards.is_empty() {
                     "Extensions and tools plug in here."
                 } else {
@@ -93,8 +98,8 @@ impl Registry {
                 let cw = (w - GRID_GAP * (cols as f32 - 1.0)) / cols as f32;
                 let mut y = top + GRID_PAD;
                 // Above the cards, where it is seen without scrolling.
-                if preparing {
-                    let g = kit::wrapped_weight(ui, PREPARING, 12.0, Weight::W400, style::text_3(), w, 1.4);
+                if let Some(note) = note {
+                    let g = kit::wrapped_weight(ui, note, 12.0, Weight::W400, style::text_3(), w, 1.4);
                     let h = g.size().y;
                     ui.painter()
                         .galley(Pos2::new(rect.left() + GRID_PAD, y), g, style::text_3());
