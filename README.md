@@ -15,7 +15,7 @@
 
 <div align="center">
   <!-- corvus:version-badge -->
-  <img src="https://img.shields.io/badge/Version-2026.12.42-f7ebe1?style=for-the-badge" height="28" alt="Version 2026.12.42" />
+  <img src="https://img.shields.io/badge/Version-2026.12.43-f7ebe1?style=for-the-badge" height="28" alt="Version 2026.12.43" />
   <img width="8" />
   <a href="https://www.rust-lang.org/" target="_blank"><img src="https://img.shields.io/badge/%E2%80%8B-Rust-CE412B?logo=rust&logoColor=white&style=for-the-badge" height="28" alt="Rust" /></a>
   <img width="8" />
@@ -26,9 +26,9 @@
   <br>
   <!-- <img src="https://img.shields.io/badge/%F0%9F%A4%96-Vibe%20Coded-5B2C6F?style=for-the-badge" height="28" alt="Vibe Coded" />
   <img width="8" /> -->
-  <img src="https://img.shields.io/badge/Lines%20of%20Code-176k-1F6FEB?style=for-the-badge" height="28" alt="Lines of code: 176k" />
+  <img src="https://img.shields.io/badge/Lines%20of%20Code-217k-1F6FEB?style=for-the-badge" height="28" alt="Lines of code: 217k" />
   <img width="8" />
-  <img src="https://img.shields.io/badge/Tests-44k%20lines%20%C2%B7%20284%20files-18a4de?style=for-the-badge" height="28" alt="Tests: 44k lines across 284 files" />
+  <img src="https://img.shields.io/badge/Tests-67k%20lines%20%C2%B7%20388%20files-18a4de?style=for-the-badge" height="28" alt="Tests: 67k lines across 388 files" />
   <img width="8" />
   <img src="https://img.shields.io/badge/%F0%9F%A4%96-Vibe%20Coded-5B2C6F?style=for-the-badge" height="28" alt="Vibe Coded" />
   <br>
