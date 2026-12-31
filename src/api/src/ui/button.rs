@@ -11,6 +11,8 @@ use crate::ui::style::{self, Weight};
 /// Seconds a button takes to blend between resting and hovered colours.
 const HOVER_FADE: f32 = 0.12;
 
+const HINT_GAP: f32 = 7.0;
+
 /// `.btn[data-variant]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Variant {
@@ -43,6 +45,14 @@ pub struct Button<'a> {
     pub icon_gap: Option<(f32, f32)>,
     /// `justify-content: flex-start`: the content starts at the left padding.
     pub start: bool,
+    /// The key that presses it, drawn faintly after the label.
+    pub hint: &'static str,
+    /// The button X presses in a question, when it is not the first quiet one.
+    pub rejects: bool,
+    /// A key of its own in a question, with the letter to show for it.
+    pub shortcut: Option<(egui::Key, &'static str)>,
+    /// Ends in half circles, for a button inside a pill.
+    pub round: bool,
 }
 
 impl<'a> Button<'a> {
@@ -58,6 +68,10 @@ impl<'a> Button<'a> {
             pad: None,
             icon_gap: None,
             start: false,
+            hint: "",
+            rejects: false,
+            shortcut: None,
+            round: false,
         }
     }
     /// The content at the left instead of the middle.
@@ -93,6 +107,35 @@ impl<'a> Button<'a> {
         self
     }
 
+    pub fn round(mut self) -> Self {
+        self.round = true;
+        self
+    }
+
+    /// The button that says no.
+    pub fn reject(mut self) -> Self {
+        self.rejects = true;
+        self
+    }
+
+    /// Pressed by `key` in a question, besides Y and X.
+    pub fn key(mut self, key: egui::Key, letter: &'static str) -> Self {
+        self.shortcut = Some((key, letter));
+        self
+    }
+
+    fn hint_galley(&self, ui: &egui::Ui, color: Color32) -> Option<Arc<Galley>> {
+        let size = if self.small { 10.0 } else { 11.0 };
+        let faint = color.gamma_multiply(0.45);
+        (!self.hint.is_empty()).then(|| style::galley(ui, self.hint, size, Weight::W600, faint, 0.0))
+    }
+
+    /// The room the key hint takes after the label.
+    fn hint_width(&self, ui: &egui::Ui) -> f32 {
+        self.hint_galley(ui, style::text_1())
+            .map_or(0.0, |g| HINT_GAP + g.size().x)
+    }
+
     fn text(&self, ui: &egui::Ui, color: Color32) -> Arc<Galley> {
         let size = if self.small { 11.0 } else { 12.0 };
         style::galley(ui, self.label, size, self.weight, color, 0.1)
@@ -106,7 +149,7 @@ impl<'a> Button<'a> {
         } else {
             0.0
         };
-        2.0 + 2.0 * pad + icon + self.text(ui, style::text_1()).size().x
+        2.0 + 2.0 * pad + icon + self.text(ui, style::text_1()).size().x + self.hint_width(ui)
     }
 
     /// Its height at its natural size.
@@ -194,10 +237,15 @@ impl<'a> Button<'a> {
         let painter = ui.painter();
         {
             let r = rect;
-            painter.rect_filled(r, style::RADIUS_BTN, fade(fill));
+            let radius = if self.round {
+                egui::CornerRadius::from(r.height() / 2.0)
+            } else {
+                style::RADIUS_BTN.into()
+            };
+            painter.rect_filled(r, radius, fade(fill));
             painter.rect_stroke(
                 r,
-                style::RADIUS_BTN,
+                radius,
                 Stroke::new(stroke.width, fade(stroke.color)),
                 egui::StrokeKind::Inside,
             );
@@ -209,7 +257,7 @@ impl<'a> Button<'a> {
         } else {
             0.0
         };
-        let total = icon_w + gap + g.size().x;
+        let total = icon_w + gap + g.size().x + self.hint_width(ui);
         let x = if self.start {
             rect.left() + 1.0 + self.pad.map_or(if self.small { 11.0 } else { 14.0 }, |p| p.1)
         } else {
@@ -219,11 +267,16 @@ impl<'a> Button<'a> {
             let r = Rect::from_min_size(Pos2::new(x, rect.center().y - icon_w / 2.0), Vec2::splat(icon_w));
             icons::paint(ui, icon, r, fade(text));
         }
+        let after = x + icon_w + gap + g.size().x + HINT_GAP;
         painter.galley(
             Pos2::new(x + icon_w + gap, rect.center().y - g.size().y / 2.0),
             g,
             fade(text),
         );
+        if let Some(h) = self.hint_galley(ui, fade(text)) {
+            let at = Pos2::new(after, rect.center().y - h.size().y / 2.0);
+            painter.galley(at, h, fade(text).gamma_multiply(0.45));
+        }
         resp.clicked()
     }
 }

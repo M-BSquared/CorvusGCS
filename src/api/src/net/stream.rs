@@ -54,6 +54,14 @@ impl Stream {
         Stream { stop, thread }
     }
 
+    /// Stops the thread without waiting for it, for a caller that may not block.
+    pub fn retire(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            crate::net::reap::later(t);
+        }
+    }
+
     /// Stops the thread and waits for it.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -70,6 +78,8 @@ impl Drop for Stream {
 }
 
 /// Reads one connection to its end; true when it was open at all.
+const SILENCE_LIMIT: std::time::Duration = std::time::Duration::from_secs(35);
+
 fn follow(server: &Server, path: &str, stop: &AtomicBool, on_event: &mut dyn FnMut(sse::Event)) -> bool {
     let Ok(mut response) = http::request(server, "GET", path, None, "text/event-stream", POLL) else {
         return false;
@@ -79,10 +89,13 @@ fn follow(server: &Server, path: &str, stop: &AtomicBool, on_event: &mut dyn FnM
     }
     let mut parser = sse::Parser::default();
     let mut line = Vec::new();
+    let mut heard = std::time::Instant::now();
     while !stop.load(Ordering::SeqCst) {
         match response.body.read_until(b'\n', &mut line) {
             Ok(0) => break,
-            Ok(_) => {}
+            Ok(_) => heard = std::time::Instant::now(),
+            // Every stream pings: twice the ping's time in silence is a dead connection.
+            Err(_) if heard.elapsed() > SILENCE_LIMIT => break,
             Err(e)
                 if matches!(
                     e.kind(),

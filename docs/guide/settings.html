@@ -216,7 +216,7 @@
 </ul>
 
 <h2 id="layout">Layout</h2>
-<p>How the window is put together. <strong>Navigation</strong> is the left rail and the side panel; <strong>Windows and notifications</strong> is where camera and terminal windows open and how a notification is drawn.</p>
+<p>How the window is put together. <strong>Navigation</strong> is the left rail and the side panel; <strong>Windows and notifications</strong> is where camera and terminal windows open, how questions are asked and how a notification is drawn.</p>
 <dl>
   <dt>Pages</dt>
   <dd>Adds <strong>MISSION</strong> under HOME in the left rail. Off by default. See <a href="mission.html">Mission planner</a>. <strong>Always show Betaflight</strong> keeps the <strong>Betaflight</strong> card on the Setup overview all the time. Off by default, and it then appears only while a Betaflight aircraft is connected. See <a href="hardware.html#betaflight-card">The Betaflight card</a>.</dd>
@@ -224,6 +224,8 @@
   <dd><strong>MAVLink console tab</strong> and <strong>SSH tab</strong>, both on by default. Off, the tab is gone from the side panel. Console messages are still collected and still go into the export on the Logs page; saved SSH connections stay saved and plugins still use them, and a terminal opens in a <a href="video.html#windows">window of its own</a> instead. LINK and PLUGINS cannot be switched off.</dd>
   <dt>Camera and terminal windows</dt>
   <dd><strong>Open inside the Corvus window</strong> (off by default), <strong>Corvus title bar</strong> (off by default) and <strong>Solid terminals</strong>. See <a href="video.html#windows">Floating windows</a>.</dd>
+  <dt id="questions">Questions</dt>
+  <dd>Corvus asks before it does something you may want to stop: a card in the top right corner with its buttons, while the rest of the window stays usable. <kbd>Y</kbd> says yes and <kbd>X</kbd> says no; the letters stand faintly on the buttons they press. A request of an AI client also takes <kbd>S</kbd> for this session and <kbd>A</kbd> for always, except while <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> are flying the vehicle. With several questions open, one press answers one of them: a dialog in the middle first, else the top card. <kbd>Y</kbd> counts only once a question has been up for a moment, and neither key counts while you type into a field. <strong>Flight requests in the middle</strong>, on by default, asks what flies a mission, what an AI client wants that moves the vehicle, and erasing data, in a dialog in the middle of the screen with the rest blurred. Off, these are cards too.</dd>
   <dt>Notifications</dt>
   <dd><strong>Severity marks</strong>, off by default: coloured bars above and below the level icon of a notification, blue for information, amber for a warning, red for a fault.</dd>
 </dl>
@@ -269,9 +271,9 @@
 
 <dl>
   <dt>Flown track</dt>
-  <dd>Earlier flights in their own colour (on by default), a colour of its own for each earlier flight (off by default), and clearing the track whenever Corvus starts or the autopilot reboots (off by default). See <a href="flying.html#track">The flown track</a>.</dd>
+  <dd>Earlier flights in their own colour (on by default), a colour of its own for each earlier flight (off by default), clearing the track whenever Corvus starts or the autopilot reboots (off by default), and the last flight in the <a href="flying.html#speed-colours">colours of its speed</a> (on by default). See <a href="flying.html#track">The flown track</a>.</dd>
   <dt>Map tools</dt>
-  <dd><strong>Show the distance tool</strong>, on by default. Off, the ruler button is taken off the Home map's right-hand bar. See <a href="flying.html#measure">Measuring a distance</a>.</dd>
+  <dd><strong>Show the distance tool</strong>, on by default. Off, the ruler button is taken off the Home map's right-hand bar. See <a href="flying.html#measure">Measuring a distance</a>. <strong>Show the speed colours button</strong>, off by default. On, a button below the 3D button switches the <a href="flying.html#speed-colours">speed colours of the last flight</a>. <strong>Show the onboard view button</strong>, on by default. Off, the eye button of the <a href="3d-offline.html#onboard">onboard view</a> is gone.</dd>
   <dt>Map animation</dt>
   <dd><strong>Aircraft on the map</strong>, 60 Hz by default. How many times a second the aircraft on the map move, in 3D with their height line and shadow. 30 Hz needs about a third less CPU in 3D, which matters on a laptop running on its battery; 60 Hz moves them more smoothly. The flight instruments and moving the map by hand always run at the display's full rate.</dd>
 </dl>
@@ -304,10 +306,13 @@
 <h3 id="mcp">MCP server</h3>
 <p>
   Lets an AI client such as OpenCode read the vehicle and, as far as you allow
-  it, fly it. The card holds the server switch, the switch for the AI Chat
-  plugin, which needs no server, and who is connected.
-  <strong>Permissions</strong> opens a dialog with one switch per kind of act,
-  each with <strong>Ask me first</strong>, and the plugins that offer tools.
+  it, fly it. The card holds the server switch and who is
+  connected, then the permissions, and last the switch for the AI Chat
+  plugin, which needs no server.
+  The slider goes from reading only to everything allowed. The info icon beside
+  <strong>Permissions</strong> says which step suits which use.
+  <strong>Permissions</strong> opens a dialog that sets sections, permissions and
+  single commands: off, always ask, ask once, or allowed.
   <strong>Connect an AI client</strong>, there only while the server is on,
   opens the address, the token and the OpenCode block. All of it is explained in
   <a href="mcp.html">AI clients (MCP)</a>.

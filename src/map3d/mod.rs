@@ -107,6 +107,8 @@ pub struct Layers3d<'a> {
     pub past_colors: Vec<Color32>,
     /// A line at the height flown, above the track on the ground.
     pub in_air: bool,
+    /// The flight in the colours of its speed, and their scale.
+    pub by_speed: Option<(crate::map::SpeedFlight, crate::map::speed::Scale)>,
     /// How wide the flown track is drawn, 1 the normal width.
     pub track_width: f64,
     /// False while a marker drag owns the primary pointer so the camera does not pan underneath it.
@@ -190,6 +192,8 @@ pub struct Map3d {
     /// The default model, drawn where the chosen one has no tile (an own
     /// model covers only its survey).
     fallback: Option<Arc<Terrain>>,
+    /// Elevation models no longer drawn, on their way out.
+    retired: Retired,
     terrain_for: String,
     /// The operator's pick, `auto` or an elevation model id.
     pub choice: String,
@@ -385,6 +389,16 @@ impl Map3d {
         m
     }
 
+    /// Reads the saved choices again, after something else changed them.
+    pub fn reread_settings(&mut self) {
+        self.user_set_choice = false;
+        self.user_set_full = false;
+        self.user_set_trees = false;
+        self.user_set_flight = false;
+        let s = self.server.clone();
+        self.saved = Some(Pending::spawn(&self.ctx, move || http::get_json(&s, "/api/config")));
+    }
+
     /// A second view of the map `main` shows, reading the world from its
     /// caches. It starts no fetching of its own and asks for no settings:
     /// those are `main`'s.
@@ -425,6 +439,7 @@ impl Map3d {
             ctx: ctx.clone(),
             terrain: None,
             fallback: None,
+            retired: Retired::default(),
             terrain_for: String::new(),
             choice: "auto".to_string(),
             full: false,
@@ -704,6 +719,7 @@ impl Map3d {
                 if let Some(v) = read("fly_sight") {
                     self.flight.sight = v.clamp(fly::SIGHTS[0], fly::SIGHTS[fly::SIGHTS.len() - 1]);
                 }
+                self.flight.warn_on = warning_on(r.as_ref().ok());
                 if let Some(v) = read("fly_warning") {
                     self.flight.warn = v.clamp(0.0, fly::WARNINGS[fly::WARNINGS.len() - 1]);
                 }
@@ -731,10 +747,13 @@ impl Map3d {
                     .get("default_terrain")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
+                let old_fallback = self.fallback.take();
                 self.fallback = (spec.id != default)
                     .then(|| terrain::catalogue(sources).into_iter().find(|d| d.id == default))
                     .flatten()
                     .map(|d| Arc::new(Terrain::new(&self.ctx, &self.server, d)));
+                let old = [self.terrain.take(), old_fallback];
+                self.retired.put(old.into_iter().flatten().collect());
                 self.terrain = Some(Arc::new(Terrain::new(&self.ctx, &self.server, spec)));
                 self.cell_meshes.clear();
                 self.tree_meshes.clear();
@@ -2117,7 +2136,11 @@ impl Map3d {
                 layers.track_color,
                 false,
             )));
+        let by_speed = layers.by_speed.map(|(which, scale)| (trail_key(which), scale));
         for (key, raw, color, past) in flights {
+            let scale = by_speed.filter(|(k, _)| *k == key).map(|(_, s)| s);
+            // By speed the last flight is the one to look at, not a quieter earlier one.
+            let past = past && scale.is_none();
             let mut trail = self.trails.remove(&key).unwrap_or_default();
             trail.follow(raw, generation);
             trail.lay(&|lng, lat| self.ground_at(lng, lat), until);
@@ -2134,23 +2157,37 @@ impl Map3d {
                     })
                     .collect();
                 let strokes = trail_strokes(past, air, layers.in_air, rgb(color));
-                for (width, color, alpha) in strokes {
+                let coloured = scale.filter(|_| air || !layers.in_air).map(|scale| {
+                    let flight: Vec<_> = trail.laid().map(|(p, _)| *p).collect();
+                    speed_runs(&flight, &local, scale)
+                });
+                let mut meshes = Vec::new();
+                for (i, (width, color, alpha)) in strokes.into_iter().enumerate() {
                     let width = width * layers.track_width;
-                    if let Some((verts, indices)) = ribbon::build(&local, width, &self.cam, self.cam.ground) {
-                        items.push(gpu::Item {
-                            mesh: Arc::new(gpu::MeshData::new(verts, indices)),
-                            origin: centre,
-                            texture: None,
-                            uv: [0.0, 0.0, 1.0, 1.0],
-                            fallback: None,
-                            previous: None,
-                            flat: false,
-                            color,
-                            alpha,
-                            transient: true,
-                            volume: false,
-                        });
+                    match coloured.as_ref().filter(|_| i == 1) {
+                        Some(tones) => meshes.extend(tones.iter().filter_map(|(tone, runs)| {
+                            let mesh = overlays::ribbons(runs, width, &self.cam, self.cam.ground)?;
+                            Some((mesh, rgb(*tone), alpha))
+                        })),
+                        None => meshes.extend(
+                            ribbon::build(&local, width, &self.cam, self.cam.ground).map(|mesh| (mesh, color, alpha)),
+                        ),
                     }
+                }
+                for ((verts, indices), color, alpha) in meshes {
+                    items.push(gpu::Item {
+                        mesh: Arc::new(gpu::MeshData::new(verts, indices)),
+                        origin: centre,
+                        texture: None,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        fallback: None,
+                        previous: None,
+                        flat: false,
+                        color,
+                        alpha,
+                        transient: true,
+                        volume: false,
+                    });
                 }
             }
             self.trails.insert(key, trail);
@@ -2158,6 +2195,50 @@ impl Map3d {
         let frame = self.frame;
         self.trails.retain(|_, t| t.used + 2 >= frame);
         items
+    }
+
+    /// The place on the flight coloured by speed nearest to the pointer `q`,
+    /// where it is on screen and what was flown there; none behind a hill.
+    pub fn speed_at(
+        &self,
+        rect: Rect,
+        q: Pos2,
+        which: crate::map::SpeedFlight,
+        scale: crate::map::speed::Scale,
+        in_air: bool,
+    ) -> Option<(Pos2, crate::data::track::Point)> {
+        use crate::map::speed::{nearest, Line};
+        let up = |p: &crate::data::track::Point| if in_air { p.alt.unwrap_or(0.0) } else { 0.0 };
+        let trail = self.trails.get(&trail_key(which))?;
+        let (mut pts, mut flight) = (Vec::new(), Vec::new());
+        let mut best: Option<(Pos2, crate::data::track::Point)> = None;
+        let mut look = |pts: &mut Vec<Pos2>, flight: &mut Vec<_>| {
+            let line = Line {
+                pts: std::mem::take(pts),
+                flight,
+                scale,
+            };
+            if let Some(hit) = nearest(&line, q) {
+                if best.is_none_or(|b| hit.0.distance(q) < b.0.distance(q)) {
+                    best = Some(hit);
+                }
+            }
+            flight.clear();
+        };
+        // A stretch behind the camera cuts the line in two.
+        for (p, ground) in trail.laid() {
+            match self.screen_of(rect.min, self.cam.local_of(p.lng, p.lat, ground + up(p))) {
+                Some(at) => {
+                    pts.push(at);
+                    flight.push(*p);
+                }
+                None => look(&mut pts, &mut flight),
+            }
+        }
+        look(&mut pts, &mut flight);
+        let (at, p) = best?;
+        let ground = self.ground_at(p.lng, p.lat);
+        (!self.hidden(self.cam.local_of(p.lng, p.lat, ground + up(&p)))).then_some((at, p))
     }
 
     /// The highest thing at a place, above sea level: the ground (with
@@ -2202,7 +2283,11 @@ impl Map3d {
         let Some(pose) = self.flight.pose else { return };
         let course = self.flight.course().unwrap_or(pose.heading);
         let surface = |lng: f64, lat: f64| self.surface_at(lng, lat);
-        let obstacle = fly::obstacle_ahead(&pose, course, self.flight.warn, &surface);
+        let obstacle = self
+            .flight
+            .warn_on
+            .then(|| fly::obstacle_ahead(&pose, course, self.flight.warn, &surface))
+            .flatten();
         let hud = fly::Hud {
             agl: self.known_ground(pose.lng, pose.lat).map(|g| pose.amsl - g),
             amsl: pose.amsl,
@@ -2227,6 +2312,13 @@ impl Map3d {
         self.save_flight();
     }
 
+    /// Turns the warning of an obstacle ahead on or off, and keeps it.
+    pub fn set_warning_on(&mut self, on: bool) {
+        self.user_set_flight = true;
+        self.flight.warn_on = on;
+        self.save_flight();
+    }
+
     /// Sets how near an obstacle ahead brings up the warning, and keeps it.
     pub fn set_warning(&mut self, metres: f64) {
         self.user_set_flight = true;
@@ -2240,6 +2332,7 @@ impl Map3d {
         let body = serde_json::json!({"map": {
             "fly_sight": format!("{}", self.flight.sight),
             "fly_warning": format!("{}", self.flight.warn),
+            "fly_warning_on": if self.flight.warn_on { "on" } else { "off" },
         }});
         std::thread::spawn(move || {
             let _ = http::post_json(&s, "/api/config", &body);
@@ -2276,6 +2369,37 @@ impl Map3d {
                     1.0,
                 );
             }
+        }
+    }
+}
+
+/// Whether the saved config asks for the obstacle warning. A distance saved
+/// before there was a switch does not: the warning starts off.
+fn warning_on(config: Option<&serde_json::Value>) -> bool {
+    config
+        .and_then(|c| c.pointer("/config/map/fly_warning_on"))
+        .and_then(serde_json::Value::as_str)
+        == Some("on")
+}
+
+/// Drops an elevation model off the interface thread: its loaders may sit in a
+/// request on a bad network for seconds. Joined when the map goes.
+#[derive(Default)]
+struct Retired(Vec<std::thread::JoinHandle<()>>);
+
+impl Retired {
+    fn put(&mut self, old: Vec<Arc<Terrain>>) {
+        self.0.retain(|t| !t.is_finished());
+        if !old.is_empty() {
+            self.0.push(std::thread::spawn(move || drop(old)));
+        }
+    }
+}
+
+impl Drop for Retired {
+    fn drop(&mut self) {
+        for t in self.0.drain(..) {
+            let _ = t.join();
         }
     }
 }
@@ -2329,6 +2453,34 @@ fn waiting(ui: &egui::Ui, rect: Rect) {
     let pill = Rect::from_center_size(rect.center(), g.size() + Vec2::new(32.0, 18.0));
     crate::ui::style::glass_panel(&painter, "fly-waiting", pill, egui::CornerRadius::same(255), 0.5);
     painter.galley(pill.center() - g.size() / 2.0, g, crate::ui::style::text_2());
+}
+
+/// Which trail holds a flight: an earlier one its index, the one in progress the last key.
+fn trail_key(which: crate::map::SpeedFlight) -> usize {
+    match which {
+        crate::map::SpeedFlight::Current => usize::MAX,
+        crate::map::SpeedFlight::Past(i) => i,
+    }
+}
+
+/// The stretches of a flight by their colour, one entry a colour: `local` is
+/// where each point of `flight` is drawn.
+fn speed_runs(
+    flight: &[crate::data::track::Point],
+    local: &[V3],
+    scale: crate::map::speed::Scale,
+) -> Vec<(Color32, Vec<Vec<V3>>)> {
+    let mut tones: Vec<(Color32, Vec<Vec<V3>>)> = Vec::new();
+    for (tone, range) in crate::map::speed::runs(flight, scale) {
+        let Some(run) = local.get(range).map(<[V3]>::to_vec) else {
+            continue;
+        };
+        match tones.iter_mut().find(|(t, _)| *t == tone) {
+            Some((_, runs)) => runs.push(run),
+            None => tones.push((tone, vec![run])),
+        }
+    }
+    tones
 }
 
 /// Whether the ground, as `ground` gives its height above sea level at a
@@ -2667,6 +2819,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_obstacle_warning_is_off_until_it_is_switched_on() {
+        use serde_json::json;
+        assert!(!fly::Flight::default().warn_on);
+        assert!(!warning_on(None));
+        assert!(!warning_on(Some(&json!({"config": {"map": {"fly_warning": "10"}}}))));
+        assert!(!warning_on(Some(
+            &json!({"config": {"map": {"fly_warning_on": "off"}}})
+        )));
+        assert!(warning_on(Some(&json!({"config": {"map": {"fly_warning_on": "on"}}}))));
+    }
+
+    #[test]
     fn the_track_on_the_ground_is_a_shadow_when_the_line_in_the_air_is_shown() {
         let red = [1.0, 0.0, 0.0];
         for past in [false, true] {
@@ -2679,6 +2843,25 @@ mod tests {
                 assert!(line[1].0 >= 3.0, "{} px is too thin to see", line[1].0);
             }
         }
+    }
+
+    #[test]
+    fn a_flight_by_speed_is_one_mesh_a_colour_however_often_it_changes() {
+        use crate::data::track::Point;
+        let flight: Vec<Point> = (0..400)
+            .map(|i| Point {
+                lng: 11.6 + f64::from(i) * 1e-4,
+                lat: 48.0,
+                alt: Some(20.0),
+                speed: Some(f64::from(i % 20)),
+            })
+            .collect();
+        let local: Vec<V3> = (0..400).map(|i| [f64::from(i), 0.0, 20.0]).collect();
+        let scale = crate::map::speed::Scale::of(&flight).expect("speeds");
+        let tones = speed_runs(&flight, &local, scale);
+        assert!(tones.len() <= 32, "{} meshes", tones.len());
+        let segments: usize = tones.iter().flat_map(|(_, r)| r).map(|r| r.len() - 1).sum();
+        assert_eq!(segments, 399, "no stretch is left out");
     }
 
     #[test]

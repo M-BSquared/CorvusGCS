@@ -22,6 +22,9 @@ use flate2::{Compression, Crc};
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
+/// Elevation tiles are 256 or 512 pixels a side; far past that is damage.
+const MAX_SIDE: usize = 4096;
+
 /// Decoded tiles kept by the one shared cache and by a [`DemFallback`].
 pub const DECODED_CACHE_SIZE: usize = 32;
 /// Derived tiles a [`DemFallback`] keeps.
@@ -149,8 +152,16 @@ pub fn decode(data: &[u8]) -> Option<Grid> {
     if width == 0 || height == 0 || channels == 0 || !have_idat {
         return None;
     }
+    if width > MAX_SIDE || height > MAX_SIDE {
+        return None;
+    }
+    let need = width.checked_mul(channels)?.checked_add(1)?.checked_mul(height)?;
     let mut raw = Vec::new();
-    ZlibDecoder::new(&idat[..]).read_to_end(&mut raw).ok()?;
+    // One byte more, so the end of the stream and its checksum are still read.
+    ZlibDecoder::new(&idat[..])
+        .take(need as u64 + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
     let pixels = unfilter(&raw, width, height, channels)?;
     let values = (0..width * height)
         .map(|i| {
@@ -576,5 +587,44 @@ impl DemFallback {
         let grid = Arc::new(decode(&blob)?);
         self.decoded.lock().unwrap().put(key, grid.clone());
         Some(grid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(width: u32, height: u32, packed: &[u8]) -> Vec<u8> {
+        let mut header = width.to_be_bytes().to_vec();
+        header.extend_from_slice(&height.to_be_bytes());
+        header.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let mut out = PNG_MAGIC.to_vec();
+        chunk(&mut out, b"IHDR", &header);
+        chunk(&mut out, b"IDAT", packed);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    fn zeros(n: usize) -> Vec<u8> {
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::new(6));
+        z.write_all(&vec![0u8; n]).unwrap();
+        z.finish().unwrap()
+    }
+
+    #[test]
+    fn a_tile_unpacks_no_more_than_its_size_needs() {
+        let need = 4 * (4 * 3 + 1);
+        assert!(decode(&png(4, 4, &zeros(need))).is_some());
+        assert!(decode(&png(4, 4, &zeros(need + 100))).is_some());
+        assert!(decode(&png(4, 4, &zeros(need - 1))).is_none());
+        let mut bad_sum = zeros(need);
+        *bad_sum.last_mut().unwrap() ^= 1;
+        assert!(decode(&png(4, 4, &bad_sum)).is_none());
+        // The stream breaks off far behind the image, where nothing may read.
+        let mut long = zeros(1 << 20);
+        long.truncate(long.len() - 8);
+        assert!(decode(&png(4, 4, &long)).is_some());
+        assert!(decode(&png(100_000, 1, &zeros(300_001))).is_none());
+        assert!(decode(&png(u32::MAX, u32::MAX, &zeros(need))).is_none());
     }
 }

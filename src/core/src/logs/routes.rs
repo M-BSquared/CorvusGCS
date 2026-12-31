@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use super::flight_review::{normalize_sensitivity, ReviewError};
 use super::service::{strerror, LogService};
-use super::{flight_review, tlog_review, Logs};
+use super::{explore, flight_review, notes, tlog_review, Logs};
 use crate::core::Core;
 use crate::module::Registry;
 use crate::request::Request;
@@ -31,13 +31,23 @@ pub(super) fn register(reg: &mut Registry) {
         RouteOptions::raw(MAX_ULOG_BODY_BYTES).too_large("that log is too large to review"),
         api_review_upload,
     );
+    reg.get("/api/logs/explore", api_explore);
+    reg.get("/api/logs/signals", api_signals);
+    let upload = || RouteOptions::raw(MAX_ULOG_BODY_BYTES).too_large("that log is too large to review");
+    reg.post_with("/api/logs/explore/upload", upload(), api_explore_upload);
+    reg.post_with("/api/logs/signals/upload", upload(), api_signals_upload);
+    reg.get("/api/logs/notes", notes::api_notes);
+    reg.post("/api/logs/notes", notes::api_notes_change);
+    reg.get("/api/logs/templates", notes::api_templates);
+    reg.post("/api/logs/templates", notes::api_templates_change);
+    super::query::register(reg);
 }
 
-fn service(core: &Core) -> Option<Arc<LogService>> {
+pub(super) fn service(core: &Core) -> Option<Arc<LogService>> {
     core.service::<Logs>().and_then(|l| l.service())
 }
 
-fn unavailable() -> Response {
+pub(super) fn unavailable() -> Response {
     Response::not_ok(503, "log service unavailable")
 }
 
@@ -96,7 +106,7 @@ fn api_download(core: &Core, req: &Request) -> Response {
 
 /// The Flight Review sensitivity the operator set in Settings, read per
 /// request so a change applies to the next review without a restart.
-fn review_sensitivity(core: &Core) -> &'static str {
+pub(super) fn review_sensitivity(core: &Core) -> &'static str {
     let config = core.settings().get();
     let value = config
         .block("review")
@@ -135,24 +145,24 @@ fn realpath(path: &Path) -> PathBuf {
 }
 
 /// `os.path.basename`.
-fn basename(name: &str) -> &str {
+pub(super) fn basename(name: &str) -> &str {
     let cut = |c: char| c == '/' || (cfg!(windows) && c == '\\');
     name.rsplit(cut).next().unwrap_or("")
 }
 
 /// Python's `str.strip()`.
-fn strip(text: &str) -> &str {
+pub(super) fn strip(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
 }
 
 /// A file named in `?file=`, confined to `configured` the way the Python does:
 /// the name is never a path, and the resolved target must stay inside.
-enum Pick {
+pub(super) enum Pick {
     Refused(Response),
     Target(PathBuf),
 }
 
-fn pick(configured: &str, name: &str, suffixes: &[&str], unconfigured: &str, unknown: &str) -> Pick {
+pub(super) fn pick(configured: &str, name: &str, suffixes: &[&str], unconfigured: &str, unknown: &str) -> Pick {
     // Emptiness is tested before realpath: realpath("") is the working folder.
     if configured.is_empty() {
         return Pick::Refused(Response::not_ok(400, unconfigured));
@@ -162,7 +172,7 @@ fn pick(configured: &str, name: &str, suffixes: &[&str], unconfigured: &str, unk
     if !target.starts_with(&directory) {
         return Pick::Refused(Response::not_ok(400, unknown));
     }
-    let text = target.to_string_lossy();
+    let text = target.to_string_lossy().to_ascii_lowercase();
     if !suffixes.iter().any(|s| text.ends_with(s)) || !target.is_file() {
         return Pick::Refused(Response::not_ok(404, unknown));
     }
@@ -190,8 +200,6 @@ fn api_review(core: &Core, req: &Request) -> Response {
         return unavailable();
     };
     let configured = logs.status()["dir"].as_str().unwrap_or("").to_string();
-    // .bin is accepted here and refused by the parser with a sentence that says
-    // what the file actually is.
     let target = match pick(
         &configured,
         &name,
@@ -324,7 +332,7 @@ fn api_dir(core: &Core, req: &Request) -> Response {
     Response::json(json!({"ok": true, "dir": path}))
 }
 
-/// Flight Review for a ULog the operator picked from anywhere on disk. The
+/// Flight Review for a log the operator picked from anywhere on disk. The
 /// bytes arrive as the request body, so the backend never gains the ability to
 /// read an arbitrary path on request.
 fn api_review_upload(core: &Core, req: &Request) -> Response {
@@ -345,4 +353,148 @@ fn api_review_upload(core: &Core, req: &Request) -> Response {
         Ok(Err(ReviewError::Io(text))) => Response::not_ok(400, &text),
         Err(_) => Response::not_ok(400, "could not analyse this log"),
     }
+}
+
+/// The log or recording a request names, and whether it is a recording.
+fn requested_log(core: &Core, req: &Request) -> Result<(PathBuf, bool), Response> {
+    let name = requested_file(req);
+    if name.is_empty() {
+        return Err(Response::not_ok(400, "file is required"));
+    }
+    let logs = service(core).ok_or_else(unavailable)?;
+    let tlog = req.query.get("kind") == Some("tlog");
+    let found = if tlog {
+        pick(
+            &logs.resolve_tlog_dir(),
+            &name,
+            &[".tlog"],
+            "no recording folder configured",
+            "unknown recording",
+        )
+    } else {
+        pick(
+            logs.status()["dir"].as_str().unwrap_or(""),
+            &name,
+            &super::service::LOG_SUFFIXES,
+            "no download folder configured",
+            "unknown log file",
+        )
+    };
+    match found {
+        Pick::Refused(r) => Err(r),
+        Pick::Target(t) => Ok((t, tlog)),
+    }
+}
+
+pub(super) fn read_capped(path: &Path) -> Result<Vec<u8>, Response> {
+    let cap = super::ulog::MAX_FILE_BYTES as u64;
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() > cap => Err(Response::not_ok(400, "that log is too large to review")),
+        _ => std::fs::read(path)
+            .map_err(|e| Response::not_ok(400, &format!("could not read the log ({})", strerror(&e)))),
+    }
+}
+
+pub(super) fn review_text(e: ReviewError) -> String {
+    match e {
+        ReviewError::Ulog(text) | ReviewError::Io(text) => text,
+    }
+}
+
+/// Runs an analysis; a log that makes it panic is refused, not fatal.
+fn analysed(work: impl FnOnce() -> Result<Value, String> + std::panic::UnwindSafe) -> Response {
+    match std::panic::catch_unwind(work) {
+        Ok(Ok(data)) => with_ok(&data),
+        Ok(Err(text)) => Response::not_ok(400, &text),
+        Err(_) => Response::not_ok(400, "could not analyse this log"),
+    }
+}
+
+/// What a log holds, for the Plot and Compare views.
+fn api_explore(core: &Core, req: &Request) -> Response {
+    let (path, tlog) = match requested_log(core, req) {
+        Ok(found) => found,
+        Err(r) => return r,
+    };
+    let blob = match read_capped(&path) {
+        Ok(blob) => blob,
+        Err(r) => return r,
+    };
+    let sensitivity = review_sensitivity(core);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    analysed(move || {
+        if tlog {
+            let review = tlog_review::review_file(&path, &name, sensitivity).map_err(|e| e.0)?;
+            return explore::describe(&blob, true, &review, 0);
+        }
+        let review = flight_review::reviewed_file(&path, &name, sensitivity).map_err(review_text)?;
+        explore::describe(&blob, false, &review.data, review.base)
+    })
+}
+
+fn api_explore_upload(core: &Core, req: &Request) -> Response {
+    if req.body.is_empty() {
+        return Response::not_ok(400, "empty log body");
+    }
+    let sensitivity = review_sensitivity(core);
+    let name = match basename(strip(req.query.get("name").unwrap_or(""))) {
+        "" => "log.ulg",
+        n => n,
+    };
+    let blob = &req.body;
+    analysed(std::panic::AssertUnwindSafe(|| {
+        let review = flight_review::reviewed_bytes(blob, name, sensitivity).map_err(review_text)?;
+        explore::describe(blob, false, &review.data, review.base)
+    }))
+}
+
+/// The keys and the time base of a request for raw signals.
+fn requested_signals(req: &Request) -> Result<(Vec<String>, i128), Response> {
+    let keys: Vec<String> = req
+        .query
+        .get("keys")
+        .unwrap_or("")
+        .split('\n')
+        .filter(|k| !k.is_empty())
+        .map(String::from)
+        .collect();
+    if keys.is_empty() || keys.len() > explore::MAX_KEYS {
+        return Err(Response::not_ok(
+            400,
+            &format!("keys must name 1 to {} signals", explore::MAX_KEYS),
+        ));
+    }
+    let base = req.query.get("base").unwrap_or("0").parse::<i64>();
+    let base = base.map_err(|_| Response::not_ok(400, "base must be a number"))?;
+    Ok((keys, i128::from(base)))
+}
+
+fn api_signals(core: &Core, req: &Request) -> Response {
+    let (keys, base) = match requested_signals(req) {
+        Ok(wanted) => wanted,
+        Err(r) => return r,
+    };
+    let (path, tlog) = match requested_log(core, req) {
+        Ok(found) => found,
+        Err(r) => return r,
+    };
+    let blob = match read_capped(&path) {
+        Ok(blob) => blob,
+        Err(r) => return r,
+    };
+    analysed(move || Ok(json!({"signals": explore::lines(&blob, tlog, &keys, base)?})))
+}
+
+fn api_signals_upload(_core: &Core, req: &Request) -> Response {
+    let (keys, base) = match requested_signals(req) {
+        Ok(wanted) => wanted,
+        Err(r) => return r,
+    };
+    let blob = &req.body;
+    analysed(std::panic::AssertUnwindSafe(|| {
+        Ok(json!({"signals": explore::lines(blob, false, &keys, base)?}))
+    }))
 }

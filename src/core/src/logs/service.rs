@@ -64,6 +64,13 @@ pub const MAX_LOG_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 pub const BUSY_STATES: [&str; 3] = ["listing", "downloading", "erasing"];
 pub const LOG_SUFFIXES: [&str; 2] = [".ulg", ".bin"];
 
+/// Is this the name of an on-board log? A card written by ArduPilot spells
+/// the suffix in capitals.
+pub fn is_log_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    LOG_SUFFIXES.iter().any(|s| name.ends_with(s))
+}
+
 /// The waits of the protocol, in seconds. A test shortens them.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
@@ -344,7 +351,7 @@ impl LogService {
         let mut out: Vec<(f64, Value)> = Vec::new();
         for item in names.flatten() {
             let name = item.file_name().to_string_lossy().into_owned();
-            if !LOG_SUFFIXES.iter().any(|s| name.ends_with(s)) {
+            if !is_log_name(&name) {
                 continue;
             }
             let path = Path::new(&directory).join(&name);
@@ -424,26 +431,45 @@ impl LogService {
         if !self.link.is_connected() {
             return self.refuse("not connected");
         }
-        {
-            let mut g = lock(&self.inner);
-            if BUSY_STATES.contains(&g.state.as_str()) {
-                g.last_error = "a log operation is already running".into();
-                return false;
-            }
+        let mut g = lock(&self.inner);
+        if BUSY_STATES.contains(&g.state.as_str()) {
+            g.last_error = "a log operation is already running".into();
+            return false;
         }
         self.cancel.clear();
-        self.set("listing", 0, "Asking the vehicle for its logs…");
-        self.spawn("log-list", |me| me.run_list());
-        true
+        self.set_held(g, "listing", 0, "Asking the vehicle for its logs…");
+        self.spawn("log-list", "could not ask the vehicle for its logs", |me| me.run_list())
     }
 
-    fn spawn(&self, name: &str, job: impl FnOnce(Arc<LogService>) + Send + 'static) {
+    /// Starts the worker of a job whose busy state is already set. `broken` is
+    /// what the operator reads when it cannot start or panics.
+    fn spawn(&self, name: &str, broken: &'static str, job: impl FnOnce(&LogService) + Send + 'static) -> bool {
         let Some(me) = self.me.upgrade() else {
-            return;
+            return false;
         };
-        let handle = std::thread::Builder::new().name(name.into()).spawn(move || job(me));
-        if let Ok(handle) = handle {
-            *lock(&self.worker) = Some(handle);
+        let mut worker = lock(&self.worker);
+        // `shutdown` sets the flag before it takes the worker, so one that is
+        // not refused here is joined there.
+        if self.shutting_down.load(Ordering::SeqCst) {
+            lock(&self.inner).state = "idle".into();
+            return self.refuse("log service is shutting down");
+        }
+        let handle = std::thread::Builder::new().name(name.into()).spawn(move || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&me))).is_err() {
+                me.link.set_log_sink(None);
+                me.set("failed", 0, broken);
+            }
+        });
+        match handle {
+            Ok(handle) => {
+                *worker = Some(handle);
+                true
+            }
+            Err(_) => {
+                drop(worker);
+                self.set("failed", 0, broken);
+                self.refuse(broken)
+            }
         }
     }
 
@@ -596,7 +622,7 @@ impl LogService {
         if !self.link.is_connected() {
             return self.refuse("not connected");
         }
-        let wanted: Vec<i64> = {
+        let (wanted, before) = {
             let mut g = lock(&self.inner);
             if BUSY_STATES.contains(&g.state.as_str()) {
                 g.last_error = "a log operation is already running".into();
@@ -613,19 +639,23 @@ impl LogService {
             }
             g.queue = wanted.clone();
             g.completed.clear();
-            wanted
+            self.cancel.clear();
+            // Busy from here on, so a second request cannot start beside this one.
+            (wanted, std::mem::replace(&mut g.state, "downloading".into()))
         };
         let directory = self.resolve_dir();
         if directory.is_empty() {
+            lock(&self.inner).state = before;
             return self.refuse("no download folder configured");
         }
         if let Err(e) = std::fs::create_dir_all(&directory) {
+            lock(&self.inner).state = before;
             return self.refuse(&format!("cannot use the download folder ({})", strerror(&e)));
         }
-        self.cancel.clear();
         self.set("downloading", 0, &format!("Downloading {} log(s)…", wanted.len()));
-        self.spawn("log-download", |me| me.run_download());
-        true
+        self.spawn("log-download", "log download failed unexpectedly", |me| {
+            me.run_download()
+        })
     }
 
     fn run_download(&self) {
@@ -823,6 +853,10 @@ impl LogService {
         }
         let payload = std::mem::take(&mut lock(&asm).buffer);
 
+        let path = match free_place(&path, &payload) {
+            Place::Held(path) => return (true, path_text(&path)),
+            Place::Free(path) => path,
+        };
         let tmp = {
             let mut s = path.clone().into_os_string();
             s.push(".part");
@@ -863,17 +897,14 @@ impl LogService {
         if !self.link.is_connected() {
             return self.refuse("not connected");
         }
-        {
-            let mut g = lock(&self.inner);
-            if BUSY_STATES.contains(&g.state.as_str()) {
-                g.last_error = "a log operation is already running".into();
-                return false;
-            }
+        let mut g = lock(&self.inner);
+        if BUSY_STATES.contains(&g.state.as_str()) {
+            g.last_error = "a log operation is already running".into();
+            return false;
         }
         self.cancel.clear();
-        self.set("erasing", 0, "Erasing all logs on the vehicle…");
-        self.spawn("log-erase", |me| me.run_erase());
-        true
+        self.set_held(g, "erasing", 0, "Erasing all logs on the vehicle…");
+        self.spawn("log-erase", "log erase failed unexpectedly", |me| me.run_erase())
     }
 
     fn run_erase(&self) {
@@ -944,8 +975,13 @@ impl LogService {
     }
 
     fn set(&self, state: &str, percent: i64, message: &str) {
+        self.set_held(lock(&self.inner), state, percent, message);
+    }
+
+    /// `set` for a caller that decided under the lock; it is let go before the
+    /// listeners run.
+    fn set_held(&self, mut g: MutexGuard<'_, Inner>, state: &str, percent: i64, message: &str) {
         let (listeners, current, queued) = {
-            let mut g = lock(&self.inner);
             g.state = state.into();
             g.percent = percent;
             g.message = message.into();
@@ -955,6 +991,7 @@ impl LogService {
                 g.queue.len(),
             )
         };
+        drop(g);
         let mut entry = Map::new();
         entry.insert("state".into(), json!(state));
         entry.insert("percent".into(), json!(percent));
@@ -965,5 +1002,56 @@ impl LogService {
         for f in listeners {
             f(&entry);
         }
+    }
+}
+
+enum Place {
+    /// This very log is there already.
+    Held(std::path::PathBuf),
+    Free(std::path::PathBuf),
+}
+
+/// Where a log goes when its name may be taken: a vehicle without a clock
+/// numbers from the start again once its card was erased, and an older flight
+/// of the same number is not to be written over.
+fn free_place(path: &Path, payload: &[u8]) -> Place {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let suffix = path
+        .extension()
+        .map_or(String::new(), |e| format!(".{}", e.to_string_lossy()));
+    let mut place = path.to_path_buf();
+    for n in 2..1000 {
+        match std::fs::metadata(&place) {
+            Err(_) => break,
+            Ok(m) if m.len() == payload.len() as u64 && std::fs::read(&place).is_ok_and(|held| held == payload) => {
+                return Place::Held(place);
+            }
+            Ok(_) => place = path.with_file_name(format!("{stem}_{n}{suffix}")),
+        }
+    }
+    Place::Free(place)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_never_takes_the_place_of_another_flight() {
+        let dir = std::env::temp_dir().join(format!("corvus-log-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log_003.ulg");
+        let place = |bytes: &[u8]| match free_place(&path, bytes) {
+            Place::Held(p) => (true, p),
+            Place::Free(p) => (false, p),
+        };
+        assert_eq!(place(b"one"), (false, path.clone()));
+        std::fs::write(&path, b"one").unwrap();
+        assert_eq!(place(b"one"), (true, path.clone()), "the same log again");
+        assert_eq!(place(b"two"), (false, dir.join("log_003_2.ulg")));
+        std::fs::write(dir.join("log_003_2.ulg"), b"two").unwrap();
+        assert_eq!(place(b"two"), (true, dir.join("log_003_2.ulg")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

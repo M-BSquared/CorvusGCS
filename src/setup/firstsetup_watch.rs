@@ -123,37 +123,44 @@ impl Prompt {
     fn dialog(&mut self, ctx: &egui::Context) -> Option<String> {
         let offer = self.offer.clone()?;
         let mut hit: Option<Choice> = None;
-        let closed = modal::show(ctx, "fsoffer", modal::Size::Md, offer.title, |ui, x, y, w| {
-            let mut cy = y;
-            let lg = kit::wrapped_weight(ui, &offer.lede, 13.0, Weight::W400, style::text_1(), w, 1.21);
-            let lh = lg.size().y;
-            ui.painter().galley(Pos2::new(x, cy), lg, style::text_1());
-            cy += lh + 8.0;
-            for reason in &offer.reasons {
-                let g = kit::wrapped_weight(ui, reason, 12.0, Weight::W400, style::text_2(), w - 18.0, 1.21);
-                let h = g.size().y;
-                ui.painter()
-                    .circle_filled(Pos2::new(x + 9.0, cy + 12.0 * 1.21 / 2.0), 2.0, style::text_2());
-                ui.painter().galley(Pos2::new(x + 18.0, cy), g, style::text_2());
-                cy += h;
-            }
-            cy += 10.0;
-            let ng = kit::wrapped_weight(ui, offer.note, 12.0, Weight::W400, style::text_2(), w, 1.5);
-            let nh = ng.size().y;
-            ui.painter().galley(Pos2::new(x, cy), ng, style::text_2());
-            cy += nh + 18.0;
-            let mut kinds = vec![Choice::NotNow];
-            let mut buttons = vec![Button::new("Not now", Variant::Ghost)];
-            if !offer.fingerprint.is_empty() {
-                kinds.push(Choice::Silence);
-                buttons.push(Button::new("Do not ask again", Variant::Secondary));
-            }
-            kinds.push(Choice::Start);
-            buttons.push(Button::new("Start setup", Variant::Primary).icon("wand-sparkles"));
-            let (pressed, bottom) = modal::actions(ui, x, cy, w, buttons);
-            hit = pressed.map(|i| kinds[i]);
-            bottom
-        });
+        let closed = modal::ask(
+            ctx,
+            "fsoffer",
+            modal::Size::Md,
+            offer.title,
+            modal::Ask::CORNER,
+            |ui, x, y, w| {
+                let mut cy = y;
+                let lg = kit::wrapped_weight(ui, &offer.lede, 13.0, Weight::W400, style::text_1(), w, 1.21);
+                let lh = lg.size().y;
+                ui.painter().galley(Pos2::new(x, cy), lg, style::text_1());
+                cy += lh + 8.0;
+                for reason in &offer.reasons {
+                    let g = kit::wrapped_weight(ui, reason, 12.0, Weight::W400, style::text_2(), w - 18.0, 1.21);
+                    let h = g.size().y;
+                    ui.painter()
+                        .circle_filled(Pos2::new(x + 9.0, cy + 12.0 * 1.21 / 2.0), 2.0, style::text_2());
+                    ui.painter().galley(Pos2::new(x + 18.0, cy), g, style::text_2());
+                    cy += h;
+                }
+                cy += 10.0;
+                let ng = kit::wrapped_weight(ui, offer.note, 12.0, Weight::W400, style::text_2(), w, 1.5);
+                let nh = ng.size().y;
+                ui.painter().galley(Pos2::new(x, cy), ng, style::text_2());
+                cy += nh + 18.0;
+                let mut kinds = vec![Choice::NotNow];
+                let mut buttons = vec![Button::new("Not now", Variant::Ghost)];
+                if !offer.fingerprint.is_empty() {
+                    kinds.push(Choice::Silence);
+                    buttons.push(Button::new("Do not ask again", Variant::Secondary));
+                }
+                kinds.push(Choice::Start);
+                buttons.push(Button::new("Start setup", Variant::Primary).icon("wand-sparkles"));
+                let (pressed, bottom) = modal::actions(ui, x, cy, w, buttons);
+                hit = pressed.map(|i| kinds[i]);
+                bottom
+            },
+        );
         match hit {
             Some(Choice::Start) => {
                 self.offer = None;

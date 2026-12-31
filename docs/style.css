@@ -800,6 +800,7 @@ html:not(.js) .viewer-nav, html:not(.js) .viewer-dots, html:not(.js) .viewer-pla
 .gallery-group[hidden] { display: none; }
 .gallery-heading { display: none; }
 .gallery-intro { margin: 0 0 12px; color: var(--text-3); font-size: 0.8125rem; line-height: 1.5; }
+.gallery-intro .flow-link { display: flex; margin-top: 8px; font-size: inherit; }
 
 /* The list is an outline: a number, a title and one muted line, set between hairlines.
    The row on show gets an accent bar that fills while it plays. */

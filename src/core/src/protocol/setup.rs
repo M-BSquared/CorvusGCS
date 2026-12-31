@@ -9,6 +9,7 @@
 //! the mode an ArduPilot autotune returns to, the motors tested); the bridge
 //! is asked for the round trips, the store and the mode change.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use corvus_link::plain::defs::constant_or;
@@ -23,6 +24,8 @@ pub const CALIBRATION_CANCEL_ACK_S: f64 = 5.0;
 /// A spinning motor with no timeout is a hazard: every test carries a bounded
 /// timeout the vehicle counts down itself, so a dropped link cannot leave one running.
 pub const MOTOR_TEST_MAX_DURATION_S: f64 = 10.0;
+/// The console lines kept about one calibration.
+const CALIBRATION_LINES: usize = 40;
 
 /// What the setup commands ask of the bridge they run on.
 pub trait SetupHost: Send + Sync {
@@ -57,6 +60,10 @@ pub trait SetupHost: Send + Sync {
     /// Does the vehicle offer this mode?
     fn has_mode(&self, mode: &str) -> bool;
     fn reset_parameter_cache(&self);
+    /// The frame class and type of `Dialect::motor_frame_params`, once read.
+    fn frame(&self) -> Option<(i64, i64)> {
+        None
+    }
 }
 
 fn accepted() -> i64 {
@@ -66,6 +73,10 @@ fn accepted() -> i64 {
 #[derive(Default)]
 struct State {
     active_calibration: String,
+    /// What was said about the calibration started last, the newest at the end.
+    calibration_said: VecDeque<String>,
+    /// Since the last start was sent, not since it was acknowledged: PX4 speaks first.
+    calibration_heard: bool,
     autotune_return_mode: String,
     motors_tested: Vec<i64>,
     /// A run ended by a mode change or a lost link, not by the command's own
@@ -93,6 +104,26 @@ impl SetupEngine {
     /// magnetometer fit with a different command than everything else.
     pub fn active_calibration(&self) -> String {
         self.state().active_calibration.clone()
+    }
+
+    /// What the autopilot and Corvus said since the last calibration started.
+    pub fn calibration_said(&self) -> Vec<String> {
+        self.state().calibration_said.iter().cloned().collect()
+    }
+
+    /// Keeps a console line when a calibration was started and it may be about it.
+    pub fn heard(&self, source: &str, text: &str) {
+        if source != "CALIBRATE" && source != "STATUSTEXT" {
+            return;
+        }
+        let mut state = self.state();
+        if source == "STATUSTEXT" && !state.calibration_heard {
+            return;
+        }
+        if state.calibration_said.len() >= CALIBRATION_LINES {
+            state.calibration_said.pop_front();
+        }
+        state.calibration_said.push_back(text.chars().take(200).collect());
     }
 
     pub fn autotune_return_mode(&self) -> String {
@@ -138,8 +169,21 @@ impl SetupEngine {
         if !host.connection_ready() {
             return host.command_failure(&format!("Calibrate {sensor}"), -2);
         }
+        let (before, heard) = {
+            let mut state = self.state();
+            let before = std::mem::take(&mut state.calibration_said);
+            (before, std::mem::replace(&mut state.calibration_heard, true))
+        };
         let result = host.send_command(plan.command, &plan.params, 5.0, 0, false, &[]);
         if result != accepted() {
+            // One that runs goes on, so what it said comes back, before the reason for the refusal.
+            let mut state = self.state();
+            let since = std::mem::replace(&mut state.calibration_said, before);
+            state.calibration_said.extend(since);
+            let over = state.calibration_said.len().saturating_sub(CALIBRATION_LINES);
+            state.calibration_said.drain(..over);
+            state.calibration_heard = heard;
+            drop(state);
             return host.command_failure(&format!("Calibrate {sensor}"), result);
         }
         self.state().active_calibration = sensor.to_string();
@@ -219,7 +263,10 @@ impl SetupEngine {
         if !host.connection_ready() {
             return host.command_failure(&format!("Motor test {motor}"), -2);
         }
-        let plan = host.dialect().motor_test(motor, throttle_pct, duration);
+        let number = host.dialect().motor_test_number(motor, host.mav_type(), host.frame());
+        let plan = host
+            .dialect()
+            .motor_test(number.unwrap_or(motor), throttle_pct, duration);
         let result = host.send_command(plan.command, &plan.params, 5.0, 0, false, &[]);
         if result != accepted() {
             return host.command_failure(&format!("Motor test {motor}"), result);
@@ -253,8 +300,9 @@ impl SetupEngine {
         let tested = order.clone();
         order.extend((1..9).filter(|m| !tested.contains(m)));
         let dialect = host.dialect();
+        let (mav, frame) = (host.mav_type(), host.frame());
         for motor in order {
-            let plan = dialect.motor_stop(motor);
+            let plan = dialect.motor_stop(dialect.motor_test_number(motor, mav, frame).unwrap_or(motor));
             let result = host.send_command(plan.command, &plan.params, 2.0, 0, false, &[]);
             if result != accepted() {
                 ok = false;
@@ -510,6 +558,16 @@ impl SetupEngine {
         host.update_autotune("failed", None);
         let text = known_result_text(result).map_or_else(|| format!("result={result}"), str::to_string);
         host.merge_warning(&format!("Autotune refused: {text}"), "warning");
+    }
+
+    /// The vehicle has said nothing about the tune for too long to ask again:
+    /// asking an autopilot that has finished starts the next tune.
+    pub fn lose_autotune(&self, host: &dyn SetupHost) {
+        self.state().autotune_stale = true;
+        host.update_autotune("", None);
+        let text = "Autotune: the vehicle stopped answering, so Corvus does not know whether the tune still runs. Watch the vehicle and take over with the sticks if needed";
+        host.console("AUTOTUNE", text, "warning");
+        host.merge_warning(text, "critical");
     }
 
     // ----------------------------------------------------------- reboot

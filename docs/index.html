@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 
 <title>Corvus GCS: Ground Control Station for PX4 and ArduPilot</title>
-<meta name="description" content="Corvus GCS is an offline-first ground control station for PX4 and ArduPilot: live map, mission planning against real terrain, 3D view, vehicle setup and flight log review. macOS, Linux and Windows.">
+<meta name="description" content="Corvus GCS is an offline-first ground control station for PX4 and ArduPilot: live map, mission planning against real terrain, 3D view, vehicle setup and flight log review. INAV and Betaflight in beta. macOS, Linux and Windows.">
 <link rel="canonical" href="https://m-bsquared.github.io/CorvusGCS/">
 
 <meta name="theme-color" content="#0B0E12" media="(prefers-color-scheme: dark)">
@@ -34,7 +34,7 @@
   "name": "Corvus GCS",
   "applicationCategory": "UtilitiesApplication",
   "operatingSystem": "macOS, Linux, Windows",
-  "description": "An offline-first ground control station for PX4 and ArduPilot aircraft.",
+  "description": "An offline-first ground control station for PX4 and ArduPilot aircraft. INAV and Betaflight in beta.",
   "url": "https://m-bsquared.github.io/CorvusGCS/",
   "downloadUrl": "https://github.com/M-BSquared/CorvusGCS/releases/latest",
   "license": "https://github.com/M-BSquared/CorvusGCS/blob/master/LICENSE.md",
@@ -225,7 +225,7 @@
         <div class="reveal"><dt>Flight stacks</dt><dd>PX4, ArduPilot, INAV (Beta), Betaflight (Beta)</dd></div>
         <div class="reveal"><dt>Platforms</dt><dd>macOS, Linux, Windows</dd></div>
         <div class="reveal"><dt>Languages</dt><dd>English, German, French</dd></div>
-        <div class="reveal"><dt>Plugins</dt><dd>4 built in</dd></div>
+        <div class="reveal"><dt>Plugins</dt><dd>8 to install when needed</dd></div>
         <div class="reveal"><dt>Network</dt><dd>Not needed in the field</dd></div>
       </dl>
     </div>
@@ -298,7 +298,7 @@
             <div class="flow-text">
               <p class="flow-kicker mono">Fly</p>
               <h3>See it in 3D</h3>
-              <p>Real terrain, OpenStreetMap buildings and the aircraft at its true altitude.</p>
+              <p>Real terrain, OpenStreetMap buildings and trees, and the aircraft at its true altitude. Or fly along in the onboard view.</p>
               <a class="flow-link" href="guide/flying.html">Map, HUD and flight controls<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#i-next"></use></svg></a>
             </div>
           </li>
@@ -307,7 +307,7 @@
             <div class="flow-text">
               <p class="flow-kicker mono">Review</p>
               <h3>Review every flight</h3>
-              <p>Download the ULog over MAVLink and read it in the built-in Flight Review. Nothing leaves your machine.</p>
+              <p>Download the flight log over MAVLink, read it in the built-in Flight Review and compare it with earlier flights. Nothing leaves your machine.</p>
               <a class="flow-link" href="guide/analysis.html">Logs and Flight Review<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#i-next"></use></svg></a>
             </div>
           </li>
@@ -345,12 +345,20 @@
           <p>Multicopters, planes, rovers and boats on PX4 and ArduPilot. Every page shows what that firmware really has. INAV is in beta: telemetry, missions and, from version 10, a few commands. Betaflight is in beta: its telemetry, and a read only look at the controller.</p>
         </article>
         <article class="feature reveal">
-          <h3>Plugins and AI clients</h3>
-          <p>Four plugins ship with Corvus, written in Rust against its plugin API. An AI client can join over MCP, as far as you allow it.</p>
+          <h3>Plugins</h3>
+          <p>Eight plugins, each from its own repository, installed from Settings when you need them. Each reaches only what its permissions name.</p>
         </article>
         <article class="feature reveal">
           <h3>Languages</h3>
           <p>English, German and French, switched with no restart. A language is one file.</p>
+        </article>
+        <article class="feature reveal">
+          <h3>Onboard view</h3>
+          <p>Fly along in the 3D map, from the cockpit or from behind. It is drawn from telemetry and needs no video link.</p>
+        </article>
+        <article class="feature reveal">
+          <h3>Trees in 3D</h3>
+          <p>With Trees on, the 3D map draws the trees, tree rows and woods recorded in OpenStreetMap.</p>
         </article>
         <article class="feature reveal">
           <h3>Own elevation data</h3>
@@ -373,14 +381,15 @@
     <div class="wrap">
       <header class="section-head reveal">
         <h2 id="screenshots-title">The interface</h2>
-        <p class="section-sub">32 screenshots from simulated flights. They play through on their own: pick one, use the arrows or press pause to stop.</p>
+        <p class="section-sub">51 screenshots from simulated flights. They play through on their own: pick one, use the arrows or press pause to stop.</p>
       </header>
 
       <div class="gallery-tabs reveal" role="tablist" aria-label="Screenshot groups" id="gallery-tabs">
-        <button class="gallery-tab" type="button" role="tab" id="tab-fly" aria-controls="shots-fly" aria-selected="true">Fly<span class="mono">12</span></button>
+        <button class="gallery-tab" type="button" role="tab" id="tab-fly" aria-controls="shots-fly" aria-selected="true">Fly<span class="mono">17</span></button>
         <button class="gallery-tab" type="button" role="tab" id="tab-setup" aria-controls="shots-setup" aria-selected="false" tabindex="-1">Set up<span class="mono">11</span></button>
-        <button class="gallery-tab" type="button" role="tab" id="tab-review" aria-controls="shots-review" aria-selected="false" tabindex="-1">Review<span class="mono">3</span></button>
-        <button class="gallery-tab" type="button" role="tab" id="tab-plugins" aria-controls="shots-plugins" aria-selected="false" tabindex="-1">Plugins<span class="mono">6</span></button>
+        <button class="gallery-tab" type="button" role="tab" id="tab-review" aria-controls="shots-review" aria-selected="false" tabindex="-1">Review<span class="mono">9</span></button>
+        <button class="gallery-tab" type="button" role="tab" id="tab-ai" aria-controls="shots-ai" aria-selected="false" tabindex="-1">AI clients<span class="mono">5</span></button>
+        <button class="gallery-tab" type="button" role="tab" id="tab-plugins" aria-controls="shots-plugins" aria-selected="false" tabindex="-1">Plugins<span class="mono">9</span></button>
       </div>
 
       <div class="viewer reveal" id="viewer">
@@ -425,6 +434,16 @@
                        alt="The map filling the whole Corvus GCS window with the side panel collapsed, showing the vehicle, its heading, the home point, the flown track and the floating instrument panel.">
                 </button>
                 <figcaption><strong>The map is the interface.</strong> Collapse the side panel and the map fills the window.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/speed-track.jpg">
+                  <img src="assets/images/speed-track-800.jpg"
+                       srcset="assets/images/speed-track-800.jpg 800w, assets/images/speed-track.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The Home map after a landing: the figure eight the aircraft flew runs from green, where it was slowest, to red, where it was fastest, and a card at the pointer reads 19.0 m/s at 40 m above home.">
+                </button>
+                <figcaption><strong>See how fast it flew.</strong> The last flight from slow green to fast red. Point at it to read the speed.</figcaption>
               </figure>
               <figure class="shot">
                 <button class="shot-btn" type="button" data-full="assets/images/fleet.jpg">
@@ -535,6 +554,56 @@
                        alt="Corvus GCS in flight in the dark green theme: the satellite map with the flown track, the instrument panel and the connection panel.">
                 </button>
                 <figcaption><strong>Six themes.</strong> Two light and four dark.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/onboard-chase.jpg">
+                  <img src="assets/images/onboard-chase-800.jpg"
+                       srcset="assets/images/onboard-chase-800.jpg 800w, assets/images/onboard-chase.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The onboard view from behind the aircraft: a quadcopter model over the field, the horizon ahead, speed and height at the sides and the bar with Cockpit and Chase below.">
+                </button>
+                <figcaption><strong>Fly along.</strong> The 3D map from behind the aircraft, live.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/onboard-cockpit.jpg">
+                  <img src="assets/images/onboard-cockpit-800.jpg"
+                       srcset="assets/images/onboard-cockpit-800.jpg 800w, assets/images/onboard-cockpit.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The onboard view from the cockpit: the ground ahead as the aircraft would see it, with heading, speed and height drawn over it.">
+                </button>
+                <figcaption><strong>Look ahead.</strong> The same view from the cockpit.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/onboard-window.jpg">
+                  <img src="assets/images/onboard-window-800.jpg"
+                       srcset="assets/images/onboard-window-800.jpg 800w, assets/images/onboard-window.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The flat map with the flown track, and at its lower left a small window with the onboard view.">
+                </button>
+                <figcaption><strong>Both at once.</strong> The onboard view in a small window on the map.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/map-3d-trees.jpg">
+                  <img src="assets/images/map-3d-trees-800.jpg"
+                       srcset="assets/images/map-3d-trees-800.jpg 800w, assets/images/map-3d-trees.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The map tilted into 3D: trees as green crowns along the paths and buildings as blocks, with the aircraft and its track above them.">
+                </button>
+                <figcaption><strong>Trees in 3D.</strong> Trees and buildings from OpenStreetMap.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/mission-preview.jpg">
+                  <img src="assets/images/mission-preview-800.jpg"
+                       srcset="assets/images/mission-preview-800.jpg 800w, assets/images/mission-preview.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="A planned mission flown in the 3D view before upload: the aircraft model on the route, with play, speed and a time bar below.">
+                </button>
+                <figcaption><strong>Fly the plan first.</strong> A mission previewed in 3D before the upload.</figcaption>
               </figure>
             </div>
           </section>
@@ -656,7 +725,7 @@
           </section>
           <section class="gallery-group" id="shots-review" data-group="Review" role="tabpanel" aria-labelledby="tab-review">
             <h3 class="gallery-heading">Review</h3>
-            <p class="gallery-intro">Logs read on this computer and every message on the link.</p>
+            <p class="gallery-intro">Open logs from PX4 and ArduPilot and the telemetry Corvus recorded, all on your computer. Findings in plain words, any signal as a plot, and up to four flights compared. <a class="flow-link" href="guide/analysis.html">Logs and Flight Review<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#i-next"></use></svg></a></p>
             <div class="gallery">
               <figure class="shot">
                 <button class="shot-btn" type="button" data-full="assets/images/flight-review.jpg">
@@ -688,6 +757,122 @@
                 </button>
                 <figcaption><strong>See every message.</strong> Every MAVLink message with its rate and live fields.</figcaption>
               </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/analysis.jpg">
+                  <img src="assets/images/analysis-800.jpg"
+                       srcset="assets/images/analysis-800.jpg 800w, assets/images/analysis.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The Analysis page with its tiles: logs on the vehicle, recorded telemetry, Flight Review, Compare flights and Live Messages.">
+                </button>
+                <figcaption><strong>Every way into a log.</strong> Vehicle logs, recordings, review, compare and live messages.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/log-plot.jpg">
+                  <img src="assets/images/log-plot-800.jpg"
+                       srcset="assets/images/log-plot-800.jpg 800w, assets/images/log-plot.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The Plot tab: the list of signals at the left, and diagrams of the chosen signals under each other on one time axis, with a numbered note in them.">
+                </button>
+                <figcaption><strong>Plot any signal.</strong> Pick the signals, zoom once, all diagrams follow.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/log-compare.jpg">
+                  <img src="assets/images/log-compare-800.jpg"
+                       srcset="assets/images/log-compare-800.jpg 800w, assets/images/log-compare.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The Compare tab with three flights in three colours, lined up at takeoff, in diagrams of vibration and current.">
+                </button>
+                <figcaption><strong>Compare flights.</strong> Three flights lined up at takeoff. The one with the loose propeller stands out at once.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/log-compare-paths.jpg">
+                  <img src="assets/images/log-compare-paths-800.jpg"
+                       srcset="assets/images/log-compare-paths-800.jpg 800w, assets/images/log-compare-paths.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The flown paths of three flights seen from above, laid over each other in three colours.">
+                </button>
+                <figcaption><strong>Compare the paths.</strong> What was flown, seen from above.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/log-compare-numbers.jpg">
+                  <img src="assets/images/log-compare-numbers-800.jpg"
+                       srcset="assets/images/log-compare-numbers-800.jpg 800w, assets/images/log-compare-numbers.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The lower part of the Compare tab: a table of the main numbers of three flights and the list of parameters that were changed between them.">
+                </button>
+                <figcaption><strong>See what changed.</strong> Numbers and parameters, side by side.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/log-crash.jpg">
+                  <img src="assets/images/log-crash-800.jpg"
+                       srcset="assets/images/log-crash-800.jpg 800w, assets/images/log-crash.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The Plot tab zoomed to the last seconds of a flight: roll leaves its setpoint at 85 seconds and the altitude falls from 40 metres to the ground.">
+                </button>
+                <figcaption><strong>Look into a crash.</strong> The seconds in which roll leaves its setpoint.</figcaption>
+              </figure>
+            </div>
+          </section>
+          <section class="gallery-group" id="shots-ai" data-group="AI clients" role="tabpanel" aria-labelledby="tab-ai">
+            <h3 class="gallery-heading">AI clients</h3>
+            <p class="gallery-intro">Over MCP a language model of your choice can use the station. The server is off until you switch it on, you set the limits, and Stop on the map takes every permission to change the vehicle away. <a class="flow-link" href="guide/mcp.html">AI clients (MCP)<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#i-next"></use></svg></a></p>
+            <div class="gallery">
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/mcp-settings.jpg">
+                  <img src="assets/images/mcp-settings-800.jpg"
+                       srcset="assets/images/mcp-settings-800.jpg 800w, assets/images/mcp-settings.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The MCP server card in the settings: the switch, the connected client and the slider on Ask for drone.">
+                </button>
+                <figcaption><strong>You set the limits.</strong> One slider from read only to allow all.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/mcp-permissions.jpg">
+                  <img src="assets/images/mcp-permissions-800.jpg"
+                       srcset="assets/images/mcp-permissions-800.jpg 800w, assets/images/mcp-permissions.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The Permissions dialog: sections such as Flight, Missions and geofence and Camera, each with Off, Always ask, Ask once and Allowed.">
+                </button>
+                <figcaption><strong>Down to one command.</strong> Each section is off, asked for or allowed.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/mcp-question.jpg">
+                  <img src="assets/images/mcp-question-800.jpg"
+                       srcset="assets/images/mcp-question-800.jpg 800w, assets/images/mcp-question.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The map in flight with a question in the middle: a client wants to fly to a point, with the buttons to refuse or allow it.">
+                </button>
+                <figcaption><strong>Corvus asks first.</strong> A client wants to fly. Nothing is sent before your yes.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/mcp-plan.jpg">
+                  <img src="assets/images/mcp-plan-800.jpg"
+                       srcset="assets/images/mcp-plan-800.jpg 800w, assets/images/mcp-plan.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The mission planner with a survey laid over the field by an AI client: parallel lines across the area, the item list and the altitude profile.">
+                </button>
+                <figcaption><strong>Planned by asking.</strong> A survey laid into the planner, for you to check.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/plugin-ai-chat-logs.jpg">
+                  <img src="assets/images/plugin-ai-chat-logs-800.jpg"
+                       srcset="assets/images/plugin-ai-chat-logs-800.jpg 800w, assets/images/plugin-ai-chat-logs.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="AI Chat beside the map: asked which flight went wrong, it read the logs and answers that flight 008 lost motor 3 and crashed.">
+                </button>
+                <figcaption><strong>Ask your logs.</strong> Which flight went wrong, and why?</figcaption>
+              </figure>
             </div>
           </section>
           <section class="gallery-group" id="shots-plugins" data-group="Plugins" role="tabpanel" aria-labelledby="tab-plugins">
@@ -715,9 +900,9 @@
                 <figcaption><strong>Map Entities.</strong> Gates, trees and devices placed on the map.</figcaption>
               </figure>
               <figure class="shot">
-                <button class="shot-btn" type="button" data-full="assets/images/plugins.jpg">
-                  <img src="assets/images/plugins-800.jpg"
-                       srcset="assets/images/plugins-800.jpg 800w, assets/images/plugins.jpg 1600w"
+                <button class="shot-btn" type="button" data-full="assets/images/plugin-vibration.jpg">
+                  <img src="assets/images/plugin-vibration-800.jpg"
+                       srcset="assets/images/plugin-vibration-800.jpg 800w, assets/images/plugin-vibration.jpg 1600w"
                        sizes="(max-width: 900px) 220px, 144px"
                        width="1600" height="1000" loading="lazy" decoding="async"
                        alt="The map with a curved flown track across a field, the instrument panel, and the Vibration Monitor plugin in the side workspace charting gyro and accelerometer vibration live.">
@@ -754,12 +939,42 @@
                 </button>
                 <figcaption><strong>AI Chat.</strong> A model of your choice draws, explains and flies what you allow.</figcaption>
               </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/plugin-tak.jpg">
+                  <img src="assets/images/plugin-tak-800.jpg"
+                       srcset="assets/images/plugin-tak-800.jpg 800w, assets/images/plugin-tak.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The TAK plugin beside the map: the members of a search team, an ambulance, a route and a circle on the Home map around the flown track.">
+                </button>
+                <figcaption><strong>TAK.</strong> Your team's positions beside the aircraft.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/plugin-remote-id-check.jpg">
+                  <img src="assets/images/plugin-remote-id-check-800.jpg"
+                       srcset="assets/images/plugin-remote-id-check-800.jpg 800w, assets/images/plugin-remote-id-check.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="The Remote ID Check plugin: the coded fields of the Remote ID with the name the standard gives each code.">
+                </button>
+                <figcaption><strong>Remote ID Check.</strong> The codes held against the standard.</figcaption>
+              </figure>
+              <figure class="shot">
+                <button class="shot-btn" type="button" data-full="assets/images/settings-plugins.jpg">
+                  <img src="assets/images/settings-plugins-800.jpg"
+                       srcset="assets/images/settings-plugins-800.jpg 800w, assets/images/settings-plugins.jpg 1600w"
+                       sizes="(max-width: 900px) 220px, 144px"
+                       width="1600" height="1000" loading="lazy" decoding="async"
+                       alt="Settings, Plugins: the eight plugins with their versions and what each may do.">
+                </button>
+                <figcaption><strong>Only what you need.</strong> Eight plugins, each with its permissions.</figcaption>
+              </figure>
             </div>
           </section>
         </div>
       </div>
 
-      <p class="fineprint">Real interface, real MAVLink, simulated aircraft, Neubiberg test site. All six themes appear. In the AI Chat picture a script stands in for the model.</p>
+      <p class="fineprint">Real interface, real MAVLink, simulated aircraft, Neubiberg test site. The flight logs are simulated too, the crash included. In the pictures with an AI client a script stands in for the model.</p>
       <p class="fineprint">AI is optional and comes as an extra: the AI Chat plugin, or any other program that speaks MCP. Corvus works in full without it, and what is connected is used at your own risk. <a href="guide/mcp.html">More</a></p>
     </div>
   </section>
@@ -794,15 +1009,15 @@
             </tr>
             <tr>
               <th scope="row">Maps &amp; 3D</th>
-              <td>6 map services with 20 layers, a 3D map with terrain and OpenStreetMap buildings, and an offline tile store. Your own surface models load as the ground.</td>
+              <td>6 map services with 20 layers, a 3D map with terrain, OpenStreetMap buildings and trees and an onboard view, and an offline tile store. Your own surface models load as the ground.</td>
             </tr>
             <tr>
               <th scope="row">Flight logs</th>
-              <td>ULog <span class="mono">.ulg</span> review in Flight Review. ArduPilot <span class="mono">.bin</span> downloads but is not parsed. Corvus's own recording reviews on both stacks.</td>
+              <td>Flight Review reads PX4 ULog <span class="mono">.ulg</span> and ArduPilot DataFlash <span class="mono">.bin</span>. Corvus's own recording reviews on both stacks. Up to four logs are compared, in any mixture.</td>
             </tr>
             <tr>
               <th scope="row">Tools</th>
-              <td>MAVLink console, SSH terminal, an MCP server for AI clients, and four plugins: Vibration Monitor, SSH Launcher, Schwalby and Map Entities.</td>
+              <td>MAVLink console, SSH terminal, SSH Launcher, an MCP server for AI clients, and eight plugins to install: Schwalby, Map Entities, Vibration Monitor, NuttX Console, Trajectory Viewer, TAK, Remote ID Check and AI Chat.</td>
             </tr>
             <tr>
               <th scope="row">Platforms</th>
@@ -855,8 +1070,8 @@
       <figure class="story-shot reveal">
         <div class="mac-window">
           <div class="mac-bar" aria-hidden="true"><span class="mac-dots"><i></i><i></i><i></i></span><span class="mac-title">Corvus GCS</span></div>
-          <img src="assets/images/plugins-800.jpg"
-               srcset="assets/images/plugins-800.jpg 800w, assets/images/plugins.jpg 1600w"
+          <img src="assets/images/plugin-vibration-800.jpg"
+               srcset="assets/images/plugin-vibration-800.jpg 800w, assets/images/plugin-vibration.jpg 1600w"
                sizes="(max-width: 900px) calc(100vw - 40px), 640px"
                width="1600" height="1000" loading="lazy" decoding="async"
                alt="The map with a curved flown track across a field, the instrument panel, and the Vibration Monitor plugin in the side workspace charting gyro and accelerometer vibration live.">
@@ -929,7 +1144,7 @@
           <span class="brand-sub">Ground Control</span>
         </span>
       </a>
-      <p>An offline-first ground control station for PX4 and ArduPilot.</p>
+      <p>An offline-first ground control station for PX4 and ArduPilot. INAV and Betaflight in beta.</p>
     </div>
 
     <nav class="footer-links" aria-label="Project">

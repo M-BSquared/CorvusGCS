@@ -189,8 +189,21 @@ impl Module for Http {
             },
             r.addr.port(),
         );
-        let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
-        let _ = r.accept.join();
+        // The connection to itself fails when the address is gone, with the
+        // network it belonged to: tried again, and then the thread is left to the exit.
+        let until = Instant::now() + ACCEPT_JOIN;
+        while !r.accept.is_finished() && Instant::now() < until {
+            let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(1));
+            for _ in 0..50 {
+                if r.accept.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        if r.accept.is_finished() {
+            let _ = r.accept.join();
+        }
         let handles: Vec<_> = std::mem::take(&mut *r.conns.lock().unwrap_or_else(|e| e.into_inner()));
         for h in handles {
             let _ = h.join();
@@ -199,13 +212,24 @@ impl Module for Http {
     }
 }
 
+/// How long the exit waits for the accept thread.
+const ACCEPT_JOIN: Duration = Duration::from_secs(2);
+/// How long one write to a client may take.
+const WRITE_LIMIT: Duration = Duration::from_secs(5);
+
 fn accept_loop(listener: TcpListener, core: Core, conns: Arc<Mutex<Vec<JoinHandle<()>>>>) {
     for stream in listener.incoming() {
         if core.is_stopping() {
             break;
         }
-        let Ok(stream) = stream else { continue };
+        let Ok(stream) = stream else {
+            // Out of file handles, most likely: trying again at once only burns a core.
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
         let _ = stream.set_nodelay(true);
+        // A client that stops reading must not hold its thread, and with it the shutdown.
+        let _ = stream.set_write_timeout(Some(WRITE_LIMIT));
         let c = core.clone();
         let spawned = std::thread::Builder::new()
             .name("corvus-http-conn".into())
@@ -1340,5 +1364,29 @@ mod tests {
         }
         assert_eq!(Quiet.ping(), b"event: ping\ndata: {}\n\n");
         assert_eq!(Quiet.ping_every(), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn an_accept_that_cannot_be_woken_does_not_hold_the_exit() {
+        let (core, _, d) = running("unwoken");
+        let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let http = Http::new(HttpOptions::default());
+        *http.running.lock().unwrap() = Some(Running {
+            addr: gone,
+            accept: std::thread::spawn(move || held.recv().unwrap_or_default()),
+            conns: Arc::default(),
+        });
+        let (done, stopped) = std::sync::mpsc::channel();
+        let own = core.clone();
+        std::thread::spawn(move || {
+            http.stop(&own);
+            let _ = done.send(());
+        });
+        let in_time = stopped.recv_timeout(Duration::from_secs(4)).is_ok();
+        drop(release);
+        core.stop();
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(in_time, "stop waited for the accept thread");
     }
 }

@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
@@ -47,11 +48,48 @@ pub struct VehicleService {
     /// What auto connect decided and what the operator chose by hand.
     pub session: Arc<SessionState>,
     links: Arc<Mutex<HashMap<String, Handles>>>,
+    /// The readers of the shell, moved along when another vehicle is flown.
+    shells: ShellWatchers,
     watcher: Mutex<Option<Arc<AutoConnectWatcher>>>,
     /// The second station forwarder of the main link, when the config has one on.
     forwarder: Mutex<Option<Arc<Forwarder>>>,
     /// Stop old, start new: two overlapping changes must not both bind one port.
     forward_lock: Mutex<()>,
+}
+
+type ShellWatchers = Arc<Mutex<HashMap<u64, Arc<ShellWatch>>>>;
+
+/// One reader of the shell topic and the bridge it listens to. What it types
+/// goes to the vehicle being flown, so what it reads has to come from there.
+struct ShellWatch {
+    sink: crate::buffer::Sink<Value>,
+    bound: Mutex<(Bridge, crate::protocol::shell::SubId)>,
+}
+
+impl ShellWatch {
+    fn listen(sink: &crate::buffer::Sink<Value>, bridge: &Bridge) -> (crate::protocol::shell::SubId, Value) {
+        let out = sink.clone();
+        let (id, backlog) = bridge
+            .engines()
+            .shell
+            .add_sub(move |text: &str| out.put_fifo(json!({"text": text})));
+        (id, json!({"text": backlog, "replay": true}))
+    }
+
+    fn follow(&self, bridge: &Bridge) {
+        let mut bound = lock(&self.bound);
+        if bound.0.same_as(bridge) {
+            return;
+        }
+        let shell = &bound.0.engines().shell;
+        shell.remove_sub(bound.1);
+        if shell.active() && !shell.watched() {
+            bound.0.shell_stop();
+        }
+        let (id, replay) = ShellWatch::listen(&self.sink, bridge);
+        self.sink.put_fifo(replay);
+        *bound = (bridge.clone(), id);
+    }
 }
 
 impl VehicleService {
@@ -147,13 +185,23 @@ impl Module for VehicleModule {
                 return crate::Binding::none();
             };
             let bridge = svc.active().bridge;
-            let (id, backlog) = bridge
-                .engines()
-                .shell
-                .add_sub(move |text: &str| sink.put_fifo(json!({"text": text})));
+            let (sub, initial) = ShellWatch::listen(&sink, &bridge);
+            let watch = Arc::new(ShellWatch {
+                sink,
+                bound: Mutex::new((bridge, sub)),
+            });
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let key = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            lock(&svc.shells).insert(key, Arc::clone(&watch));
+            // The vehicle may have been changed between the two lines above.
+            watch.follow(&svc.active().bridge);
             crate::Binding {
-                unbind: Box::new(move || bridge.engines().shell.remove_sub(id)),
-                initial: Some(json!({"text": backlog, "replay": true})),
+                unbind: Box::new(move || {
+                    lock(&svc.shells).remove(&key);
+                    let bound = lock(&watch.bound);
+                    bound.0.engines().shell.remove_sub(bound.1);
+                }),
+                initial: Some(initial),
             }
         }));
         reg.config_block("battery", crate::battery::coerce_settings);
@@ -184,6 +232,7 @@ impl Module for VehicleModule {
         reg.post("/api/mavlink/rtl", api_mavlink_rtl);
         reg.post("/api/mavlink/reboot", api_mavlink_reboot);
         reg.post("/api/mavlink/shell/send", api_mavlink_shell_send);
+        reg.post("/api/mavlink/shell/run", api_mavlink_shell_run);
         reg.post("/api/mavlink/shell/close", api_mavlink_shell_close);
         reg.post("/api/mavlink/manual", api_mavlink_manual);
         reg.post("/api/mavlink/sethome", api_mavlink_sethome);
@@ -229,7 +278,7 @@ impl Module for VehicleModule {
         let log_dir = if tlog_dir.is_empty() {
             core.paths().join("logs")
         } else {
-            tlog_dir.into()
+            crate::paths::expand_home(tlog_dir)
         };
         let main = Bridge::new(
             Arc::clone(&store),
@@ -277,12 +326,19 @@ impl Module for VehicleModule {
             .with_factories(bridge_factory, store_factory)
             .with_persist(persist);
 
+        let shells: ShellWatchers = Arc::default();
         if let Some(hub) = core.service::<StoreHub>() {
+            let hook_shells = Arc::clone(&shells);
             let hook_links = Arc::clone(&links);
             let hook_hub = Arc::clone(&hub);
             fleet.set_switch_hook(Box::new(move |link| {
-                if let Some(handles) = lock(&hook_links).get(&link.id) {
-                    hook_hub.set_current(Arc::clone(&handles.store));
+                let Some(handles) = lock(&hook_links).get(&link.id).cloned() else {
+                    return;
+                };
+                hook_hub.set_current(Arc::clone(&handles.store));
+                let watching: Vec<Arc<ShellWatch>> = lock(&hook_shells).values().cloned().collect();
+                for watch in watching {
+                    watch.follow(&handles.bridge);
                 }
             }));
         }
@@ -294,6 +350,7 @@ impl Module for VehicleModule {
             fleet: Arc::clone(&fleet),
             session: Arc::clone(&session),
             links,
+            shells,
             watcher: Mutex::new(None),
             forwarder: Mutex::new(None),
             forward_lock: Mutex::new(()),
@@ -429,7 +486,7 @@ fn vehicle_target(svc: &VehicleService, key: &str) -> Result<Handles, Response> 
 
 /// The vehicle a request acts on: the one it names (`vehicle` in the body or
 /// the query), else the one being flown.
-fn target_of(svc: &VehicleService, req: &Request) -> Result<Handles, Response> {
+pub(crate) fn target_of(svc: &VehicleService, req: &Request) -> Result<Handles, Response> {
     let named = req
         .payload()
         .get("vehicle")
@@ -557,11 +614,17 @@ fn api_fleet_vehicle_remove(core: &Core, req: &Request) -> Response {
     } else {
         "\u{0}"
     };
+    let main = key.starts_with("main:");
+    let _dial = main.then(|| svc.session.hold_dial());
+    let before = main.then(|| svc.session.mark_manual(true));
     let (error, status) = svc.fleet.remove_vehicle(key, confirm);
     if !error.is_empty() {
+        if let Some(before) = before {
+            svc.session.mark_manual(before);
+        }
         return Response::not_ok(status, &error);
     }
-    if key.starts_with("main:") {
+    if main {
         note_manual_link(&svc, "");
     }
     Response::json(json!({"ok": true, "fleet": svc.fleet.snapshot()}))
@@ -718,13 +781,7 @@ fn api_geofence_read(core: &Core, req: &Request) -> Response {
 fn missions_dir(core: &Core) -> std::path::PathBuf {
     let config = core.settings().get();
     let configured = config.str_field("missions_dir").trim().to_string();
-    let expanded = match configured.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => match std::env::var("HOME") {
-            Ok(home) => format!("{home}{rest}"),
-            Err(_) => configured.clone(),
-        },
-        _ => configured.clone(),
-    };
+    let expanded = crate::paths::expand_home(&configured).to_string_lossy().into_owned();
     mission::missions_dir(&expanded, core.paths())
 }
 
@@ -760,6 +817,7 @@ fn api_mission_upload(core: &Core, req: &Request) -> Response {
         );
     }
     let items = bridge.lower_mission_plan(&mission::plan_to_items(&plan));
+    let mark = bridge.abort_mark();
     if !bridge.upload_mission_plan(&items) {
         return mission_failure(bridge, "mission upload failed");
     }
@@ -767,7 +825,7 @@ fn api_mission_upload(core: &Core, req: &Request) -> Response {
     if !start {
         return Response::json(json!({"ok": true, "items": items.len(), "started": false, "revision": revision}));
     }
-    if !bridge.start_mission(items.len() as i64) {
+    if !bridge.start_mission_since(items.len() as i64, mark) {
         return mission_failure(bridge, "mission start failed");
     }
     Response::json(json!({"ok": true, "items": items.len(), "started": true, "revision": revision}))
@@ -980,12 +1038,25 @@ fn api_mavlink_connect(core: &Core, req: &Request) -> Response {
         return Response::not_ok(400, &why);
     }
     let extra_link = !svc.fleet.active_is_main();
+    let flashing = core
+        .service::<crate::firmware::Firmware>()
+        .and_then(|f| f.flash())
+        .is_some_and(|f| f.is_busy());
+    if flashing && !extra_link {
+        return Response::not_ok(409, "Firmware is being installed. Wait until it is done.");
+    }
     let active_id = svc.fleet.active_link().id.clone();
     let in_use = svc.fleet.connection_in_use(&conn, &active_id);
     if !in_use.is_empty() {
         return Response::not_ok(409, &format!("{conn} is already open as {in_use}"));
     }
+    // Marked before the link is touched, so the watcher does not dial over it.
+    let _dial = (!extra_link).then(|| svc.session.hold_dial());
+    let before = (!extra_link).then(|| svc.session.mark_manual(true));
     if let Err(why) = svc.active().bridge.switch_connection(&conn) {
+        if let Some(before) = before {
+            svc.session.mark_manual(before);
+        }
         return Response::not_ok(400, &why);
     }
     if extra_link {
@@ -1000,8 +1071,13 @@ fn api_mavlink_disconnect(core: &Core, _req: &Request) -> Response {
     let Some(svc) = service(core) else {
         return Response::not_ok(503, "mavlink not ready");
     };
+    let main = svc.fleet.active_is_main();
+    let _dial = main.then(|| svc.session.hold_dial());
+    if main {
+        svc.session.mark_manual(true);
+    }
     svc.active().bridge.stop();
-    if svc.fleet.active_is_main() {
+    if main {
         note_manual_link(&svc, "");
     }
     Response::json(json!({"ok": true}))
@@ -1090,11 +1166,14 @@ fn api_mavlink_rtl(core: &Core, req: &Request) -> Response {
     command_reply(&h.bridge, h.bridge.rtl(), "RTL command failed", vec![])
 }
 
-fn api_mavlink_reboot(core: &Core, _req: &Request) -> Response {
+fn api_mavlink_reboot(core: &Core, req: &Request) -> Response {
     let Some(svc) = service(core) else {
         return unavailable("not connected");
     };
-    let bridge = svc.active().bridge;
+    let bridge = match target_of(&svc, req) {
+        Ok(h) => h.bridge,
+        Err(r) => return r,
+    };
     if bridge.reboot_autopilot() {
         return Response::json(json!({"ok": true}));
     }
@@ -1131,6 +1210,43 @@ fn api_mavlink_shell_send(core: &Core, req: &Request) -> Response {
         error
     };
     Response::not_ok(if error.contains("not connected") { 503 } else { 409 }, &error)
+}
+
+/// The longest line [`api_mavlink_shell_run`] takes: it has to stand whole in a question.
+pub const SHELL_LINE_MAX: usize = 200;
+const SHELL_RUN_LIMIT: Duration = Duration::from_secs(15);
+
+/// Runs one line and answers with what it printed. Refused unless the vehicle is
+/// known to be disarmed, since a shell gets past every other check.
+fn api_mavlink_shell_run(core: &Core, req: &Request) -> Response {
+    let line = req
+        .payload()
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if line.is_empty() || line.len() > SHELL_LINE_MAX || !line.chars().all(|c| (' '..='~').contains(&c)) {
+        return Response::not_ok(
+            400,
+            &format!("command must be one line of at most {SHELL_LINE_MAX} plain ASCII characters"),
+        );
+    }
+    let Some(svc) = service(core) else {
+        return unavailable("not connected");
+    };
+    let h = svc.active();
+    if h.store.get("connected") != Some(json!(true)) {
+        return unavailable("not connected");
+    }
+    if h.store.get("armed") != Some(json!(false)) {
+        return Response::not_ok(409, "The shell is closed to commands while the vehicle is armed.");
+    }
+    match h.bridge.shell_run(line, SHELL_RUN_LIMIT, &|| core.is_stopping()) {
+        Ok(out) => Response::json(json!({
+            "ok": true, "output": out.output(), "complete": out.complete(), "cut": out.cut(),
+        })),
+        Err(why) => Response::not_ok(409, &why),
+    }
 }
 
 fn api_mavlink_shell_close(core: &Core, _req: &Request) -> Response {
@@ -1451,9 +1567,16 @@ fn api_motors_test(core: &Core, req: &Request) -> Response {
     let Some(svc) = service(core) else {
         return unavailable("not connected");
     };
-    let bridge = svc.active().bridge;
+    let bridge = match target_of(&svc, req) {
+        Ok(h) => h.bridge,
+        Err(r) => return r,
+    };
     if bridge.motor_test(motor, throttle, duration) {
-        return Response::json(json!({"ok": true, "motor": motor, "throttle": throttle}));
+        let mut out = json!({"ok": true, "motor": motor, "throttle": throttle});
+        if !bridge.motor_order_known(motor) {
+            out["note"] = json!(crate::bridge::MOTOR_ORDER_UNKNOWN);
+        }
+        return Response::json(out);
     }
     let error = bridge.last_error();
     let error = if error.is_empty() {
@@ -1464,11 +1587,14 @@ fn api_motors_test(core: &Core, req: &Request) -> Response {
     Response::not_ok(if error.contains("not connected") { 503 } else { 409 }, &error)
 }
 
-fn api_motors_test_stop(core: &Core, _req: &Request) -> Response {
+fn api_motors_test_stop(core: &Core, req: &Request) -> Response {
     let Some(svc) = service(core) else {
         return unavailable("not connected");
     };
-    let bridge = svc.active().bridge;
+    let bridge = match target_of(&svc, req) {
+        Ok(h) => h.bridge,
+        Err(r) => return r,
+    };
     if bridge.stop_motor_test() {
         return Response::json(json!({"ok": true}));
     }
@@ -1514,7 +1640,10 @@ fn api_rc_stream(core: &Core, req: &Request) -> Response {
     let Some(svc) = service(core) else {
         return unavailable("not connected");
     };
-    let bridge = svc.active().bridge;
+    let bridge = match target_of(&svc, req) {
+        Ok(h) => h.bridge,
+        Err(r) => return r,
+    };
     if bridge.set_rc_stream(enabled, rate_hz) {
         return Response::json(json!({"ok": true, "enabled": enabled, "rate_hz": rate_hz}));
     }
@@ -1821,4 +1950,36 @@ fn api_mavlink_scope_clear(core: &Core, _req: &Request) -> Response {
         svc.active().bridge.engines().scope.clear();
     }
     Response::json(json!({"ok": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shell_reader_moves_to_the_vehicle_that_is_flown() {
+        let dir = std::env::temp_dir().join(format!("corvus-shell-watch-{}", std::process::id()));
+        let bridge = |port: u16| {
+            Bridge::new(
+                Arc::new(VehicleStateStore::new()),
+                BridgeConfig::new(&format!("udp:127.0.0.1:{port}"), dir.clone()),
+            )
+        };
+        let (a, b) = (bridge(1), bridge(2));
+        let buffer = crate::buffer::Mux::new();
+        let sink = buffer.topic("shell", 16);
+        let (sub, _) = ShellWatch::listen(&sink, &a);
+        let watch = ShellWatch {
+            sink,
+            bound: Mutex::new((a.clone(), sub)),
+        };
+        watch.follow(&a);
+        assert!(buffer.drain_now().is_empty(), "the same vehicle");
+        watch.follow(&b);
+        assert!(!a.engines().shell.watched() && b.engines().shell.watched());
+        let sent = buffer.drain_now();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1["replay"], json!(true), "the screen starts over");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

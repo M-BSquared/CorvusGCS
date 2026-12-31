@@ -22,7 +22,7 @@ use crate::response::Response;
 
 /// The pages a window can be asked to open, as `--page` names them, and the tabs of the side
 /// panel. A plugin's own view is `plugin:<id>` besides. The interface holds its pages to this list.
-pub const PAGES: [&str; 41] = [
+pub const PAGES: [&str; 42] = [
     "home",
     "mission",
     "setup",
@@ -44,6 +44,7 @@ pub const PAGES: [&str; 41] = [
     "analysis:ulog",
     "analysis:tlog",
     "analysis:review",
+    "analysis:compare",
     "analysis:scope",
     "logs",
     "settings",
@@ -102,7 +103,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-type Listener = Arc<dyn Fn(&Value) + Send + Sync>;
+pub type Listener = Arc<dyn Fn(&Value) + Send + Sync>;
 
 #[derive(Default)]
 struct State {
@@ -347,12 +348,17 @@ impl DrawingsService {
         lock(&self.state).tell(&event);
     }
 
+    /// Hands `event` to every window that listens.
+    pub fn tell(&self, event: &Value) {
+        lock(&self.state).tell(event);
+    }
+
     /// Asks the windows to open a page of [`PAGES`].
     pub fn open(&self, page: &str) {
         lock(&self.state).tell(&json!({"type": "open", "page": page}));
     }
 
-    fn add_listener(&self, f: Listener) -> (u64, Value) {
+    pub fn add_listener(&self, f: Listener) -> (u64, Value) {
         let mut st = lock(&self.state);
         st.next_listener += 1;
         let id = st.next_listener;
@@ -360,7 +366,7 @@ impl DrawingsService {
         (id, st.snapshot())
     }
 
-    fn remove_listener(&self, id: u64) {
+    pub fn remove_listener(&self, id: u64) {
         lock(&self.state).listeners.retain(|(i, _)| *i != id);
     }
 }

@@ -68,3 +68,47 @@ fn a_port_opened_the_old_way_is_not_locked() {
     // SAFETY: the master descriptor is ours.
     unsafe { libc::close(master) };
 }
+
+fn frame() -> corvus_link::plain::Message {
+    use corvus_link::plain::{defs::Wire, Message};
+    Message::named("HEARTBEAT", Wire::V2).expect("in the dialect")
+}
+
+#[test]
+fn a_command_goes_out_while_the_reader_waits_on_a_quiet_line() {
+    let (master, path) = pty();
+    let link = std::sync::Arc::new(open(&path, &exclusive()).expect("open"));
+    let reader = {
+        let link = std::sync::Arc::clone(&link);
+        std::thread::spawn(move || while link.recv(std::time::Duration::from_secs(1)).is_ok() {})
+    };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    for _ in 0..10 {
+        let from = std::time::Instant::now();
+        link.send(&frame()).expect("sent");
+        let took = from.elapsed();
+        assert!(took < std::time::Duration::from_millis(100), "waited {took:?}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    link.close();
+    reader.join().expect("the reader ends with the link");
+    // SAFETY: the master descriptor is ours.
+    unsafe { libc::close(master) };
+}
+
+#[test]
+fn a_device_that_takes_no_data_fails_the_send_and_does_not_hold_the_close() {
+    let (master, path) = pty();
+    let link = open(&path, &exclusive()).expect("open");
+    // Nobody reads the other end, so the driver's buffer fills up.
+    let from = std::time::Instant::now();
+    while link.send(&frame()).is_ok() {
+        assert!(from.elapsed() < std::time::Duration::from_secs(20), "never full");
+    }
+    let from = std::time::Instant::now();
+    link.close();
+    assert!(from.elapsed() < std::time::Duration::from_secs(1));
+    open(&path, &exclusive()).expect("the port is free again");
+    // SAFETY: the master descriptor is ours.
+    unsafe { libc::close(master) };
+}

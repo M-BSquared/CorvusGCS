@@ -58,6 +58,9 @@ pub struct Server {
     pub host: String,
     pub port: u16,
     pub key: Option<Key>,
+    /// The vehicle a page was opened for: what it asks of a vehicle goes to
+    /// this one, whichever is flown when the request arrives.
+    pub vehicle: Option<String>,
 }
 
 impl Server {
@@ -85,7 +88,12 @@ impl Server {
                 None => (rest.to_string(), 80),
             }
         };
-        Ok(Server { host, port, key: None })
+        Ok(Server {
+            host,
+            port,
+            key: None,
+            vehicle: None,
+        })
     }
 
     /// The header line that goes with every request to this server, or `""`.
@@ -101,6 +109,16 @@ impl Server {
             host: "127.0.0.1".into(),
             port,
             key: None,
+            vehicle: None,
+        }
+    }
+
+    /// The same server for a page about `vehicle` (its fleet key); an empty
+    /// key leaves the requests to the vehicle being flown.
+    pub fn for_vehicle(&self, vehicle: &str) -> Server {
+        Server {
+            vehicle: (!vehicle.is_empty()).then(|| vehicle.to_string()),
+            ..self.clone()
         }
     }
 
@@ -284,18 +302,53 @@ pub fn get_bytes(server: &Server, path: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The routes that talk to a vehicle and take the one meant as `vehicle`.
+const VEHICLE_ROUTES: [&str; 9] = [
+    "/api/params/",
+    "/api/mavlink/",
+    "/api/mission/",
+    "/api/geofence/",
+    "/api/motors/",
+    "/api/rc/",
+    "/api/calibrate",
+    "/api/autotune",
+    "/api/first-setup/",
+];
+
+/// How long an answer may take. A mission on a slow radio is given up to two
+/// minutes by the core, and giving up before it says "failed" about a flight
+/// that then starts. A stick frame is worth nothing after a moment.
+fn answer_wait(path: &str) -> Duration {
+    if path == "/api/mavlink/manual" {
+        Duration::from_secs(2)
+    } else if VEHICLE_ROUTES.iter().any(|r| path.starts_with(r)) {
+        Duration::from_secs(180)
+    } else {
+        Duration::from_secs(10)
+    }
+}
+
+/// The body as it is sent: with the page's vehicle where the route takes one.
+fn addressed(server: &Server, path: &str, body: &serde_json::Value) -> String {
+    let to = server
+        .vehicle
+        .as_ref()
+        .filter(|_| VEHICLE_ROUTES.iter().any(|r| path.starts_with(r)));
+    match (to, body.as_object()) {
+        (Some(vehicle), Some(fields)) if !fields.contains_key("vehicle") => {
+            let mut fields = fields.clone();
+            fields.insert("vehicle".into(), serde_json::json!(vehicle));
+            serde_json::Value::Object(fields).to_string()
+        }
+        _ => body.to_string(),
+    }
+}
+
 /// POST a JSON document and read the JSON answer.
 pub fn post_json(server: &Server, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let text = body.to_string();
-    let r = request(
-        server,
-        "POST",
-        path,
-        Some(&text),
-        "application/json",
-        Duration::from_secs(10),
-    )
-    .map_err(|e| format!("{}{path}: {e}", server.url()))?;
+    let text = addressed(server, path, body);
+    let r = request(server, "POST", path, Some(&text), "application/json", answer_wait(path))
+        .map_err(|e| format!("{}{path}: {e}", server.url()))?;
     json_body(server, path, r)
 }
 
@@ -381,6 +434,30 @@ fn json_body(server: &Server, path: &str, r: Response) -> Result<serde_json::Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_names_its_vehicle_and_waits_as_long_as_the_core_may_take() {
+        let server = Server::local(1).for_vehicle("main:1");
+        let sent = |path: &str, body: serde_json::Value| -> serde_json::Value {
+            serde_json::from_str(&addressed(&server, path, &body)).unwrap()
+        };
+        let write = serde_json::json!({"name": "A", "value": 1});
+        assert_eq!(sent("/api/params/set", write.clone())["vehicle"], "main:1");
+        assert_eq!(
+            sent("/api/config", write.clone()),
+            write,
+            "a station setting has no vehicle"
+        );
+        let named = serde_json::json!({"vehicle": "main:2"});
+        assert_eq!(sent("/api/mavlink/arm", named.clone()), named);
+        assert_eq!(
+            addressed(&server.for_vehicle(""), "/api/params/set", &write),
+            write.to_string()
+        );
+        // An upload is given up to 120 s, and the start of the mission follows it.
+        assert!(answer_wait("/api/mission/upload") > Duration::from_secs(150));
+        assert!(answer_wait("/api/mavlink/manual") < Duration::from_secs(5));
+    }
 
     fn parse(raw: &'static str) -> Response {
         read_response(BufReader::new(raw.as_bytes())).unwrap()
@@ -487,7 +564,8 @@ mod tests {
             Server {
                 host: "gcs.local".into(),
                 port: 80,
-                key: None
+                key: None,
+                vehicle: None,
             }
         );
         assert_eq!(
@@ -495,7 +573,8 @@ mod tests {
             Server {
                 host: "[::1]".into(),
                 port: 9,
-                key: None
+                key: None,
+                vehicle: None,
             }
         );
         assert_eq!(
@@ -503,7 +582,8 @@ mod tests {
             Server {
                 host: "[::1]".into(),
                 port: 80,
-                key: None
+                key: None,
+                vehicle: None,
             }
         );
         assert!(Server::parse("https://x:1").is_err());

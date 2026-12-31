@@ -1,6 +1,8 @@
 pub mod bg;
 pub mod fetch;
 pub mod http;
+#[cfg(not(target_family = "wasm"))]
+pub mod reap;
 pub mod sse;
 #[cfg(not(target_family = "wasm"))]
 pub mod stream;

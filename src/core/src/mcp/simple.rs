@@ -1041,7 +1041,15 @@ pub fn tools() -> Vec<Tool> {
 /// Whether what is called `name` takes its arguments through [`tidy`]: the tools added since the
 /// first list was frozen, whose arguments nothing else is held to.
 pub fn is_tidied(name: &str) -> bool {
-    NAMES.contains(&name) || super::more::NAMES.contains(&name)
+    [
+        &NAMES[..],
+        &super::more::NAMES,
+        &super::logs::NAMES,
+        &super::station::NAMES,
+        &super::bench::NAMES,
+    ]
+    .iter()
+    .any(|names| names.contains(&name))
 }
 
 #[cfg(test)]

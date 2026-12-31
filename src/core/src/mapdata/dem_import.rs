@@ -19,6 +19,8 @@ use super::util::{py_float, py_repr, round_half_even};
 
 /// A grid is held in memory once while it is converted: 120 million cells.
 pub const MAX_CELLS: usize = 120_000_000;
+/// One strip or tile unpacked: a whole grid of 32 bit heights and some room.
+const MAX_CHUNK_BYTES: usize = 1 << 30;
 
 /// A file that is not a usable elevation grid, with the reason.
 #[derive(Debug, Clone, PartialEq)]
@@ -123,8 +125,12 @@ fn compression_name(code: u64) -> Option<&'static str> {
     })
 }
 
-/// TIFF LZW (MSB first, early change), as libtiff writes it.
-fn lzw_decode(data: &[u8]) -> Result<Vec<u8>, DemImportError> {
+/// A 12 bit code reaches no further.
+const LZW_TABLE: usize = 4096;
+
+/// TIFF LZW (MSB first, early change), as libtiff writes it. The output stops
+/// growing once it holds the `need` bytes of its strip or tile.
+fn lzw_decode(data: &[u8], need: usize) -> Result<Vec<u8>, DemImportError> {
     let fresh = || -> Vec<Vec<u8>> {
         let mut t: Vec<Vec<u8>> = (0..=255u8).map(|i| vec![i]).collect();
         t.push(Vec::new());
@@ -165,7 +171,9 @@ fn lzw_decode(data: &[u8]) -> Result<Vec<u8>, DemImportError> {
             let entry = table[code].clone();
             let mut grown = p;
             grown.push(*entry.first().ok_or_else(damaged)?);
-            table.push(grown);
+            if table.len() < LZW_TABLE {
+                table.push(grown);
+            }
             entry
         } else if code == table.len() {
             let mut entry = p.clone();
@@ -175,7 +183,9 @@ fn lzw_decode(data: &[u8]) -> Result<Vec<u8>, DemImportError> {
         } else {
             return Err(damaged());
         };
-        out.extend_from_slice(&entry);
+        if out.len() < need {
+            out.extend_from_slice(&entry);
+        }
         prev = Some(entry);
         let size = table.len();
         if size >= 511 && bits == 9 {
@@ -189,10 +199,10 @@ fn lzw_decode(data: &[u8]) -> Result<Vec<u8>, DemImportError> {
     Ok(out)
 }
 
-fn packbits_decode(data: &[u8]) -> Vec<u8> {
+fn packbits_decode(data: &[u8], need: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0;
-    while i < data.len() {
+    while i < data.len() && out.len() < need {
         let c = data[i] as usize;
         i += 1;
         if c < 128 {
@@ -558,6 +568,13 @@ fn read_geotiff_from(tiff: &mut Tiff) -> Result<Grid, DemImportError> {
     if offsets.is_empty() || counts.is_empty() || tw == 0 || th == 0 {
         return err("the TIFF's image data is missing");
     }
+    let samples_across = if planar == 1 { samples.max(1) } else { 1 };
+    let chunk_bytes = [th, tw, samples_across, size]
+        .iter()
+        .try_fold(1usize, |all, n| all.checked_mul(*n));
+    if chunk_bytes.is_none_or(|n| n > MAX_CHUNK_BYTES) {
+        return err("the TIFF's tiles are too large");
+    }
     let across = width.div_ceil(tw);
     let down = height.div_ceil(th);
     let chunk_samples = if planar == 1 { samples.max(1) } else { 1 };
@@ -569,23 +586,24 @@ fn read_geotiff_from(tiff: &mut Tiff) -> Result<Grid, DemImportError> {
     let mut out = vec![f32::NAN; width * height];
     let stride = tw * chunk_samples;
     for index in 0..chunk_count {
-        let mut blob = tiff.read_exact_at(offsets[index] as u64, counts[index] as usize)?;
-        match compression {
-            5 => blob = lzw_decode(&blob)?,
-            8 | 32946 => {
-                let mut raw = Vec::new();
-                ZlibDecoder::new(&blob[..])
-                    .read_to_end(&mut raw)
-                    .map_err(|_| DemImportError("the TIFF's Deflate data is damaged".into()))?;
-                blob = raw;
-            }
-            32773 => blob = packbits_decode(&blob),
-            _ => {}
-        }
         let col0 = (index % across) * tw;
         let row0 = (index / across) * th;
         let rows = if tiled { th } else { th.min(height - row0) };
         let need = rows * stride * size;
+        let mut blob = tiff.read_exact_at(offsets[index] as u64, counts[index] as usize)?;
+        match compression {
+            5 => blob = lzw_decode(&blob, need)?,
+            8 | 32946 => {
+                let mut raw = Vec::new();
+                ZlibDecoder::new(&blob[..])
+                    .take(MAX_CHUNK_BYTES as u64)
+                    .read_to_end(&mut raw)
+                    .map_err(|_| DemImportError("the TIFF's Deflate data is damaged".into()))?;
+                blob = raw;
+            }
+            32773 => blob = packbits_decode(&blob, need),
+            _ => {}
+        }
         if blob.len() < need {
             blob.resize(need, 0);
         }
@@ -1015,4 +1033,61 @@ pub fn guess_epsg(grid: &Grid) -> Option<i64> {
         return Some(4326);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Codes packed as TIFF LZW, the width grown the way the reader grows it.
+    fn lzw(codes: &[usize]) -> Vec<u8> {
+        let (mut out, mut acc, mut held) = (Vec::new(), 0u32, 0usize);
+        let (mut table, mut first) = (258usize, true);
+        for &code in codes {
+            let bits = match table {
+                0..=510 => 9,
+                511..=1022 => 10,
+                1023..=2046 => 11,
+                _ => 12,
+            };
+            acc = acc << bits | code as u32;
+            held += bits;
+            while held >= 8 {
+                held -= 8;
+                out.push((acc >> held) as u8);
+                acc &= (1 << held) - 1;
+            }
+            table += usize::from(!first);
+            first = false;
+        }
+        out.push((acc << (8 - held)) as u8);
+        out
+    }
+
+    #[test]
+    fn lzw_data_that_never_clears_its_table_still_reads() {
+        // Each code repeats the entry it is about to make, until the table is full.
+        let mut codes = vec![7];
+        codes.extend(258..4096);
+        codes.extend([4095; 50]);
+        codes.extend([9, 300, 257]);
+        let whole: usize = 1 + (2..=3839).sum::<usize>() + 50 * 3839 + 1 + 44;
+        let data = lzw(&codes);
+        let out = lzw_decode(&data, usize::MAX).unwrap();
+        assert_eq!(out.len(), whole);
+        assert_eq!(out.iter().filter(|b| **b == 9).count(), 1);
+        assert!(out.iter().all(|b| matches!(b, 7 | 9)));
+        let short = lzw_decode(&data, 1000).unwrap();
+        assert!((1000..1000 + LZW_TABLE).contains(&short.len()), "{}", short.len());
+        assert_eq!(short[..1000], out[..1000]);
+        // Damage behind the last byte needed is still refused.
+        assert!(lzw_decode(&lzw(&[7, 258, 259, 400]), 2).is_err());
+    }
+
+    #[test]
+    fn packbits_data_unpacks_no_more_than_its_strip_needs() {
+        let data = [129u8, 5].repeat(1000);
+        assert_eq!(packbits_decode(&data, usize::MAX).len(), 128_000);
+        assert_eq!(packbits_decode(&data, 300), [5u8; 384]);
+    }
 }

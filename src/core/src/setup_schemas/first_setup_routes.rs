@@ -8,7 +8,7 @@
 use serde_json::{json, Value};
 
 use super::first_setup;
-use super::routes::{fetch, handles};
+use super::routes::{fetch, handles, target};
 use crate::core::Core;
 use crate::request::Request;
 use crate::response::Response;
@@ -68,8 +68,9 @@ pub(super) fn api_first_setup_airframe(core: &Core, req: &Request) -> Response {
         Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.as_i64().unwrap_or(i64::MAX),
         _ => return refuse(400, "preset must be an integer"),
     };
-    let Some(h) = handles(core) else {
-        return refuse(503, "not connected");
+    let h = match target(core, req) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     if h.store.snapshot().get("armed").and_then(Value::as_bool) == Some(true) {
         return refuse(409, "disarm before choosing an airframe");

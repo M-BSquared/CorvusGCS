@@ -31,6 +31,8 @@ struct State {
     session: bool,
     claimed_size: BTreeMap<i64, i64>,
     suffix: &'static str,
+    /// The link call that panics.
+    panics: &'static str,
 }
 
 struct Fake {
@@ -74,6 +76,7 @@ impl LogLink for Fake {
     }
 
     fn request_log_list(&self, _start: i64, _end: i64) -> bool {
+        assert_ne!(self.with(|s| s.panics), "list");
         let entries: Vec<(i64, i64)> = {
             let mut s = self.st.lock().unwrap();
             s.list_requests += 1;
@@ -152,6 +155,7 @@ impl LogLink for Fake {
     }
 
     fn erase_logs(&self) -> bool {
+        assert_ne!(self.with(|s| s.panics), "erase");
         self.with(|s| {
             s.erase_calls += 1;
             if !s.erase_ok {
@@ -691,6 +695,7 @@ fn no_download_folder_refuses_the_download() {
     wait_idle(&svc, 10.0);
     assert!(!svc.start_download(&[1]));
     assert_eq!(svc.last_error(), "no download folder configured");
+    assert_eq!(svc.status()["state"], "idle");
     svc.shutdown();
 }
 
@@ -790,4 +795,92 @@ fn listeners_hear_every_state_change() {
     svc.remove_listener(id);
     assert_eq!(seen.lock().unwrap().as_slice(), ["listing", "idle"]);
     svc.shutdown();
+}
+
+#[test]
+fn two_downloads_asked_for_at_once_start_one_worker() {
+    let dir = tmp("twice");
+    let fake = Fake::new(&[(1, blob(b'x', 90))]);
+    let again: Arc<Mutex<Option<Arc<LogService>>>> = Arc::default();
+    let second = Arc::new(Mutex::new(None));
+    let folder = {
+        let (again, second, dir) = (Arc::clone(&again), Arc::clone(&second), dir.clone());
+        Arc::new(move || {
+            // The second request arrives while the first looks at the folder.
+            let svc = again.lock().unwrap().take();
+            if let Some(svc) = svc {
+                let started = svc.start_download(&[1]);
+                *second.lock().unwrap() = Some((started, svc.last_error()));
+            }
+            dir.to_string_lossy().into_owned()
+        })
+    };
+    let svc = LogService::with_timing(fake, folder, None, fast());
+    svc.refresh();
+    wait_idle(&svc, 10.0);
+    *again.lock().unwrap() = Some(Arc::clone(&svc));
+    assert!(svc.start_download(&[1]));
+    assert_eq!(
+        *second.lock().unwrap(),
+        Some((false, "a log operation is already running".to_string()))
+    );
+    assert_eq!(wait_idle(&svc, 10.0)["state"], "done");
+    svc.shutdown();
+}
+
+#[test]
+fn requests_in_parallel_start_one_job() {
+    let dir = tmp("parallel");
+    let fake = Fake::new(&[(1, blob(b'x', 90))]);
+    let svc = service(&dir, &fake);
+    for _ in 0..40 {
+        fake.with(|s| s.drop_list_requests = 1000);
+        let gate = std::sync::Barrier::new(8);
+        let started = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        gate.wait();
+                        svc.refresh()
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).filter(|ok| *ok).count()
+        });
+        assert_eq!(started, 1);
+        svc.cancel();
+        wait_idle(&svc, 10.0);
+    }
+    svc.shutdown();
+}
+
+#[test]
+fn a_job_that_panics_does_not_leave_the_service_busy() {
+    let dir = tmp("panics");
+    let fake = Fake::new(&[(1, blob(b'x', 90))]);
+    let svc = service(&dir, &fake);
+    fake.with(|s| s.panics = "list");
+    assert!(svc.refresh());
+    let status = wait_idle(&svc, 5.0);
+    assert_eq!(status["state"], "failed");
+    assert_eq!(status["message"], "could not ask the vehicle for its logs");
+    assert!(fake.detached.load(Ordering::SeqCst));
+    fake.with(|s| s.panics = "erase");
+    assert!(svc.erase());
+    assert_eq!(wait_idle(&svc, 5.0)["state"], "failed");
+    fake.with(|s| s.panics = "");
+    assert!(svc.refresh());
+    assert_eq!(wait_idle(&svc, 5.0)["state"], "idle");
+    svc.shutdown();
+}
+
+#[test]
+fn nothing_starts_after_the_shutdown() {
+    let dir = tmp("late");
+    let fake = Fake::new(&[(1, blob(b'x', 90))]);
+    let svc = service(&dir, &fake);
+    svc.shutdown();
+    assert!(!svc.refresh());
+    assert_eq!(svc.status()["state"], "idle");
+    assert_eq!(fake.with(|s| s.list_requests), 0);
 }

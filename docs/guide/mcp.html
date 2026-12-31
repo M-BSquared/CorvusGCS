@@ -155,15 +155,51 @@
   Corvus can hand an AI client such as OpenCode a set of tools: read the
   vehicle, its parameters and its mission, and, as far as you allow it, change
   parameters, fly missions and points, steer the vehicle directly, or draw on
-  your map. It does this through the Model Context Protocol (MCP), which most
+  your map. It can also read, compare and show your flight logs. It does this through the Model Context Protocol (MCP), which most
   coding and chat agents speak. The server for other programs is off until you
   switch it on, and you decide each kind of act on its own.
 </p>
 
 <div class="callout callout-warn" id="risk">
   <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#i-alert"></use></svg>
-  <div><p><strong>At your own risk.</strong> A language model makes mistakes. What you allow it may do at any moment, also wrongly, up to flying the aircraft. A model may misread what you wrote, and it may follow text it reads in a log, a chat or a web page. Corvus checks and limits what reaches the aircraft, but it cannot judge whether an act makes sense. Leave off what you do not need, keep <strong>Ask me first</strong> on, keep your hands on the controls, and try it with the propellers off. You connect an AI client and allow its acts at your own risk. Nothing of this is needed to fly with Corvus.</p></div>
+  <div><p><strong>At your own risk.</strong> A language model makes mistakes. What you allow it may do at any moment, also wrongly, up to flying the aircraft. A model may misread what you wrote, and it may follow text it reads in a log, a chat or a web page. Corvus checks and limits what reaches the aircraft, but it cannot judge whether an act makes sense. Leave off what you do not need, have the rest asked for, keep your hands on the controls, and try it with the propellers off. You connect an AI client and allow its acts at your own risk. Nothing of this is needed to fly with Corvus.</p></div>
 </div>
+
+<h2 id="how-it-works">How it works</h2>
+<ol>
+  <li><strong>You ask.</strong> In AI Chat or in a program of yours: "plan a survey of this field at 40 m".</li>
+  <li><strong>The model picks a tool.</strong> Corvus offers it a list of named tools, such as <code>plan_survey</code>. It has nothing else to act with here.</li>
+  <li><strong>Corvus checks.</strong> Is the permission on? Does it have to ask you? Does the connected firmware know the command?</li>
+  <li><strong>You decide,</strong> where you set it to ask. Without an answer it is refused.</li>
+  <li><strong>The tool runs</strong> the same code your own button runs, and the model reads what came of it.</li>
+</ol>
+<p>
+  The model itself is not part of Corvus. With a hosted model, what the tools
+  answer goes to its provider, and that can be positions and logs. With a model
+  on your own computer nothing leaves it.
+</p>
+
+<h2 id="first-steps">First steps, from harmless to flying</h2>
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Ask</th><th>What happens</th><th>Slider</th></tr></thead>
+  <tbody>
+    <tr><td>"How full is the battery?"</td><td>It reads telemetry.</td><td>Read only</td></tr>
+    <tr><td>"Mark a search area north of me."</td><td>It draws on your map. Nothing reaches the vehicle.</td><td>Read only</td></tr>
+    <tr><td>"Which of my last flights went wrong?"</td><td>It reads your logs, no vehicle needed.</td><td>Read only</td></tr>
+    <tr><td>"Plan a survey of this field at 40 m."</td><td>The route lands in the mission planner, for you to check.</td><td>Read only</td></tr>
+    <tr><td>"Fly to the gate and wait there."</td><td>Corvus asks you, then the aircraft flies.</td><td>Ask for drone</td></tr>
+  </tbody>
+</table>
+</div>
+
+<figure class="doc-shot">
+  <a href="../assets/images/mcp-plan.jpg"><img src="../assets/images/mcp-plan-800.jpg"
+     srcset="../assets/images/mcp-plan-800.jpg 800w, ../assets/images/mcp-plan.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The mission planner with a survey laid over the field by an AI client: parallel lines across the area, the item list and the altitude profile."></a>
+  <figcaption>A survey planned by a client. It stands in the planner and is not on the vehicle.</figcaption>
+</figure>
 
 <h2 id="ai-chat">AI Chat needs no setting up</h2>
 <p>
@@ -174,7 +210,7 @@
   all the same, and Corvus asks you each time before anything happens.
 </p>
 <dl>
-  <dt>AI Chat (under the server switch)</dt>
+  <dt>AI Chat (below the permissions)</dt>
   <dd>Off, the plugin gets no tools.</dd>
   <dt>Ask me for what AI Chat may not do (in the Permissions dialog)</dt>
   <dd>Off, AI Chat gets only what you switched on there. <strong>Stop</strong> on the map switches it off.</dd>
@@ -183,7 +219,7 @@
 <h2 id="setup">Setting it up</h2>
 <ol>
   <li>Open <strong>Settings, Connections</strong> and scroll to <strong>MCP server</strong>. Switch it on. The card says who is connected and how many permissions are on.</li>
-  <li>Press <strong>Permissions</strong> and switch on what the client may do (see <a href="#permissions">below</a>).</li>
+  <li>Put the slider on what the client may do, or press <strong>Permissions</strong> to choose for yourself (see <a href="#permissions">below</a>).</li>
   <li>Press <strong>Connect an AI client</strong>, which is there only while the server is on. Press <strong>Copy for OpenCode</strong> and paste the block into <code>opencode.json</code> in your project folder, or into <code>~/.config/opencode/opencode.json</code> for every project.</li>
   <li>Start OpenCode in that folder. <code>/mcp</code> in OpenCode shows <code>corvus</code> as connected. Ask it, for example, what the battery says.</li>
 </ol>
@@ -215,16 +251,87 @@
 </dl>
 
 <h2 id="permissions">What the AI client may do</h2>
+<figure class="doc-shot">
+  <a href="../assets/images/mcp-settings.jpg"><img src="../assets/images/mcp-settings-800.jpg"
+     srcset="../assets/images/mcp-settings-800.jpg 800w, ../assets/images/mcp-settings.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The MCP server card in the settings: the switch, the connected client and the slider on Ask for drone."></a>
+  <figcaption>The MCP card: the switch, who is connected, and the slider.</figcaption>
+</figure>
 <p>
-  One switch per kind of act. A tool whose switch is off is not even offered
-  to the client, so it cannot try. Reading is on as soon as the server is;
-  everything that changes the vehicle starts off.
+  The slider on the MCP card, and at the top of the <strong>Permissions</strong>
+  dialog, sets everything at once:
 </p>
 <table>
-  <thead><tr><th>Switch</th><th>Tools</th></tr></thead>
+  <thead><tr><th>Step</th><th>What it means</th></tr></thead>
+  <tbody>
+    <tr><td>Read only</td><td>Where Corvus starts, and where <strong>Stop</strong> on the map leads back to. The client looks, plans and draws on the map; changes to settings, offline maps and log notes are asked for. Everything that changes the vehicle is off.</td></tr>
+    <tr><td>Always ask</td><td>You are asked before every single command, reading included.</td></tr>
+    <tr><td>Ask for drone</td><td>Every change to the vehicle is asked for one by one. For the rest, such as the mission planner, log notes or TAK, Corvus asks once per section. Reading vehicle data, parameters, logs and settings is not asked for.</td></tr>
+    <tr><td>Ask once</td><td>Corvus asks once per section, such as Flight or Mission planner. Reading as above.</td></tr>
+    <tr><td>Allow all</td><td>Nothing is asked. The client may arm, fly, spin motors and run commands over SSH at any moment.</td></tr>
+  </tbody>
+</table>
+<p>
+  <strong>Read only</strong> suits looking at flight data and logs and planning
+  missions, <strong>Always ask</strong> a new client or model,
+  <strong>Ask for drone</strong> flying or setting up a real drone,
+  <strong>Ask once</strong> longer work with many commands while you watch, and
+  <strong>Allow all</strong> a simulation only. If you use it a lot, make your
+  own choice under <strong>Permissions</strong>: allow what you need often, and
+  keep being asked for the rest.
+</p>
+<p>
+  A step replaces what was set before and takes back every yes that held for
+  longer. <strong>Own choice</strong> shows up at the end of the slider when you
+  have set something yourself. Passwords, keys, firmware, plugins and these
+  permissions stay out of reach on every step.
+</p>
+
+<h3 id="sections">Sections, permissions and single commands</h3>
+<figure class="doc-shot">
+  <a href="../assets/images/mcp-permissions.jpg"><img src="../assets/images/mcp-permissions-800.jpg"
+     srcset="../assets/images/mcp-permissions-800.jpg 800w, ../assets/images/mcp-permissions.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The Permissions dialog: sections such as Flight, Missions and geofence and Camera, each with Off, Always ask, Ask once and Allowed."></a>
+  <figcaption>Permissions by section, down to a single command.</figcaption>
+</figure>
+<p>
+  The Permissions dialog lists the sections under three headings. Each is
+  <strong>Off</strong> (not even offered to the client), <strong>Always ask</strong>
+  (every call is asked for), <strong>Ask once</strong> (one yes opens the
+  section) or <strong>Allowed</strong>. Nothing is marked where its parts differ.
+  The info icon beside a step, a level, a section or a permission says what it does.
+  Open a section to set its permissions, and a permission to set single commands,
+  so landing can be allowed while taking off is asked for. A command follows its
+  permission (<strong>As above</strong>) until you set it, and again once you
+  change the permission.
+</p>
+<table>
+  <thead><tr><th>Heading</th><th>Section</th><th>Permissions in it</th></tr></thead>
+  <tbody>
+    <tr><td>Drone</td><td>Flight</td><td>Arm and disarm; Takeoff, land, return, hold and flight mode; Fly to a point; Direct control; Other MAVLink commands</td></tr>
+    <tr><td>Drone</td><td>Missions and geofence</td><td>Missions, Change the geofence</td></tr>
+    <tr><td>Drone</td><td>Camera and gimbal</td><td>Camera and gimbal</td></tr>
+    <tr><td>Drone</td><td>Setup and parameters</td><td>Change parameters, Set up the vehicle</td></tr>
+    <tr><td>Drone</td><td>Motor test</td><td>Motor test</td></tr>
+    <tr><td>Drone</td><td>Connection to the vehicle</td><td>Links and forwarding</td></tr>
+    <tr><td>View and plan</td><td>Vehicle data</td><td>Read telemetry and status, Read parameters</td></tr>
+    <tr><td>View and plan</td><td>Mission planner</td><td>Plan in the mission planner</td></tr>
+    <tr><td>View and plan</td><td>Flight logs and analysis</td><td>Read and show flight logs, Log templates and notes, Download logs from the vehicle</td></tr>
+    <tr><td>View and plan</td><td>Map and pages</td><td>Draw on the map, Open pages</td></tr>
+    <tr><td>Corvus and other systems</td><td>Corvus settings</td><td>Read settings and connections, Change settings and cameras, Offline maps</td></tr>
+    <tr><td>Corvus and other systems</td><td>TAK</td><td>Read TAK contacts and chat, Send to TAK, Set up TAK</td></tr>
+    <tr><td>Corvus and other systems</td><td>SSH and PX4 shell</td><td>SSH and PX4 shell</td></tr>
+    <tr><td>Corvus and other systems</td><td>Plugin tools</td><td>Plugin tools. With Ask once, each plugin is asked for on its own.</td></tr>
+  </tbody>
+</table>
+<p>What each permission opens (on and off as in <strong>Read only</strong>):</p>
+<table>
+  <thead><tr><th>Permission</th><th>Tools</th></tr></thead>
   <tbody>
     <tr><td>Read telemetry and status</td><td><code>get_telemetry</code> (short, by group, or watched for up to 20 seconds), <code>get_vehicle_state</code> (everything), <code>list_vehicles</code>, <code>get_capabilities</code>, <code>list_flight_modes</code>, <code>download_mission</code>, <code>get_geofence</code>, <code>list_saved_missions</code>, <code>get_saved_mission</code>, <code>wait_for</code> (until it is airborne, has arrived, has landed and so on, at most 30 seconds per call), <code>resolve_place</code>, <code>measure</code>, <code>plan_pattern</code> (a preview on the map, nothing is sent)</td></tr>
-    <tr><td>Read parameters</td><td><code>list_parameters</code>, <code>get_parameters</code>, <code>download_parameters</code></td></tr>
+    <tr><td>Read parameters</td><td><code>list_parameters</code>, <code>get_parameters</code>, <code>download_parameters</code>, <code>get_setup_page</code> (a setup page with its parameters and what their values mean)</td></tr>
     <tr><td>Change parameters</td><td><code>set_parameter</code>, only for names the connected firmware reported</td></tr>
     <tr><td>Missions</td><td><code>upload_mission_plan</code> (the plan in the mission planner), <code>upload_mission</code>, <code>start_mission</code>, <code>clear_mission</code>, <code>resume_mission</code>, <code>set_mission_item</code>, <code>save_mission</code>, <code>fly_pattern</code> (grid, spiral, circle or line). Starting a mission arms the vehicle.</td></tr>
     <tr><td>Arm and disarm</td><td><code>arm</code>, <code>disarm</code></td></tr>
@@ -233,6 +340,16 @@
     <tr><td>Draw on the map</td><td><code>draw_marker</code>, <code>draw_line</code>, <code>draw_circle</code>, <code>draw_area</code>, <code>draw_on_map</code> (several shapes at once), <code>list_drawings</code>, <code>remove_drawings</code>, <code>show_on_map</code>, <code>search_place</code>, <code>notify_operator</code>. On from the start: nothing of it reaches the vehicle. The place search sends the searched name to OpenStreetMap.</td></tr>
     <tr><td>Open pages</td><td><code>open_page</code>: bring a page of the window to the front, such as the mission planner, a setup page, a tab of the settings, the SSH tab, a plugin or the 3D map. It only opens it</td></tr>
     <tr><td>Plan in the mission planner</td><td><code>get_mission_plan</code>, <code>open_mission_plan</code>, <code>plan_mission</code>, <code>plan_survey</code>, <code>edit_mission_item</code>, <code>remove_mission_item</code>, <code>set_mission_plan</code>. On from the start: nothing of it reaches the vehicle.</td></tr>
+    <tr><td>Read and show flight logs</td><td><code>list_flight_logs</code>, <code>summarize_flight_logs</code>, <code>review_flight_log</code>, <code>list_log_signals</code>, <code>read_log_signals</code>, <code>read_log_messages</code>, <code>read_log_parameters</code>, <code>compare_flight_logs</code>, <code>find_crash_cause</code>, <code>show_flight_logs</code>, <code>list_plot_templates</code>. On from the start. The logs hold where you flew.</td></tr>
+    <tr><td>Log templates and notes</td><td><code>save_plot_template</code>, <code>delete_plot_template</code>, <code>add_log_note</code>, <code>remove_log_note</code>. On from the start, and it asks you first. The logs themselves are never changed.</td></tr>
+    <tr><td>Download logs from the vehicle</td><td><code>list_vehicle_logs</code>, <code>download_vehicle_logs</code>. No tool can erase a log.</td></tr>
+    <tr><td>Read settings and connections</td><td><code>list_settings</code>, <code>list_connections</code>, <code>list_offline_maps</code>. On from the start. Passwords, keys and these switches are never shown.</td></tr>
+    <tr><td>Change settings and cameras</td><td><code>change_setting</code>, <code>edit_camera</code>. On from the start, and it asks you first.</td></tr>
+    <tr><td>Offline maps</td><td><code>download_offline_map</code>, <code>edit_offline_map</code> (rename, cancel, delete). On from the start, and it asks you first.</td></tr>
+    <tr><td>Links and forwarding</td><td><code>connect_vehicle</code>, <code>disconnect_vehicle</code>, <code>select_vehicle</code>, <code>set_forwarding</code>. Forwarding with commands allowed lets other programs fly the vehicle.</td></tr>
+    <tr><td>Set up the vehicle</td><td><code>calibrate</code>, <code>set_autotune</code>, <code>assign_motor</code>, <code>reboot_vehicle</code>, <code>set_rtk</code>, <code>set_remote_id</code>, <code>configure_radio</code></td></tr>
+    <tr><td>Motor test</td><td><code>test_motor</code>, one motor, disarmed, for at most 10 seconds. Take the propellers off first.</td></tr>
+    <tr><td>SSH and PX4 shell</td><td><code>run_companion_command</code>, <code>run_vehicle_shell</code>. A command can do anything there, past every other switch.</td></tr>
     <tr><td>Change the geofence</td><td><code>set_geofence</code>, <code>clear_geofence</code></td></tr>
     <tr><td>Camera and gimbal</td><td><code>look_at</code>, <code>stop_looking</code>, <code>point_gimbal</code>, <code>take_photo</code>, <code>set_photo_distance</code>. What the autopilot does not know is refused with the reason.</td></tr>
     <tr><td>Direct control</td><td><code>manual_control</code>, <code>set_velocity</code>, <code>stop_control</code></td></tr>
@@ -251,20 +368,53 @@
 </p>
 <p>
   <strong>Other vehicles of the fleet</strong>, at the top of the same dialog,
-  is off by default: the client
+  is off by default and no step of the slider changes it: the client
   then acts only on the vehicle you fly. On, its tools take a
   <code>vehicle</code> id from <code>list_vehicles</code>, as a plugin's do.
 </p>
 
-<h3 id="ask">Ask me first</h3>
+<h3 id="ask">When Corvus asks</h3>
+<figure class="doc-shot">
+  <a href="../assets/images/mcp-question.jpg"><img src="../assets/images/mcp-question-800.jpg"
+     srcset="../assets/images/mcp-question-800.jpg 800w, ../assets/images/mcp-question.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The map in flight with a question in the middle: a client wants to fly to a point, with the buttons to refuse or allow it."></a>
+  <figcaption>A client wants to fly to a point. Nothing is sent until you allow it.</figcaption>
+</figure>
 <p>
-  Every switch that changes something has <strong>Ask me first</strong> below
-  it. It starts on for parameters, missions, arming, flight commands, direct
-  control, the geofence, the camera and other commands. With it on, a call from the client opens a
+  On <strong>Always ask</strong> and <strong>Ask once</strong>, a call from the client opens a
   dialog in Corvus with the client's name and what it wants to do, and nothing
-  is sent until you press <strong>Allow</strong>. <strong>Refuse</strong>, or
+  is sent until you press <strong>Allow</strong>. <kbd>Y</kbd> is <strong>Allow</strong> and <kbd>X</kbd> is <strong>Refuse</strong> (see <a href="settings.html#questions">Questions</a>): what moves the vehicle is asked in the middle of the screen, reading, a parameter or a map change in a card in the top right corner. <strong>Refuse</strong>, or
   45 seconds without an answer, tells the client no. A call that needs your
   answer is refused outright when no Corvus window is open to ask in.
+</p>
+
+<p>
+  A question by section names the section and what a yes opens in it.
+  <strong>Allow section</strong> (<kbd>Y</kbd>) allows this call and the section until
+  the program signs off, <strong>This time</strong> (<kbd>O</kbd>) only this call, and
+  <strong>Always</strong> the section for good. What stands on Off or Always ask
+  in the same section stays so.
+</p>
+
+<h3 id="longer">Without asking again</h3>
+<p>
+  Every other question also has two answers that hold for longer. The dialog says what
+  they take in: the whole permission the question belongs to, not only this one
+  call. <strong>Always</strong> on a question about arming also covers
+  disarming, which stops the motors in the air.
+</p>
+<dl>
+  <dt>Session (<kbd>S</kbd>)</dt>
+  <dd>Until the program signs off. AI Chat signs in anew for every answer, so for it the session lasts until Corvus is closed. Nothing is stored.</dd>
+  <dt>Always (<kbd>A</kbd>)</dt>
+  <dd>Stored, for this one program only: what you always allow AI Chat, no other program may do, and the other way round. For a plugin's tool it covers that one tool.</dd>
+</dl>
+<p>
+  <strong>Allowed without asking</strong>, at the end of the Permissions dialog,
+  lists both. Remove one and Corvus asks again. Switching the permission off,
+  setting it to ask again, moving the slider, or <strong>Stop</strong> on the map
+  takes them back too. A program is known by the name it gives itself.
 </p>
 
 <h3 id="direct-control">Direct control and the watchdog</h3>
@@ -275,18 +425,19 @@
   it lasts, at most 5 seconds (1 by default). Corvus repeats it five times a
   second for that long, and if no new call has come in by then, the vehicle is
   put in hold. A client that goes quiet stops the aircraft. With
-  <strong>Ask me first</strong> on, you are asked once when it takes control,
+  <strong>Always ask</strong> set, you are asked once when it takes control,
   not for every input; once it has stopped, the next input asks again.
 </p>
 
 <h2 id="indicator">On the map</h2>
 <p>
-  While a client is connected and may change something, a pill under the
-  flight bar says <strong>AI client connected</strong>. It turns red and reads
+  While a client is connected and may change something, a pill at the top
+  of the map says <strong>AI client connected</strong> (under the flight bar where there is no room beside it, and you
+  can drag it elsewhere). It turns red and reads
   <strong>AI client flying</strong> while it steers directly, and pulses while
   it waits for your answer. Its <strong>Stop</strong> button switches every
-  permission that changes the vehicle off at once, refuses whatever is
-  waiting, and puts a vehicle under direct control in hold. Reading stays on,
+  permission that changes the vehicle off at once, has changes to settings, offline maps and log notes asked for again, refuses whatever is
+  waiting, takes back what you allowed for the session or for good, and puts a vehicle under direct control in hold. Reading stays on,
   so the client can still see what happened. Switching the server off has the
   same effect on what is waiting.
 </p>
@@ -310,6 +461,63 @@
   position, attitude, speed, battery, gps, link, mission, health and vehicle. With
   <code>seconds</code> it watches that long (20 at most) and answers the smallest, the largest and
   the mean value too. A value the vehicle does not report is <code>null</code>.
+</p>
+
+<h2 id="logs">Asking about flight logs</h2>
+<figure class="doc-shot">
+  <a href="../assets/images/plugin-ai-chat-logs.jpg"><img src="../assets/images/plugin-ai-chat-logs-800.jpg"
+     srcset="../assets/images/plugin-ai-chat-logs-800.jpg 800w, ../assets/images/plugin-ai-chat-logs.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="AI Chat beside the map: asked which flight went wrong, it read the logs and answers that flight 008 lost motor 3 and crashed."></a>
+  <figcaption>AI Chat was asked which flight went wrong, and why.</figcaption>
+</figure>
+<p>
+  The client reads the logs in your download folder and the telemetry Corvus
+  recorded, without a vehicle connected. It never gets a whole log: it asks for
+  parts, such as one signal from ten seconds before the impact to five after it.
+  You can ask, for example:
+</p>
+<ul>
+  <li>"Take the last flights and compare them." <code>summarize_flight_logs</code> gives each flight's numbers, <code>compare_flight_logs</code> lays up to four side by side with the parameters that were changed between them.</li>
+  <li>"Pick the most interesting ones and compare those." Each flight in the summary carries a score and the reasons for it: a crash, a hard landing, critical findings, or the longest, highest or fastest of them.</li>
+  <li>"Find out why it crashed and show me." <code>find_crash_cause</code> looks for a hard stop, a loss of control and what the autopilot itself reported, and lists what left its normal course first. <code>show_flight_logs</code> then opens the signals around that moment.</li>
+  <li>"Make a template for the seconds around an impact." It is then in Plot and Compare for every log.</li>
+</ul>
+<p>
+  What it finds is evidence, not proof. Not every log says why: a recording of
+  the link has a few values a second and ends with the link, and a log that
+  stops in the air says only that. Then Corvus says so, and does not call it a
+  crash. Check what the model concludes against the plots it shows you.
+</p>
+<p>
+  Logs still on the vehicle can be listed and downloaded with a switch of their
+  own, off at first. While you write a note or save a PDF, Corvus does not open
+  another log for the client and puts a line on the notification board instead.
+</p>
+
+<h2 id="settings-setup">Settings and setup</h2>
+<p>
+  The client can also change Corvus itself and help you set up a vehicle. You
+  can say, for example:
+</p>
+<ul>
+  <li>"Show speeds in km/h and use the dark blue theme." The question says what changes from what to what, and the window follows at once.</li>
+  <li>"Download the map five kilometres around me for tomorrow." The question says how many tiles that is.</li>
+  <li>"Calibrate the compass with me." It starts the calibration, reads what the autopilot says and tells you how to turn the vehicle.</li>
+  <li>"Which motor is number 3?" It spins that motor after you allowed it. Take the propellers off first.</li>
+  <li>"Look at why the camera program on the Pi does not start." It runs commands over a connection saved in the SSH tab. You see each command whole before it runs.</li>
+</ul>
+<p>
+  <strong>Stop</strong> on the map also stops a motor test and cancels a
+  calibration the client started. The PX4 shell and the motor test are refused
+  while the vehicle is armed. A command on a companion computer that already
+  runs is not ended by Stop.
+</p>
+<p>
+  Some things stay yours alone, whatever you allow: passwords, API keys and
+  tokens, these switches, the folders, firmware, installing plugins, and the
+  calibration of the ESCs and of the radio control. If a password is saved for
+  an RTK caster, the client cannot change the address it is sent to.
 </p>
 
 <h2 id="planner">Planning missions</h2>
@@ -362,10 +570,28 @@
 </table>
 </div>
 <p>
-  When Corvus asks you about a plugin's tool, the question shows what it is called with.
+  AI Chat takes at most 128 tools at once. If the plugins bring more than fit,
+  it goes without a few rare ones, such as the radio settings. When Corvus asks
+  you about a plugin's tool, the question shows what it is called with.
   A plugin's tools run in the
   Corvus window, so they exist only while one is open. How to write one is in
   <a href="plugins.html#mcp">Tools for an AI client</a>.
+</p>
+
+<h2 id="trouble">When it does not work</h2>
+<dl>
+  <dt>The client does not connect</dt>
+  <dd>Is the server switched on, and is Corvus running? The address holds only on this computer. After <strong>New token</strong> the block has to be copied again.</dd>
+  <dt>The model says it has no such tool</dt>
+  <dd>What is off is not offered to a client. Look under <strong>Permissions</strong>. Many clients read the list only when they connect, so connect again after a change.</dd>
+  <dt>A call was refused</dt>
+  <dd>The reason is on the notification board and in the MAVLink console: you refused it, 45 seconds went by, or the firmware does not know the command.</dd>
+  <dt>The model talks instead of acting</dt>
+  <dd>Small models do. Ask for one thing at a time and name it as Corvus does, such as "draw a circle" or "plan a survey".</dd>
+</dl>
+<p>
+  In the pictures on this page a script stands in for the language model, and the
+  aircraft is simulated. The tools, the questions and the permissions are the real ones.
 </p>
 
 <h2 id="limits">What the switches cannot do</h2>
@@ -399,15 +625,20 @@
 <aside class="guide-toc" aria-labelledby="toc-title">
   <p class="guide-toc-title" id="toc-title">On this page</p>
   <ul>
+    <li><a href="#how-it-works">How it works</a></li>
+    <li><a href="#first-steps">First steps, from harmless to flying</a></li>
     <li><a href="#ai-chat">AI Chat needs no setting up</a></li>
     <li><a href="#setup">Setting it up</a></li>
     <li><a href="#permissions">What the AI client may do</a></li>
     <li><a href="#indicator">On the map</a></li>
     <li><a href="#drawings">Drawings</a></li>
     <li><a href="#telemetry">Asking for telemetry</a></li>
+    <li><a href="#logs">Asking about flight logs</a></li>
+    <li><a href="#settings-setup">Settings and setup</a></li>
     <li><a href="#planner">Planning missions</a></li>
     <li><a href="#showing">Showing places and pages</a></li>
     <li><a href="#plugins">Plugin tools</a></li>
+    <li><a href="#trouble">When it does not work</a></li>
     <li><a href="#limits">What the switches cannot do</a></li>
   </ul>
 </aside>

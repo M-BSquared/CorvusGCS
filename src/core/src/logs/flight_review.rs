@@ -1,6 +1,7 @@
 //! Flight Review (`flight_review.py`): a ULog reduced to the plots that
 //! answer "was that flight healthy?", the findings above them and the flight
-//! modes behind them.
+//! modes behind them. An ArduPilot DataFlash log arrives here as the same
+//! topics ([`super::dataflash`]) and is judged by the same rules.
 //!
 //! The arithmetic follows the Python line by line (the same order of
 //! operations, `round` as Python rounds, `sum` of floats as Python 3.12 sums
@@ -13,7 +14,10 @@ use std::sync::Mutex;
 
 use serde_json::{json, Map, Value};
 
-use super::ulog::{read, Col, ULog, UlogError};
+use super::crash::{Flight, Line};
+use super::dataflash;
+use super::ulog::{Col, ULog, UlogError, DATAFLASH_MAGIC};
+use crate::dialect::{dialect_for_stack, Stack};
 use crate::json::num;
 use crate::protocol::common::{py_max, py_min, py_round, py_sum};
 
@@ -639,6 +643,14 @@ impl<'a> Ctx<'a> {
         Ctx { log, base }
     }
 
+    /// A sentence about the autopilot, naming the one that wrote this log.
+    fn stack_text(&self, text: &str) -> String {
+        match &self.log.dataflash {
+            Some(d) => text.replace("PX4", d.stack),
+            None => text.to_string(),
+        }
+    }
+
     pub fn log_start(&self) -> i128 {
         self.base
     }
@@ -922,7 +934,7 @@ impl<'a> Ctx<'a> {
             "m/s² · rad/s",
             series,
             "Sensors",
-            note("Read against the thrust plot: a level that climbs with throttle is a propeller or motor problem, not a tuning one. PX4 treats roughly 30 as the point to act on and 60 as the point the estimator suffers."),
+            note(&self.stack_text("Read against the thrust plot: a level that climbs with throttle is a propeller or motor problem, not a tuning one. PX4 treats roughly 30 as the point to act on and 60 as the point the estimator suffers.")),
         )
     }
 
@@ -1220,8 +1232,9 @@ fn leak(s: &str) -> &'static str {
     leaked
 }
 
-const INNOVATIONS: [(&str, &str); 5] = [
+const INNOVATIONS: [(&str, &str); 6] = [
     ("mag_test_ratio", "Magnetometer"),
+    ("hdg_test_ratio", "Heading"),
     ("vel_test_ratio", "Velocity"),
     ("pos_test_ratio", "Position"),
     ("hgt_test_ratio", "Height"),
@@ -1272,6 +1285,18 @@ impl Projection {
     }
 }
 
+/// How much thrust a setpoint asks for: a multicopter's along its z axis, a
+/// plane's along x.
+fn demand(xyz: &[f64]) -> f64 {
+    let part = |i: usize| xyz.get(i).copied().unwrap_or(0.0);
+    let sideways = part(0).hypot(part(1));
+    if sideways > 0.0 {
+        sideways.hypot(part(2))
+    } else {
+        part(2).abs()
+    }
+}
+
 fn degrees(value: f64) -> Option<f64> {
     let mut number = value;
     if (number).is_nan() {
@@ -1290,6 +1315,21 @@ fn degrees(value: f64) -> Option<f64> {
 struct Path {
     xs: Vec<f64>,
     ys: Vec<f64>,
+    /// The speed over ground at each point, m/s.
+    speeds: Vec<Option<f64>>,
+}
+
+/// Gives a track the speed over ground flown at each of its points, m/s and
+/// null where it is not known; a track without any speed goes without.
+pub(crate) fn with_speeds(mut series: Value, speeds: &[Option<f64>]) -> Value {
+    let known = |v: &Option<f64>| v.filter(|v| v.is_finite() && *v >= 0.0);
+    if speeds.iter().any(|v| known(v).is_some()) {
+        let list = speeds
+            .iter()
+            .map(|v| known(v).map_or(Value::Null, |v| num(round_to(v, 2))));
+        series["speed"] = list.collect();
+    }
+    series
 }
 
 impl<'a> Ctx<'a> {
@@ -1329,14 +1369,16 @@ impl<'a> Ctx<'a> {
             return None;
         }
         let (north, east) = (north?, east?);
+        let speed = self.col(topic, "vx", 0).zip(self.col(topic, "vy", 0));
         let step = 1.max(span / MAX_POINTS);
-        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        let (mut xs, mut ys, mut speeds) = (Vec::new(), Vec::new(), Vec::new());
         let mut index = 0;
         while index < span {
             if let (Some(x), Some(y)) = (east.f64_at(index), north.f64_at(index)) {
                 if !(x).is_nan() && !(y).is_nan() {
                     xs.push(round_to(x, 2));
                     ys.push(round_to(y, 2));
+                    speeds.push(speed.and_then(|(n, e)| Some(n.f64_at(index)?.hypot(e.f64_at(index)?))));
                 }
             }
             index += step;
@@ -1344,7 +1386,7 @@ impl<'a> Ctx<'a> {
         if xs.len() < 2 {
             return None;
         }
-        Some(Path { xs, ys })
+        Some(Path { xs, ys, speeds })
     }
 
     fn gps_path(&self, projection: &Projection) -> Option<Path> {
@@ -1383,7 +1425,11 @@ impl<'a> Ctx<'a> {
         if xs.len() < 2 {
             return None;
         }
-        Some(Path { xs, ys })
+        Some(Path {
+            xs,
+            ys,
+            speeds: Vec::new(),
+        })
     }
 
     fn waypoints(&self, projection: Option<&Projection>) -> Option<Value> {
@@ -1454,16 +1500,24 @@ impl<'a> Ctx<'a> {
         }
         let projection = self.local_origin();
         let path_value = |name: &str, p: Path| {
-            json!({"name": name, "x": p.xs.iter().map(|v| num(*v)).collect::<Vec<_>>(),
-                   "y": p.ys.iter().map(|v| num(*v)).collect::<Vec<_>>()})
+            let line = json!({"name": name, "x": p.xs.iter().map(|v| num(*v)).collect::<Vec<_>>(),
+                   "y": p.ys.iter().map(|v| num(*v)).collect::<Vec<_>>()});
+            with_speeds(line, &p.speeds)
         };
         let series = vec![
             projection
                 .as_ref()
                 .and_then(|p| self.gps_path(p))
                 .map(|p| path_value("GPS (projected)", p)),
-            self.xy_path("vehicle_local_position_setpoint", "x", "y")
-                .map(|p| path_value("Setpoint", p)),
+            self.xy_path("vehicle_local_position_setpoint", "x", "y").map(|p| {
+                path_value(
+                    "Setpoint",
+                    Path {
+                        speeds: Vec::new(),
+                        ..p
+                    },
+                )
+            }),
             Some(path_value("Estimated", estimate)),
             self.waypoints(projection.as_ref()),
         ];
@@ -1521,7 +1575,7 @@ impl<'a> Ctx<'a> {
         if topic == "vehicle_thrust_setpoint" {
             if let Some(values) = self.rows(topic, "xyz", 0) {
                 if values[0].len() >= 3 {
-                    let column: Vec<f64> = values.iter().map(|r| r[2].abs()).collect();
+                    let column: Vec<f64> = values.iter().map(|r| demand(r)).collect();
                     series.push(Some(self.series_from_column(topic, &column, "Thrust", 0)));
                 }
             }
@@ -2074,7 +2128,13 @@ impl<'a> Ctx<'a> {
         if span == 0 {
             return Vec::new();
         }
-        let name = |state: i128| table(state).map_or_else(|| format!("Mode {state}"), str::to_string);
+        let name = |state: i128| {
+            let named = match &self.log.dataflash {
+                Some(d) => d.mode_names.get(&state).cloned(),
+                None => table(state).map(str::to_string),
+            };
+            named.unwrap_or_else(|| format!("Mode {state}"))
+        };
         let mut spans: Vec<Mode> = Vec::new();
         let mut current: Option<i128> = None;
         let mut start = times[0];
@@ -2276,6 +2336,10 @@ impl<'a> Ctx<'a> {
         let (times, values) = self.raw0("vehicle_status", "failure_detector_status");
         let mut flagged: Vec<&'static str> = Vec::new();
         let mut first = None;
+        let known: &[(i128, &'static str)] = match &self.log.dataflash {
+            Some(_) => &dataflash::FAILURE_BITS,
+            None => &FAILURE_BITS,
+        };
         for (index, value) in values.iter().enumerate() {
             let bits = value.trunc() as i128;
             if bits == 0 {
@@ -2284,7 +2348,7 @@ impl<'a> Ctx<'a> {
             if first.is_none() {
                 first = Some(times[index]);
             }
-            for (mask, label) in FAILURE_BITS {
+            for &(mask, label) in known {
                 if bits & mask != 0 && !flagged.contains(&label) {
                     flagged.push(label);
                 }
@@ -2411,8 +2475,13 @@ impl<'a> Ctx<'a> {
             return (Vec::new(), Vec::new());
         };
         if topic == "vehicle_thrust_setpoint" {
-            let (times, values) = self.raw_component(topic, "xyz", 2, 0, 1.0);
-            return (times, values.into_iter().map(f64::abs).collect());
+            let part = |i: usize| self.raw_component(topic, "xyz", i, 0, 1.0);
+            let ((times, z), (_, x), (_, y)) = (part(2), part(0), part(1));
+            if x.len() != z.len() || y.len() != z.len() {
+                return (times, z.into_iter().map(f64::abs).collect());
+            }
+            let whole = z.iter().zip(x).zip(y).map(|((z, x), y)| demand(&[x, y, *z])).collect();
+            return (times, whole);
         }
         self.raw_component(topic, "control", 3, 0, 1.0)
     }
@@ -2511,7 +2580,11 @@ impl<'a> Ctx<'a> {
         if !flagged.is_empty() {
             add.add(
                 "critical",
-                &format!("PX4's failure detector fired: {}", flagged.join(", ")),
+                &if self.log.dataflash.is_some() {
+                    format!("ArduPilot's own checks fired: {}", flagged.join(", "))
+                } else {
+                    format!("PX4's failure detector fired: {}", flagged.join(", "))
+                },
                 "That is the autopilot's own verdict on the airframe, reached in flight from more than this log holds, not a threshold crossed in this file. Whatever else is on this page, start here.",
                 flagged_at,
             );
@@ -2612,7 +2685,7 @@ impl<'a> Ctx<'a> {
                 add.add(
                     "note",
                     &format!("The estimator reset its state {total} time(s) in flight"),
-                    &format!("{detail} One or two are part of an ordinary flight: PX4 aligns its heading again once the aircraft is clear of the ground."),
+                    &self.stack_text(&format!("{detail} One or two are part of an ordinary flight: PX4 aligns its heading again once the aircraft is clear of the ground.")),
                     Some(first),
                 );
             }
@@ -2660,7 +2733,9 @@ impl<'a> Ctx<'a> {
         }
 
         if let Some(actuators) = by_id("actuators") {
-            if actuators["unit"] != "normalised" {
+            // The outputs of a DataFlash log without motors are servos, which
+            // have no reason to agree.
+            if actuators["unit"] != "normalised" && self.log.dataflash.is_none() {
                 let mut peaks: Vec<(String, f64, f64)> = Vec::new();
                 for s in actuators["series"].as_array().into_iter().flatten() {
                     let finite: Vec<f64> = ys(s).into_iter().flatten().collect();
@@ -2708,7 +2783,7 @@ impl<'a> Ctx<'a> {
                     add.add(
                         "warning",
                         &format!("CPU held above {}% for {} s (peak {}%)", f(limits.cpu_pct, 0), f(heavy, 0), f(worst_cpu, 0)),
-                        "At that load PX4 starts missing control-loop deadlines. Turn down a logging or telemetry stream rate before the next flight.",
+                        &self.stack_text("At that load PX4 starts missing control-loop deadlines. Turn down a logging or telemetry stream rate before the next flight."),
                         Some(heavy_at),
                     );
                 }
@@ -2725,12 +2800,21 @@ impl<'a> Ctx<'a> {
             );
         }
 
+        if let Some(dropped) = self.log.dataflash.as_ref().map(|d| d.dropped).filter(|d| *d > 0) {
+            add.add(
+                "note",
+                &format!("The logger dropped {dropped} record(s)"),
+                "The logger could not keep up with the card. Those records are missing data rather than quiet flight, so a gap in a plot says nothing about the aircraft.",
+                None,
+            );
+        }
+
         if self.log.truncated {
             if self.armed_at_end() == Some(false) {
                 add.add(
                     "note",
                     "The log ends mid-record after the aircraft disarmed",
-                    "The file was never closed, which is what pulling the battery does while PX4 is still logging. Everything up to the cut is shown, and the flight itself had already ended.",
+                    &self.stack_text("The file was never closed, which is what pulling the battery does while PX4 is still logging. Everything up to the cut is shown, and the flight itself had already ended."),
                     None,
                 );
             } else {
@@ -2745,12 +2829,16 @@ impl<'a> Ctx<'a> {
 
         self.message_findings(armed, &mut add);
 
-        if let Some(recovery) = modes.iter().find(|m| RECOVERY_MODES.contains(&m.mode.as_str())) {
+        let recovers = |mode: &str| match &self.log.dataflash {
+            Some(d) => d.recovery_modes.iter().any(|m| m == mode),
+            None => RECOVERY_MODES.contains(&mode),
+        };
+        if let Some(recovery) = modes.iter().find(|m| recovers(&m.mode)) {
             if failsafe_s < 0.5 {
                 add.add(
                     "note",
                     &format!("The aircraft flew {}", recovery.mode),
-                    "PX4 also selects that for itself on a failsafe. Nothing else in this log says a failsafe fired, so if the pilot did not ask for it, the reason is in the messages below.",
+                    &self.stack_text("PX4 also selects that for itself on a failsafe. Nothing else in this log says a failsafe fired, so if the pilot did not ask for it, the reason is in the messages below."),
                     Some(recovery.start),
                 );
             }
@@ -3157,7 +3245,7 @@ impl<'a> Ctx<'a> {
         let mut flown: Vec<String> = modes.iter().map(|m| m.mode.clone()).collect();
         flown.sort();
         flown.dedup();
-        let summary = json!({
+        let mut summary = json!({
             "name": name,
             "duration_s": num(round_to(duration_v, 1)),
             "start_utc": log.start_timestamp,
@@ -3173,6 +3261,28 @@ impl<'a> Ctx<'a> {
             "modes_flown": flown,
             "sensitivity": sensitivity,
         });
+        if let Some(d) = &log.dataflash {
+            let dash = |s: String| if s.is_empty() { "\u{2014}".to_string() } else { s };
+            summary["airframe"] = d.vehicle.as_str().into();
+            summary["topics"] = json!(d.messages);
+            summary["facts"] = json!([
+                ["Duration", format!("{} s", f(duration_v, 0))],
+                [
+                    "Armed",
+                    if armed.is_empty() {
+                        "not armed".to_string()
+                    } else {
+                        format!("{} s", f(armed_total, 0))
+                    }
+                ],
+                ["Airframe", dash(d.vehicle.clone())],
+                [
+                    "Firmware",
+                    dash(info("ver_sw").split(" (").next().unwrap_or("").to_string())
+                ],
+                ["Board", dash(info("ver_hw"))],
+            ]);
+        }
         let groups: Vec<&str> = GROUP_ORDER
             .iter()
             .copied()
@@ -3193,15 +3303,22 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// Reviews already produced, newest last: two cover opening a log, going
-/// back and opening it (or its neighbour) again.
-const CACHE_ENTRIES: usize = 2;
+/// Reviews already produced, newest last: enough for opening a log,
+/// going back and opening it again, and for comparing four.
+const CACHE_ENTRIES: usize = 4;
 
 type CacheKey = (String, u64, i128, String);
 
-static CACHE: Mutex<Vec<(CacheKey, std::sync::Arc<Value>)>> = Mutex::new(Vec::new());
+/// A review and the time stamp its seconds count from.
+#[derive(Clone)]
+pub struct Reviewed {
+    pub data: std::sync::Arc<Value>,
+    pub base: i128,
+}
 
-fn cache_get(key: &CacheKey) -> Option<std::sync::Arc<Value>> {
+static CACHE: Mutex<Vec<(CacheKey, Reviewed)>> = Mutex::new(Vec::new());
+
+fn cache_get(key: &CacheKey) -> Option<Reviewed> {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let at = cache.iter().position(|(k, _)| k == key)?;
     let entry = cache.remove(at);
@@ -3210,7 +3327,7 @@ fn cache_get(key: &CacheKey) -> Option<std::sync::Arc<Value>> {
     Some(hit)
 }
 
-fn cache_put(key: CacheKey, data: std::sync::Arc<Value>) {
+fn cache_put(key: CacheKey, data: Reviewed) {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|(k, _)| *k != key);
     cache.push((key, data));
@@ -3237,30 +3354,131 @@ impl From<UlogError> for ReviewError {
     }
 }
 
+/// PX4 writes the last published sample of every topic first, even one from
+/// long before the recording. Only the newest of those says anything about its
+/// start, so it is kept, at the start, and the time axis begins there.
+fn drop_stale_starts(log: &mut ULog) {
+    const SLACK_US: i128 = 5_000_000;
+    let start = i128::from(log.start_timestamp);
+    for fields in log.data.values_mut().flat_map(|i| i.values_mut()) {
+        let Some(Col::Int(stamps)) = fields.get("timestamp") else {
+            continue;
+        };
+        let stale = stamps.iter().take_while(|t| **t < start - SLACK_US).count();
+        if stale == 0 || stale == stamps.len() {
+            continue;
+        }
+        fields.values_mut().for_each(|c| c.drop_first(stale - 1));
+        if let Some(first) = fields.get_mut("timestamp").and_then(|c| match c {
+            Col::Int(v) => v.first_mut(),
+            _ => None,
+        }) {
+            *first = start;
+        }
+    }
+}
+
+/// Gives what newer firmware renamed its older name as well: the GPS position
+/// (v1.15) and the attitude setpoint, a quaternion alone since v1.16.
+fn add_older_names(log: &mut ULog) {
+    for topic in ["vehicle_gps_position", "sensor_gps"] {
+        for fields in log.data.get_mut(topic).into_iter().flat_map(|i| i.values_mut()) {
+            for (new, old) in [
+                ("latitude_deg", "lat"),
+                ("longitude_deg", "lon"),
+                ("altitude_msl_m", "alt"),
+            ] {
+                if let (Some(col), false) = (fields.get(new).cloned(), fields.contains_key(old)) {
+                    fields.insert(old.to_string(), col);
+                }
+            }
+        }
+    }
+    for fields in log
+        .data
+        .get_mut("vehicle_attitude_setpoint")
+        .into_iter()
+        .flat_map(|i| i.values_mut())
+    {
+        if fields.contains_key("roll_body") || fields.contains_key("roll") {
+            continue;
+        }
+        let Some(Col::Arr(rows)) = fields.get("q_d") else {
+            continue;
+        };
+        let mut angles = [Vec::new(), Vec::new(), Vec::new()];
+        for q in rows {
+            let part = |i: usize| q.get(i).copied().unwrap_or(f64::NAN);
+            let (w, x, y, z) = (part(0), part(1), part(2), part(3));
+            angles[0].push((2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y)));
+            angles[1].push((2.0 * (w * y - z * x)).clamp(-1.0, 1.0).asin());
+            angles[2].push((2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z)));
+        }
+        for (name, column) in ["roll_body", "pitch_body", "yaw_body"].into_iter().zip(angles) {
+            fields.insert(name.to_string(), Col::Float(column));
+        }
+    }
+}
+
+/// Reads either stack's on-board log; the first bytes say which it is.
+fn read_log(blob: &[u8]) -> Result<ULog, UlogError> {
+    if blob.starts_with(DATAFLASH_MAGIC) {
+        return dataflash::read(blob);
+    }
+    let mut log = super::ulog::read(blob, Some(&REVIEW_TOPICS))?;
+    drop_stale_starts(&mut log);
+    add_older_names(&mut log);
+    Ok(log)
+}
+
 pub fn review_log(log: &ULog, name: &str, sensitivity: &str) -> Value {
     Ctx::new(log).review(name, sensitivity)
 }
 
-/// Reviews a ULog handed over as its own bytes (an upload), cached by digest.
+fn reviewed(log: &ULog, name: &str, sensitivity: &str) -> Reviewed {
+    let ctx = Ctx::new(log);
+    Reviewed {
+        data: std::sync::Arc::new(ctx.review(name, sensitivity)),
+        base: ctx.log_start(),
+    }
+}
+
+/// Reviews a log handed over as its own bytes (an upload), cached by digest.
 pub fn review_bytes(blob: &[u8], name: &str, sensitivity: &str) -> Result<std::sync::Arc<Value>, ReviewError> {
+    reviewed_bytes(blob, name, sensitivity).map(|r| r.data)
+}
+
+/// `review_bytes` with the base of its time axis.
+pub fn reviewed_bytes(blob: &[u8], name: &str, sensitivity: &str) -> Result<Reviewed, ReviewError> {
     let sensitivity = normalize_sensitivity_str(sensitivity);
     let digest = content_digest(blob);
-    let key: CacheKey = (format!("sha1:{digest}"), blob.len() as u64, 0, sensitivity.to_string());
+    // the review carries the name, so the same bytes renamed are another entry
+    let key: CacheKey = (
+        format!("sha1:{digest}:{name}"),
+        blob.len() as u64,
+        0,
+        sensitivity.to_string(),
+    );
     if let Some(hit) = cache_get(&key) {
         return Ok(hit);
     }
-    let log = read(blob, Some(&REVIEW_TOPICS))?;
-    let data = std::sync::Arc::new(review_log(&log, name, sensitivity));
+    let log = read_log(blob)?;
+    let data = reviewed(&log, name, sensitivity);
     cache_put(key, data.clone());
     Ok(data)
 }
 
-/// Reviews the ULog at `path`, reusing a recent result for the same file.
+/// Reviews the log at `path`, reusing a recent result for the same file.
 pub fn review_file(
     path: &std::path::Path,
     name: &str,
     sensitivity: &str,
 ) -> Result<std::sync::Arc<Value>, ReviewError> {
+    reviewed_file(path, name, sensitivity).map(|r| r.data)
+}
+
+/// `review_file` with the base of its time axis.
+pub fn reviewed_file(path: &std::path::Path, name: &str, sensitivity: &str) -> Result<Reviewed, ReviewError> {
     use std::io::Read;
     let label = if name.is_empty() {
         path.file_name()
@@ -3293,8 +3511,8 @@ pub fn review_file(
     std::fs::File::open(path)
         .and_then(|f| f.take(super::ulog::MAX_FILE_BYTES as u64 + 1).read_to_end(&mut blob))
         .map_err(|e| ReviewError::Io(super::pytext::os_error_text(&e, Some(path))))?;
-    let log = read(&blob, Some(&REVIEW_TOPICS))?;
-    let data = std::sync::Arc::new(review_log(&log, &label, sensitivity));
+    let log = read_log(&blob)?;
+    let data = reviewed(&log, &label, sensitivity);
     if let Some(key) = key {
         cache_put(key, data.clone());
     }
@@ -3304,4 +3522,184 @@ pub fn review_file(
 fn content_digest(data: &[u8]) -> String {
     use sha1::{Digest, Sha1};
     Sha1::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The review and the flight of a log read once, past the cache: a list of many
+/// logs would push the open one out of it.
+pub fn judged(blob: &[u8], name: &str, sensitivity: &str) -> Result<(Value, Flight), UlogError> {
+    let log = read_log(blob)?;
+    Ok((review_log(&log, name, sensitivity), flight_of(&log, blob)))
+}
+
+/// The flight as the crash evidence reads it, at the rate the log was written.
+pub fn flight(blob: &[u8]) -> Result<Flight, UlogError> {
+    Ok(flight_of(&read_log(blob)?, blob))
+}
+
+fn flight_of(log: &ULog, blob: &[u8]) -> Flight {
+    let ctx = Ctx::new(log);
+    let line = |tv: Tv| Line::new(&tv.0, &tv.1);
+    let altitude = match ctx.raw("vehicle_local_position", "z", 0, -1.0) {
+        (t, _) if t.is_empty() => ctx.raw0("vehicle_global_position", "alt"),
+        found => found,
+    };
+    let (vx, vy) = (
+        ctx.raw0("vehicle_local_position", "vx"),
+        ctx.raw0("vehicle_local_position", "vy"),
+    );
+    let speed: Vec<f64> = vx.1.iter().zip(&vy.1).map(|(x, y)| x.hypot(*y)).collect();
+    let (roll, pitch) = ctx.euler().map_or_else(Default::default, |(topic, roll, pitch, _)| {
+        let times = ctx.time_axis(topic, 0);
+        (Line::new(&times, &roll), Line::new(&times, &pitch))
+    });
+    let setpoint = |axis: usize| {
+        let topic = "vehicle_attitude_setpoint";
+        let names: &[&'static str] = if axis == 0 {
+            &["roll_body", "roll"]
+        } else {
+            &["pitch_body", "pitch"]
+        };
+        if let Some(field) = ctx.first_field(topic, names, 0) {
+            return line(ctx.raw(topic, field, 0, 180.0 / std::f64::consts::PI));
+        }
+        // newer firmware logs the quaternion alone
+        let rows = ctx.rows(topic, "q_d", 0).map_or(&[][..], Vec::as_slice);
+        let angles: Vec<f64> = rows.iter().map(|q| tilt_of(q)[axis]).collect();
+        Line::new(&ctx.time_axis(topic, 0), &angles)
+    };
+    let volts = ctx.first_field("battery_status", &["voltage_filtered_v", "voltage_v"], 0);
+    let throttle = ctx.thrust_column();
+    let modes = ctx.flight_modes();
+    let (labels, at) = ctx.failure_detector();
+    Flight {
+        dialect: dialect_for_stack(match log.dataflash {
+            Some(_) => Stack::ArduPilot,
+            None => Stack::Px4,
+        }),
+        altitude: line(altitude),
+        speed: Line::new(&vx.0, &speed),
+        roll,
+        pitch,
+        roll_setpoint: setpoint(0),
+        pitch_setpoint: setpoint(1),
+        throttle: Line::new(&throttle.0, &throttle.1.iter().map(|v| v * 100.0).collect::<Vec<_>>()),
+        voltage: volts.map_or_else(Line::default, |f| line(ctx.raw0("battery_status", f))),
+        acceleration: ctx.acceleration(blob),
+        armed: ctx.armed_spans().iter().map(|s| (s.start, s.end)).collect(),
+        modes: modes.into_iter().map(|m| (m.mode, m.start, m.end)).collect(),
+        messages: log
+            .messages
+            .iter()
+            .map(|m| {
+                let t = (m.t as f64 - ctx.base as f64) / 1e6;
+                (t, m.level.to_string(), m.text.clone())
+            })
+            .collect(),
+        detector: at.map(|t| (t, labels)),
+        open: ctx.armed_at_end() == Some(true),
+        cut: log.truncated && ctx.armed_at_end() != Some(false),
+    }
+}
+
+/// Roll and pitch of a quaternion, degrees.
+fn tilt_of(q: &[f64]) -> [f64; 2] {
+    let [w, x, y, z] = match q {
+        [w, x, y, z, ..] => [*w, *x, *y, *z],
+        _ => return [f64::NAN; 2],
+    };
+    [
+        (2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y)).to_degrees(),
+        (2.0 * (w * y - z * x)).clamp(-1.0, 1.0).asin().to_degrees(),
+    ]
+}
+
+impl Ctx<'_> {
+    /// How hard the vehicle was accelerated, gravity included.
+    fn acceleration(&self, blob: &[u8]) -> Line {
+        let length = |x: &f64, y: &f64, z: &f64| (x * x + y * y + z * z).sqrt();
+        if self.log.dataflash.is_none() {
+            let rows = self.rows("sensor_combined", "accelerometer_m_s2", 0);
+            let norm: Vec<f64> = rows
+                .into_iter()
+                .flatten()
+                .map(|r| match r.as_slice() {
+                    [x, y, z, ..] => length(x, y, z),
+                    _ => f64::NAN,
+                })
+                .collect();
+            return Line::new(&self.time_axis("sensor_combined", 0), &norm);
+        }
+        let axis = |name: &str| ("IMU".to_string(), Some(0), name.to_string());
+        let Ok(found) = dataflash::columns(blob, &["AccX", "AccY", "AccZ"].map(axis)) else {
+            return Line::default();
+        };
+        let [x, y, z] = found.as_slice() else {
+            return Line::default();
+        };
+        let norm = x.1.iter().zip(&y.1).zip(&z.1).map(|((x, y), z)| length(x, y, z));
+        let times: Vec<f64> = x.0.iter().map(|t| (t - self.base) as f64 / 1e6).collect();
+        Line::new(&times, &norm.collect::<Vec<_>>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn log_of(topic: &str, fields: Vec<(&str, Col)>, start: u64) -> ULog {
+        let columns = fields.into_iter().map(|(n, c)| (n.to_string(), c)).collect();
+        let mut log = ULog {
+            start_timestamp: start,
+            ..ULog::default()
+        };
+        log.data.entry(topic.into()).or_default().insert(0, columns);
+        log
+    }
+
+    #[test]
+    fn the_names_of_px4_1_16_are_read_like_the_older_ones() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let q = Col::Arr(vec![vec![half, half, 0.0, 0.0]]);
+        let mut log = log_of("vehicle_attitude_setpoint", vec![("q_d", q)], 0);
+        add_older_names(&mut log);
+        let Some(Col::Float(roll)) = log.series("vehicle_attitude_setpoint", "roll_body", 0) else {
+            panic!("no roll setpoint");
+        };
+        assert!((roll[0].to_degrees() - 90.0).abs() < 1e-9);
+        let at = |v: f64| Col::Float(vec![v]);
+        let gps = vec![
+            ("latitude_deg", at(48.1)),
+            ("longitude_deg", at(11.6)),
+            ("altitude_msl_m", at(520.0)),
+        ];
+        let mut log = log_of("sensor_gps", gps, 0);
+        add_older_names(&mut log);
+        assert_eq!(log.series("sensor_gps", "lat", 0), Some(&at(48.1)));
+        assert_eq!(log.series("sensor_gps", "alt", 0), Some(&at(520.0)));
+    }
+
+    #[test]
+    fn a_sample_from_long_before_the_log_does_not_start_it() {
+        let start = 400_000_000u64;
+        let stamps = Col::Int(vec![100_000_000, 200_000_000, 401_000_000]);
+        let fields = vec![("timestamp", stamps), ("v", Col::Float(vec![1.0, 2.0, 3.0]))];
+        let mut log = log_of("position_setpoint_triplet", fields, start);
+        drop_stale_starts(&mut log);
+        let topic = "position_setpoint_triplet";
+        assert_eq!(
+            log.series(topic, "timestamp", 0),
+            Some(&Col::Int(vec![400_000_000, 401_000_000]))
+        );
+        assert_eq!(
+            log.series(topic, "v", 0),
+            Some(&Col::Float(vec![2.0, 3.0])),
+            "the newest old one stays"
+        );
+    }
+
+    #[test]
+    fn a_plane_asks_for_thrust_along_x() {
+        assert_eq!(demand(&[0.0, 0.0, -0.4]), 0.4);
+        assert_eq!(demand(&[0.6, 0.0, 0.0]), 0.6);
+    }
 }

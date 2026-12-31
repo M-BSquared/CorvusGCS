@@ -23,7 +23,7 @@ use std::time::Duration;
 use indexmap::IndexMap;
 use serde_json::{json, Value};
 
-use super::settings::{self, assistant_level, level, plugin_allowed, switched, Permission, CONTROL_MAX_S, PERMISSIONS};
+use super::settings::{self, level, plugin_allowed, switched, tool_level, Permission, CONTROL_MAX_S, PERMISSIONS};
 use super::tools::{self, fmt, Run, Tool, CONTROL_DEFAULT_S, MAX_PARAMS_LISTED};
 use crate::config::truthy;
 use crate::http::mcp::{bearer, constant_time_eq, Caller, TokenStore};
@@ -61,7 +61,7 @@ pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 pub const INSTRUCTIONS: &str = "Corvus GCS is a ground control station connected to a real vehicle (PX4 or ArduPilot). Every tool acts on that vehicle through the station, with the checks the operator's own buttons have. The operator decides which tools you have and may have to approve a call in Corvus first; a refused call says why. Read get_vehicle_state before acting, and check the result of every command. Heights are metres above home unless a tool says otherwise. Direct control lasts only for the duration you give; the vehicle holds when you stop sending.";
 
 /// What the AI Chat plugin of this Corvus is told besides.
-pub const ASSISTANT_INSTRUCTIONS: &str = "You sit in the operator's own window. Call a tool instead of describing what could be done. Questions about the vehicle: get_telemetry. Showing a place, a direction or an area: draw_marker, draw_line, draw_circle or draw_area, and show_on_map to move the map there. A route: plan_mission or plan_survey puts it into the operator's mission planner and sends nothing; edit_mission_item changes it; upload_mission_plan sends it when the operator wants it flown. Places can be given relative to the vehicle or home (from, north_m, east_m, forward_m, right_m, bearing_deg, distance_m), so do not work out coordinates yourself. After a flight command use wait_for to see that it happened. What the operator has not allowed outright is asked of them when you call it; a refusal is their answer, do not try another way.";
+pub const ASSISTANT_INSTRUCTIONS: &str = "You sit in the operator's own window. Call a tool instead of describing what could be done. Questions about the vehicle: get_telemetry. Showing a place, a direction or an area: draw_marker, draw_line, draw_circle or draw_area, and show_on_map to move the map there. A route: plan_mission or plan_survey puts it into the operator's mission planner and sends nothing; edit_mission_item changes it; upload_mission_plan sends it when the operator wants it flown. Places can be given relative to the vehicle or home (from, north_m, east_m, forward_m, right_m, bearing_deg, distance_m), so do not work out coordinates yourself. After a flight command use wait_for to see that it happened. What the operator has not allowed outright is asked of them when you call it; a refusal is their answer, do not try another way. Flight logs need no vehicle. The last flights: summarize_flight_logs gives their numbers with how interesting each one is and why; take the ones that stand out, or the ones the operator means, and call compare_flight_logs. Why a flight ended: find_crash_cause, then read the signals it names around the impact with read_log_signals before you name a cause, and say what is measured and what you conclude. After an answer about logs show it with show_flight_logs: the signals and the seconds your answer is about. Never call something a crash that find_crash_cause does not. Corvus itself: list_settings names what can be changed and its values, then change_setting; list_connections, connect_vehicle and set_forwarding for links; download_offline_map before a flight without internet. The vehicle on the bench: read get_setup_page first and change parameters with set_parameter; calibrate goes step by step with the operator, who has to move the vehicle. Never call test_motor before the operator has said that the propellers are off. Prefer a tool to run_vehicle_shell and run_companion_command. Firmware, plugins, passwords, keys and what you are allowed to do are the operator's alone: open the page for them with open_page.";
 
 /// Runs one Corvus endpoint: `(method, path, body)` to `(status, body)`.
 pub type Dispatch = Arc<dyn Fn(&str, &str, Option<Map>) -> (u16, Value) + Send + Sync>;
@@ -193,7 +193,7 @@ fn with_arguments(title: &str, args: &Map) -> String {
 }
 
 /// Characters that show nothing or change the direction of the text around them.
-fn is_invisible(c: char) -> bool {
+pub(super) fn is_invisible(c: char) -> bool {
     matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
@@ -271,12 +271,35 @@ pub fn tool_catalog() -> Value {
             .iter()
             .map(|p: &Permission| {
                 json!({
-                    "id": p.id, "label": p.label, "hint": p.hint, "writes": p.writes,
+                    "id": p.id, "label": p.label, "hint": p.hint, "writes": p.asks,
                     "tools": tools::builtin().iter().filter(|t| t.permission == p.id).map(|t| t.name).collect::<Vec<_>>(),
                 })
             })
             .collect(),
     )
+}
+
+/// What the settings card shows besides the catalog: the sections, the names of
+/// the tools, the step of the slider and what each permission stands on.
+pub fn levels_view(settings: &Map) -> Map {
+    let levels: Map = PERMISSIONS
+        .iter()
+        .map(|p| (p.id.to_string(), level(settings, p.id).into()))
+        .collect();
+    obj(json!({"preset": settings::preset_of(settings), "levels": levels}))
+}
+
+/// The sections with their permissions, and the title of every tool.
+pub fn sections_view() -> (Value, Value) {
+    let sections = settings::SECTIONS
+        .iter()
+        .map(|s| json!({"id": s.id, "group": s.group, "label": s.label, "hint": s.hint, "permissions": s.permissions}))
+        .collect();
+    let titles: Map = tools::builtin()
+        .iter()
+        .map(|t| (t.name.to_string(), t.title.into()))
+        .collect();
+    (Value::Array(sections), Value::Object(titles))
 }
 
 // ------------------------------------------------------------------ state
@@ -289,7 +312,8 @@ pub struct StreamQueue {
 impl StreamQueue {
     fn put(&self, item: Option<Value>) {
         let mut q = lock(&self.items);
-        if q.len() < STREAM_QUEUE {
+        // The end always fits, or a slow reader would never hear of it.
+        if item.is_none() || q.len() < STREAM_QUEUE {
             q.push_back(item);
             self.wake.notify_all();
         }
@@ -332,9 +356,84 @@ struct Pending {
     who: Caller,
     /// Whose question it is: it goes with the session.
     session: Option<String>,
+    /// What the operator can allow for longer than this once.
+    grant: Option<Grant>,
+    /// What that takes in, in words.
+    covers: String,
+    /// The section a yes opens, where it is asked for by section.
+    section: Option<OfSection>,
     deadline: f64,
     answer: Mutex<Option<Answer>>,
     wake: Condvar,
+}
+
+/// What a question by section is about.
+enum OfSection {
+    Of(&'static settings::Section),
+    /// Each plugin is a section of its own.
+    Plugin(String),
+}
+
+/// How long an answer to a question holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remember {
+    Once,
+    /// For this program until it signs off, the AI Chat until Corvus closes.
+    Session,
+    /// Until the operator takes it back, on the settings card or with Stop.
+    Always,
+}
+
+/// Something one program may be allowed without being asked again.
+#[derive(Debug, Clone, PartialEq)]
+struct Grant {
+    who: Caller,
+    /// The session it ends with. The AI Chat has none: it signs in anew for
+    /// every answer.
+    session: Option<String>,
+    /// The program, as the settings call it.
+    program: String,
+    /// A permission, one tool, one tool of a plugin or one plugin.
+    id: String,
+}
+
+impl Grant {
+    /// What `session` of `who` could be allowed; a caller nobody can tell from
+    /// the next one could not.
+    fn of(who: Caller, session: Option<&str>, client: &str, id: String) -> Option<Grant> {
+        let (session, program) = match who {
+            Caller::Assistant => (None, settings::ASSISTANT.to_string()),
+            Caller::Client => (Some(session?.to_string()), format!("client:{client}")),
+        };
+        Some(Grant {
+            who,
+            session,
+            program,
+            id,
+        })
+    }
+}
+
+/// What a yes to `asked` opens in its section: that, and what else there is
+/// asked for by section. What is off or asked for each time stays so.
+fn by_section<'a>(
+    settings: &'a Map,
+    s: &'static settings::Section,
+    asked: &'a str,
+) -> impl Iterator<Item = &'static str> + 'a {
+    s.permissions
+        .iter()
+        .copied()
+        .filter(move |id| *id == asked || level(settings, id) == "section")
+}
+
+/// The name of what a grant is for: the permission, or the plugin's tool.
+fn grant_label(id: &str) -> &str {
+    if let Some(t) = id.strip_prefix(settings::TOOL_GRANT).and_then(tools::find) {
+        return t.title;
+    }
+    let id = id.strip_suffix("/*").unwrap_or(id);
+    settings::permission(id).map_or_else(|| id.strip_prefix(settings::PLUGIN_GRANT).unwrap_or(id), |p| p.label)
 }
 
 struct Call {
@@ -361,7 +460,18 @@ struct State {
     last: Option<Value>,
     tool_sig: Vec<String>,
     control: Option<Control>,
+    /// What programs were allowed until they sign off.
+    grants: Vec<Grant>,
+    /// What a client set going on the workbench, for Stop to end.
+    bench: Bench,
     stopping: bool,
+}
+
+#[derive(Default)]
+struct Bench {
+    /// Until when a motor may turn.
+    motor_until: f64,
+    calibrating: bool,
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -390,6 +500,8 @@ pub struct McpService {
     /// The token of this Corvus' own AI Chat: new with every start, never on disk.
     assistant_token: String,
     state: Mutex<State>,
+    /// Held while the settings are read, changed and saved.
+    changing: Mutex<()>,
     control_wake: Condvar,
     /// Asked by everything that waits, so a window that closes does not wait for it.
     closing: OnceLock<Closing>,
@@ -417,6 +529,7 @@ impl McpService {
             me: me.clone(),
             assistant_token: random_hex(32),
             state: Mutex::new(State::default()),
+            changing: Mutex::new(()),
             control_wake: Condvar::new(),
             closing: OnceLock::new(),
             listeners: Mutex::new(Vec::new()),
@@ -473,9 +586,18 @@ impl McpService {
 
     /// What `who` may do with a permission.
     fn level_of(settings: &Map, permission: &str, who: Caller) -> &'static str {
+        McpService::for_caller(settings, level(settings, permission), who)
+    }
+
+    /// What `who` may do with a tool, which can be set apart from its permission.
+    fn tool_level_of(settings: &Map, t: &Tool, who: Caller) -> &'static str {
+        McpService::for_caller(settings, tool_level(settings, t.name, t.permission), who)
+    }
+
+    fn for_caller(settings: &Map, level: &'static str, who: Caller) -> &'static str {
         match who {
-            Caller::Client => level(settings, permission),
-            Caller::Assistant => assistant_level(settings, permission),
+            Caller::Client => level,
+            Caller::Assistant => settings::for_assistant(settings, level),
         }
     }
 
@@ -502,6 +624,7 @@ impl McpService {
     /// is the sentence the route answers 400 with, or `Err(Err(io))` for a save
     /// that failed.
     pub fn update_settings(&self, patch: &Map) -> Result<Map, UpdateError> {
+        let _changing = lock(&self.changing);
         let mut current = self.settings();
         for key in settings::switches() {
             if let Some(v) = patch.get(key) {
@@ -509,6 +632,51 @@ impl McpService {
                     return Err(UpdateError::Invalid(format!("{key} must be true or false")));
                 }
                 current.insert(key.into(), v.clone());
+            }
+        }
+        let preset = match patch.get("preset") {
+            None => None,
+            Some(p) => match settings::PRESETS.iter().find(|x| p == **x) {
+                Some(p) => Some(*p),
+                None => return Err(UpdateError::Invalid("unknown preset".into())),
+            },
+        };
+        if let Some(p) = preset {
+            settings::set_preset(&mut current, p);
+        }
+        // What was set to a level that asks or refuses, for the grants below.
+        let mut strict: Vec<String> = Vec::new();
+        for (key, what) in [("levels", "permission"), ("tools", "tool")] {
+            let Some(block) = patch.get(key) else { continue };
+            let Some(block) = block.as_object() else {
+                return Err(UpdateError::Invalid(format!("{key} must be an object")));
+            };
+            for (name, value) in block {
+                let known = if key == "tools" {
+                    tools::find(name).is_some()
+                } else {
+                    settings::permission(name).is_some()
+                };
+                if !known {
+                    return Err(UpdateError::Invalid(format!("unknown {what} {name}")));
+                }
+                // a tool goes back to its permission with null
+                let own = key == "tools";
+                let to = value
+                    .as_str()
+                    .filter(|v| settings::TOOL_LEVELS.contains(v) || (!own && *v == "section"));
+                if to.is_none() && !(own && value.is_null()) {
+                    return Err(UpdateError::Invalid(format!("{key}.{name} is not a level")));
+                }
+                if own {
+                    settings::set_tool(&mut current, name, to);
+                    strict.push(format!("{}{name}", settings::TOOL_GRANT));
+                } else if let Some(to) = to {
+                    settings::set_level(&mut current, name, to);
+                    if to != "allow" {
+                        strict.push(name.clone());
+                    }
+                }
             }
         }
         for key in ["permissions", "confirm", "plugins"] {
@@ -532,9 +700,47 @@ impl McpService {
                 if let Some(Value::Object(m)) = current.get_mut(key) {
                     m.insert(name.clone(), value.clone());
                 }
+                if key == "confirm" {
+                    settings::put(&mut current, "ask", name, None);
+                }
+                if key != "plugins" {
+                    settings::follow(&mut current, name);
+                }
             }
         }
+        // What is switched off, or is to be asked again, was not meant to stay
+        // allowed for whoever was allowed it before.
+        let set = |key: &str, id: &str, to: bool| patch.get(key).and_then(|b| b.get(id)) == Some(&json!(to));
+        let forget = match patch.get("forget") {
+            None => None,
+            Some(f) => match (
+                f.get("program").and_then(Value::as_str),
+                f.get("grant").and_then(Value::as_str),
+            ) {
+                (Some(p), Some(g)) => Some((p, g)),
+                _ => return Err(UpdateError::Invalid("forget needs a program and a grant".into())),
+            },
+        };
+        let current_tools = current.get("tools").and_then(Value::as_object).cloned();
+        let current_tools = current_tools.as_ref();
+        let gone = |program: &str, id: &str| {
+            let chat = program == settings::ASSISTANT;
+            let plugin = id.strip_prefix(settings::PLUGIN_GRANT).and_then(|t| t.split_once('/'));
+            let of = plugin.map_or(id, |_| "plugins");
+            let tool = id.strip_prefix(settings::TOOL_GRANT);
+            preset.is_some()
+                // a tool that follows its permission again has no grant of its own
+                || tool.is_some_and(|t| current_tools.is_none_or(|own| !own.contains_key(t)))
+                || strict.iter().any(|s| s == id || s == of)
+                || forget == Some((program, id))
+                || set("permissions", of, false)
+                || set("confirm", of, true)
+                || plugin.is_some_and(|(p, _)| set("plugins", p, false))
+                || (chat && patch.get("assistant_ask") == Some(&json!(false)))
+        };
+        settings::forget_always(&mut current, gone);
         (self.save)(settings::compact_settings(&current)).map_err(UpdateError::Save)?;
+        lock(&self.state).grants.retain(|g| !gone(&g.program, &g.id));
         self.drop_unwanted(&current);
         if patch.contains_key("enabled") {
             let on = if current.get("enabled") == Some(&json!(true)) {
@@ -550,6 +756,7 @@ impl McpService {
 
     /// The config was replaced (an import, a reset): re-read and tell everyone.
     pub fn settings_reloaded(&self) {
+        lock(&self.state).grants.clear();
         self.drop_unwanted(&self.settings());
         self.changed();
     }
@@ -560,28 +767,38 @@ impl McpService {
         for who in [Caller::Client, Caller::Assistant] {
             if !McpService::admitted(settings, who) {
                 self.deny("The operator switched the MCP server off.", Some(who));
+                lock(&self.state).grants.retain(|g| g.who != who);
                 self.end_control_of(who, "MCP switched off");
             }
-            if McpService::level_of(settings, "control", who) == "off" {
+            let flying = lock(&self.state)
+                .control
+                .as_ref()
+                .filter(|c| c.who == who)
+                .map(|c| c.kind);
+            let tool = flying.and_then(control_tool);
+            if tool.is_some_and(|t| McpService::tool_level_of(settings, t, who) == "off") {
                 self.end_control_of(who, "direct control switched off");
             }
         }
     }
 
     /// The operator's Stop: every permission that changes anything goes off.
+    /// What only this computer sees asks again as it does at first.
     /// Pending confirmations are refused and direct control ends in hold.
-    /// Reading stays, so the agent can still see what happened.
+    /// Reading stays, so the agent can still see what happened. What was
+    /// allowed for the session or for good is asked again.
     pub fn stop(&self) -> Result<Map, std::io::Error> {
+        let changing = lock(&self.changing);
+        lock(&self.state).grants.clear();
         let mut current = self.settings();
-        if let Some(Value::Object(perms)) = current.get_mut("permissions") {
-            for p in PERMISSIONS.iter().filter(|p| p.writes) {
-                perms.insert(p.id.into(), false.into());
-            }
-        }
+        settings::back_to_read(&mut current);
         current.insert("assistant_ask".into(), false.into());
+        settings::forget_always(&mut current, |_, _| true);
         (self.save)(settings::compact_settings(&current))?;
         self.deny_all("The operator stopped the AI client.");
+        drop(changing);
         self.end_control("stopped by the operator");
+        self.end_bench();
         self.log(
             "MCP: the operator took every permission that changes the vehicle away",
             "warning",
@@ -600,7 +817,20 @@ impl McpService {
     /// A new token. Clients holding the old one are refused from now on.
     pub fn regenerate_token(&self) -> String {
         let token = self.tokens.regenerate();
-        lock(&self.state).sessions.clear();
+        {
+            let _changing = lock(&self.changing);
+            let mut st = lock(&self.state);
+            st.sessions.clear();
+            st.grants.retain(|g| g.who != Caller::Client);
+            drop(st);
+            let mut current = self.settings();
+            if current.contains_key("always") {
+                settings::forget_always(&mut current, |program, _| program != settings::ASSISTANT);
+                if (self.save)(settings::compact_settings(&current)).is_err() {
+                    eprintln!("corvus: mcp: could not save the settings");
+                }
+            }
+        }
         self.log(
             "MCP: new access token, clients have to be given it again",
             "info",
@@ -627,7 +857,7 @@ impl McpService {
         lock(&self.listeners).retain(|(i, _)| *i != id);
     }
 
-    fn emit(&self, event: Value) {
+    pub(super) fn emit(&self, event: Value) {
         let listeners: Vec<Listener> = lock(&self.listeners).iter().map(|(_, f)| f.clone()).collect();
         for f in listeners {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&event))).is_err() {
@@ -650,12 +880,23 @@ impl McpService {
     // ---- status ------------------------------------------------------
 
     fn pending_event(&self, p: &Pending, now: f64) -> Value {
-        json!({
+        let mut e = json!({
             "type": "confirm", "id": p.id, "client": p.client, "tool": p.tool, "summary": p.summary,
             "permission": p.permission,
             "permission_label": settings::permission(p.permission).map_or("", |x| x.label),
+            "covers": p.covers, "remember": p.grant.is_some(),
             "expires_in_s": round1((p.deadline - now).max(0.0)),
-        })
+        });
+        match &p.section {
+            Some(OfSection::Of(s)) => {
+                let settings = self.settings();
+                let opens = by_section(&settings, s, p.permission).map(grant_label);
+                e["section"] = json!({"label": s.label, "opens": opens.collect::<Vec<_>>()});
+            }
+            Some(OfSection::Plugin(name)) => e["section"] = json!({"label": name, "opens": []}),
+            None => {}
+        }
+        e
     }
 
     /// What the settings card and the flight indicator show.
@@ -691,10 +932,7 @@ impl McpService {
         let active = clients
             .iter()
             .any(|c| c["seen_s"].as_f64().unwrap_or(f64::MAX) <= CLIENT_ACTIVE_S);
-        let writes = PERMISSIONS
-            .iter()
-            .filter(|p| p.writes)
-            .any(|p| settings["permissions"].get(p.id) == Some(&json!(true)));
+        let writes = settings::may_write(&settings);
         clients.truncate(8);
         let mut out = Map::new();
         out.insert("enabled".into(), settings["enabled"].clone());
@@ -790,7 +1028,7 @@ impl McpService {
         let fleet = settings.get("fleet") == Some(&json!(true));
         let mut out = Vec::new();
         for t in tools::builtin() {
-            if McpService::level_of(&settings, t.permission, who) == "off" {
+            if McpService::tool_level_of(&settings, t, who) == "off" {
                 continue;
             }
             out.push(json!({
@@ -817,6 +1055,9 @@ impl McpService {
                                     "destructiveHint": t["read_only"] != json!(true)},
                 }));
             }
+        }
+        if who == Caller::Assistant {
+            leave_out_rare(&mut out);
         }
         out
     }
@@ -845,6 +1086,38 @@ impl McpService {
         for q in streams {
             q.put(Some(note.clone()));
         }
+    }
+
+    /// A client is about to spin a motor for this long.
+    pub(super) fn motor_test_until(&self, seconds: f64) {
+        // The command itself may take some seconds to be answered.
+        let until = self.now() + seconds + 10.0;
+        lock(&self.state).bench.motor_until = until;
+    }
+
+    pub(super) fn set_calibrating(&self, on: bool) {
+        lock(&self.state).bench.calibrating = on;
+    }
+
+    /// Stops the motor and the calibration a client set going.
+    fn end_bench(&self) {
+        let now = self.now();
+        let bench = std::mem::take(&mut lock(&self.state).bench);
+        let end = |on: bool, path: &str, what: &str| {
+            if !on {
+                return;
+            }
+            match self.api("POST", path, None, None) {
+                Ok(_) => self.log(&format!("MCP: {what} stopped by the operator"), "warning", true),
+                Err(ToolError(e)) => self.log(&format!("MCP: could not stop the {what}: {e}"), "error", true),
+            }
+        };
+        end(bench.motor_until > now, "/api/motors/test/stop", "motor test");
+        let armed = || {
+            self.api("GET", "/api/state", None, None)
+                .is_ok_and(|s| s["armed"] == json!(true))
+        };
+        end(bench.calibrating && !armed(), "/api/calibrate/cancel", "calibration");
     }
 
     fn changed(&self) {
@@ -1132,7 +1405,10 @@ impl McpService {
             None
         };
         let permission: &'static str = tool.map_or("plugins", |t| t.permission);
-        let perm_level = McpService::level_of(&settings, permission, who);
+        let perm_level = tool.map_or_else(
+            || McpService::level_of(&settings, permission, who),
+            |t| McpService::tool_level_of(&settings, t, who),
+        );
         let plugin_off = plugin_tool
             .as_ref()
             .is_some_and(|t| !plugin_allowed(&settings, t["plugin"].as_str().unwrap_or("")));
@@ -1162,24 +1438,95 @@ impl McpService {
                 return Some(self.refused(name, "vehicle must be an id from list_vehicles"));
             }
         }
+        // What cannot be done is said before the operator is asked about it.
+        let asked = tool.and_then(|t| {
+            super::station::question(self, t.name, args).or_else(|| super::bench::question(self, t.name, args))
+        });
+        let asked = match asked {
+            Some(Err(ToolError(why))) => {
+                self.remember(name, false);
+                return Some(tool_result(&Value::String(why), true));
+            }
+            Some(Ok(text)) => Some(text),
+            None => None,
+        };
         let summary = match (&tool, &plugin_tool) {
+            _ if asked.is_some() => asked.unwrap_or_default(),
             (Some(t), _) => (t.summary)(args).unwrap_or_else(|| name.to_string()),
             (None, Some(p)) => with_arguments(p["title"].as_str().unwrap_or(name), args),
             _ => name.to_string(),
         };
         let where_ = vehicle.map(|v| format!(" ({})", fmt(Some(v)))).unwrap_or_default();
-        let mut ask = perm_level == "confirm" || plugin_tool.as_ref().is_some_and(|p| p["confirm"] == json!(true));
+        // A plugin's tool that wants to be asked for is, whatever its section:
+        // only with everything allowed is nothing asked.
+        let plugin_asks = plugin_tool.as_ref().is_some_and(|p| p["confirm"] == json!(true))
+            && settings::preset_of(&settings) != "all";
+        let section = match &plugin_tool {
+            _ if perm_level != "section" || plugin_asks => None,
+            Some(p) => Some(OfSection::Plugin(fmt(p.get("plugin_name")))),
+            None => settings::section_of(permission).map(OfSection::Of),
+        };
+        let own = tool.filter(|t| settings.get("tools").is_some_and(|own| own.get(t.name).is_some()));
+        let grant_id = plugin_tool.as_ref().map_or_else(
+            || {
+                own.map_or_else(
+                    || permission.to_string(),
+                    |t| format!("{}{}", settings::TOOL_GRANT, t.name),
+                )
+            },
+            |t| {
+                let name = if section.is_some() {
+                    "*".into()
+                } else {
+                    fmt(t.get("name"))
+                };
+                format!("{}{}/{name}", settings::PLUGIN_GRANT, fmt(t.get("plugin")))
+            },
+        );
+        let grant = Grant::of(who, session, &client, grant_id);
+        let mut ask = perm_level != "allow" || plugin_asks;
         if ask
             && tool.is_some_and(|t| t.permission == "control")
             && self.control_live(vehicle.and_then(Value::as_str), who)
         {
             ask = false;
         }
-        if ask && tool.is_some_and(|t| t.name == "stop_control") {
+        let stops = |t: &Tool| match t.name {
+            "stop_control" => true,
+            "test_motor" => super::bench::is_motor_stop(args),
+            "calibrate" => super::bench::is_cancel(args),
+            _ => false,
+        };
+        if ask && tool.is_some_and(stops) {
+            ask = false;
+        }
+        if ask && grant.as_ref().is_some_and(|g| self.granted(&settings, g)) {
             ask = false;
         }
         if ask {
-            if let Err(reason) = self.confirm(&client, name, &format!("{summary}{where_}"), permission, who, session) {
+            let covers = plugin_tool.as_ref().map_or_else(
+                || {
+                    own.map_or_else(|| settings::permission(permission).map_or("", |p| p.hint), |t| t.title)
+                        .to_string()
+                },
+                |t| fmt(t.get("title")),
+            );
+            let pending = Pending {
+                id: random_hex(8),
+                client: client.clone(),
+                tool: name.into(),
+                summary: format!("{summary}{where_}"),
+                permission,
+                who,
+                session: session.map(str::to_string),
+                section: section.filter(|_| grant.is_some()),
+                grant,
+                covers,
+                deadline: self.now() + CONFIRM_TIMEOUT_S,
+                answer: Mutex::new(None),
+                wake: Condvar::new(),
+            };
+            if let Err(reason) = self.confirm(pending) {
                 return Some(self.refused(name, &reason));
             }
         }
@@ -1191,7 +1538,15 @@ impl McpService {
             self.log(&format!("MCP {client}: {summary}{where_}"), "cmd", false);
         }
         let outcome = match (&tool, &plugin_tool) {
-            (Some(t), _) => self.run(t, args, who),
+            (Some(t), _) => {
+                let out = self.run(t, args, who);
+                // Stop may have been pressed while the motor was being told to turn.
+                if t.permission == "motors" && McpService::tool_level_of(&self.settings(), t, who) == "off" {
+                    self.motor_test_until(0.0);
+                    self.end_bench();
+                }
+                out
+            }
             (None, Some(p)) => self.call_plugin(p, args, who),
             _ => unreachable!("a tool was found above"),
         };
@@ -1335,7 +1690,17 @@ impl McpService {
                 )
             }
             Run::Command => {
-                let mut body = obj(json!({"command": req_str(args, "command")?}));
+                let command = req_str(args, "command")?;
+                // An ArduPilot switch function can arm, stop the motors or
+                // change the mode, which this permission promises it cannot.
+                let bare = command.trim().to_uppercase();
+                let bare = bare.strip_prefix("MAV_CMD_").unwrap_or(&bare);
+                if bare == "DO_AUX_FUNCTION" || bare == "218" {
+                    return Err(ToolError(
+                        "DO_AUX_FUNCTION is not available here: it can arm, stop the motors or change the flight mode. Use the tools for those.".into(),
+                    ));
+                }
+                let mut body = obj(json!({"command": command}));
                 let params = match args.get("params") {
                     None => json!([]),
                     Some(p @ Value::Array(_)) => p.clone(),
@@ -1377,33 +1742,14 @@ impl McpService {
     // ---- confirmation -------------------------------------------------
 
     /// Asks the operator. `Ok`, or the reason it was not allowed.
-    fn confirm(
-        &self,
-        client: &str,
-        tool: &str,
-        summary: &str,
-        permission: &'static str,
-        who: Caller,
-        session: Option<&str>,
-    ) -> Result<(), String> {
+    fn confirm(&self, pending: Pending) -> Result<(), String> {
         let now = self.now();
         let pending = {
             let mut st = lock(&self.state);
             if live_windows(&mut st, now).is_empty() {
                 return Err("This needs the operator's approval, and no Corvus window is open to ask in.".into());
             }
-            let p = Arc::new(Pending {
-                id: random_hex(8),
-                client: client.into(),
-                tool: tool.into(),
-                summary: summary.into(),
-                permission,
-                who,
-                session: session.map(str::to_string),
-                deadline: now + CONFIRM_TIMEOUT_S,
-                answer: Mutex::new(None),
-                wake: Condvar::new(),
-            });
+            let p = Arc::new(pending);
             st.pending.insert(p.id.clone(), p.clone());
             p
         };
@@ -1423,21 +1769,107 @@ impl McpService {
 
     /// The operator's answer from the confirmation dialog.
     pub fn answer(&self, pending_id: &Value, allow: &Value) -> bool {
+        self.answer_for(pending_id, allow, Remember::Once)
+    }
+
+    /// [`McpService::answer`], and for how long a yes holds. It then also
+    /// answers what else the same program asks for under the same permission.
+    pub fn answer_for(&self, pending_id: &Value, allow: &Value, hold: Remember) -> bool {
         let Some(id) = pending_id.as_str() else { return false };
-        let Some(p) = lock(&self.state).pending.get(id).cloned() else {
+        // Stop clears the grants under this lock, so no answer brings one back.
+        let changing = lock(&self.changing);
+        let settings = self.settings();
+        let mut st = lock(&self.state);
+        let Some(p) = st.pending.get(id).cloned() else {
             return false;
         };
-        let mut slot = lock(&p.answer);
-        if slot.is_some() {
+        if lock(&p.answer).is_some() {
             return false;
         }
-        *slot = Some(if allow == &json!(true) {
-            Answer::Allow
-        } else {
-            Answer::Refuse("The operator refused.".into())
-        });
-        p.wake.notify_all();
+        if allow != &json!(true) {
+            *lock(&p.answer) = Some(Answer::Refuse("The operator refused.".into()));
+            p.wake.notify_all();
+            return true;
+        }
+        let own = p.grant.as_ref().filter(|_| hold != Remember::Once);
+        let kept: Vec<Grant> = match (own, &p.section) {
+            (None, _) => Vec::new(),
+            (Some(g), Some(OfSection::Of(s))) => by_section(&settings, s, p.permission)
+                .map(|id| Grant {
+                    id: id.to_string(),
+                    ..g.clone()
+                })
+                .collect(),
+            (Some(g), _) => vec![g.clone()],
+        };
+        for g in &kept {
+            st.grants.retain(|x| x != g);
+            st.grants.push(g.clone());
+        }
+        let same = |q: &Pending| q.id == p.id || q.grant.as_ref().is_some_and(|g| kept.contains(g));
+        for q in st.pending.values().filter(|q| same(q)) {
+            let mut slot = lock(&q.answer);
+            if slot.is_none() {
+                *slot = Some(Answer::Allow);
+                q.wake.notify_all();
+            }
+        }
+        drop(st);
+        let Some(g) = own else { return true };
+        let label = match &p.section {
+            Some(OfSection::Of(s)) => s.label,
+            Some(OfSection::Plugin(name)) => name,
+            None => grant_label(&g.id),
+        };
+        let mut said = format!("MCP: {} may use {label} until it signs off", p.client);
+        let mut failed = false;
+        if hold == Remember::Always {
+            let mut current = settings;
+            let room = kept
+                .iter()
+                .all(|g| settings::allow_always(&mut current, &g.program, &g.id));
+            if room && (self.save)(settings::compact_settings(&current)).is_ok() {
+                said = format!("MCP: {} may always use {label}", p.client);
+            } else {
+                failed = true;
+                said = format!(
+                    "MCP: could not save it, so {} may use {label} until it signs off",
+                    p.client
+                );
+            }
+        }
+        drop(changing);
+        self.log(&said, if failed { "warning" } else { "info" }, failed);
+        self.changed();
         true
+    }
+
+    /// Whether the operator allowed this before, for the session or for good.
+    fn granted(&self, settings: &Map, g: &Grant) -> bool {
+        settings::always(settings, &g.program, &g.id) || lock(&self.state).grants.contains(g)
+    }
+
+    /// What programs were allowed without being asked, for the settings card.
+    pub fn grants(&self) -> Value {
+        let entry = |program: &str, id: &str, always: bool| {
+            json!({"program": program, "name": program.strip_prefix("client:").unwrap_or("AI Chat"),
+                   "grant": id, "label": grant_label(id), "always": always})
+        };
+        let settings = self.settings();
+        let mut out: Vec<Value> = Vec::new();
+        for (program, ids) in settings.get("always").and_then(Value::as_object).into_iter().flatten() {
+            let ids = ids.as_array().into_iter().flatten().filter_map(Value::as_str);
+            out.extend(ids.map(|id| entry(program, id, true)));
+        }
+        for g in &lock(&self.state).grants {
+            if !settings::always(&settings, &g.program, &g.id) {
+                let e = entry(&g.program, &g.id, false);
+                if !out.contains(&e) {
+                    out.push(e);
+                }
+            }
+        }
+        Value::Array(out)
     }
 
     fn deny_all(&self, reason: &str) {
@@ -1547,20 +1979,37 @@ impl McpService {
         if let Some(v) = &vehicle {
             frame_body.insert("vehicle".into(), v.clone().into());
         }
-        {
+        let closing = {
             let mut st = lock(&self.state);
-            st.control = Some(Control {
-                kind,
-                who,
-                vehicle,
-                path,
-                body: frame_body,
-                until: self.now() + seconds,
-            });
+            if !st.stopping {
+                st.control = Some(Control {
+                    kind,
+                    who,
+                    vehicle: vehicle.clone(),
+                    path,
+                    body: frame_body,
+                    until: self.now() + seconds,
+                });
+            }
+            st.stopping
+        };
+        if closing {
+            self.hold(vehicle.as_deref(), "Corvus GCS is closing");
+            return Err(ToolError("Corvus GCS is closing.".into()));
+        }
+        // Stop may have been pressed during the first frame, when there was no
+        // control to end yet. It takes the permission away before it looks.
+        let settings = self.settings();
+        if !McpService::admitted(&settings, who)
+            || control_tool(kind).is_some_and(|t| McpService::tool_level_of(&settings, t, who) == "off")
+        {
+            self.end_control_of(who, "stopped by the operator");
+            return Err(ToolError("The operator stopped the AI client.".into()));
         }
         {
             let mut thread = lock(&self.control_thread);
-            if thread.as_ref().is_none_or(JoinHandle::is_finished) {
+            // Asked with the slot locked: `shutdown` joins what is in it after it has said so.
+            if thread.as_ref().is_none_or(JoinHandle::is_finished) && !lock(&self.state).stopping {
                 if let Some(me) = self.me.upgrade() {
                     *thread = std::thread::Builder::new()
                         .name("corvus-mcp-control".into())
@@ -1725,12 +2174,22 @@ pub enum UpdateError {
     Save(std::io::Error),
 }
 
+/// The tool that begins direct control of this kind.
+fn control_tool(kind: &str) -> Option<&'static Tool> {
+    tools::find(if kind == "manual" {
+        "manual_control"
+    } else {
+        "set_velocity"
+    })
+}
+
 fn live_windows(st: &mut State, now: f64) -> &IndexMap<String, Window> {
     st.windows.retain(|_, w| now - w.seen <= WINDOW_TTL_S);
     &st.windows
 }
 
 fn drop_session(st: &mut State, sid: &str) {
+    st.grants.retain(|g| g.session.as_deref() != Some(sid));
     if let Some(s) = st.sessions.shift_remove(sid) {
         for q in s.streams {
             q.put(None);
@@ -1760,9 +2219,72 @@ impl StreamQueue {
     }
 }
 
+/// How many tools AI Chat is handed. A chat server may refuse a longer list whole.
+const ASSISTANT_TOOLS_MAX: usize = 128;
+
+/// What AI Chat goes without first when the plugins bring more tools than fit:
+/// done rarely, and with a page of the window for it.
+const RARE: [&str; 24] = [
+    "configure_radio",
+    "set_remote_id",
+    "assign_motor",
+    "set_rtk",
+    "edit_camera",
+    "tak_remove_connection",
+    "tak_add_connection",
+    "tak_configure",
+    "tak_set_connection",
+    "remove_log_note",
+    "delete_plot_template",
+    "edit_offline_map",
+    "set_photo_distance",
+    "set_forwarding",
+    "select_vehicle",
+    "disconnect_vehicle",
+    "connect_vehicle",
+    "tak_delete_contact",
+    "tak_send_shape",
+    "tak_send_circle",
+    "resume_mission",
+    "set_mission_item",
+    "upload_mission",
+    "set_autotune",
+];
+
+fn leave_out_rare(tools: &mut Vec<Value>) {
+    for name in RARE {
+        if tools.len() <= ASSISTANT_TOOLS_MAX {
+            return;
+        }
+        tools.retain(|t| t["name"] != name);
+    }
+    tools.truncate(ASSISTANT_TOOLS_MAX);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugins_push_rare_tools_out_of_the_chat_and_not_past_the_limit() {
+        let built_in: Vec<Value> = tools::builtin().iter().map(|t| json!({"name": t.name})).collect();
+        for name in RARE {
+            assert!(built_in.iter().any(|t| t["name"] == name), "{name} is no tool");
+        }
+        let with = |plugins: usize| {
+            let mut all = built_in.clone();
+            all.extend((0..plugins).map(|i| json!({"name": format!("plugin_{i}")})));
+            leave_out_rare(&mut all);
+            all
+        };
+        let has = |all: &[Value], name: &str| all.iter().any(|t| t["name"] == name);
+        assert_eq!(with(0), built_in);
+        let some = with(14);
+        assert_eq!(some.len(), ASSISTANT_TOOLS_MAX);
+        assert!(has(&some, "plugin_13") && has(&some, "test_motor"));
+        assert!(!has(&some, "configure_radio") && has(&some, "set_autotune"));
+        assert_eq!(with(300).len(), ASSISTANT_TOOLS_MAX);
+    }
 
     fn asked(args: Value) -> String {
         with_arguments("Run in the PX4 shell", args.as_object().unwrap())
@@ -1793,5 +2315,22 @@ mod tests {
             whole.ends_with(&"x".repeat(200)),
             "a whole shell command is always shown"
         );
+    }
+
+    #[test]
+    fn a_full_stream_still_hears_that_it_is_over() {
+        let q = StreamQueue {
+            items: Mutex::default(),
+            wake: Condvar::new(),
+        };
+        for i in 0..STREAM_QUEUE + 5 {
+            q.put(Some(json!(i)));
+        }
+        q.put(None);
+        for i in 0..STREAM_QUEUE {
+            assert_eq!(q.next(Duration::ZERO), Some(Some(json!(i))));
+        }
+        assert_eq!(q.next(Duration::ZERO), Some(None));
+        assert_eq!(q.next(Duration::ZERO), None);
     }
 }

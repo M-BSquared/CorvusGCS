@@ -12,11 +12,14 @@
 //!
 //! [`McpModule`] is the one line an area adds to the core.
 
+mod bench;
 pub mod engine;
 pub mod geo;
+mod logs;
 mod more;
 pub mod settings;
 mod simple;
+mod station;
 pub mod tools;
 
 use std::sync::{Arc, Mutex};
@@ -242,10 +245,19 @@ fn url(core: &Core) -> String {
 fn api_mcp(core: &Core, req: &Request) -> Response {
     let svc = svc!(core);
     let local = req.is_loopback();
+    let settings = svc.settings();
+    let (sections, titles) = engine::sections_view();
+    let view = engine::levels_view(&settings);
     Response::json(json!({
-        "settings": svc.settings(),
+        "settings": settings,
+        "preset": view["preset"],
+        "levels": view["levels"],
+        "sections": sections,
+        "groups": settings::GROUPS.map(|(id, label, hint)| json!({"id": id, "label": label, "hint": hint})),
+        "titles": titles,
         "catalog": engine::tool_catalog(),
         "plugins": svc.plugin_summary(),
+        "grants": svc.grants(),
         "status": svc.status(),
         "url": url(core),
         "token": if local { svc.token() } else { String::new() },
@@ -265,7 +277,13 @@ fn api_settings(core: &Core, req: &Request) -> Response {
         return refusal;
     }
     match svc.update_settings(req.payload()) {
-        Ok(settings) => Response::json(json!({"ok": true, "settings": settings, "status": svc.status()})),
+        Ok(settings) => {
+            let view = engine::levels_view(&settings);
+            Response::json(json!({
+                "ok": true, "settings": settings, "status": svc.status(), "grants": svc.grants(),
+                "preset": view["preset"], "levels": view["levels"],
+            }))
+        }
         Err(UpdateError::Invalid(why)) => Response::not_ok(400, &why),
         Err(UpdateError::Save(e)) => {
             Response::not_ok(500, &format!("not saved: {}", crate::plugins::config::io_text(&e)))
@@ -300,7 +318,13 @@ fn api_confirm(core: &Core, req: &Request) -> Response {
     let Some(allow) = payload.get("allow").filter(|a| a.is_boolean()) else {
         return Response::not_ok(400, "allow must be true or false");
     };
-    if !svc.answer(payload.get("id").unwrap_or(&Value::Null), allow) {
+    let hold = match payload.get("remember") {
+        None | Some(Value::Null) => engine::Remember::Once,
+        Some(Value::String(s)) if s == "session" => engine::Remember::Session,
+        Some(Value::String(s)) if s == "always" => engine::Remember::Always,
+        Some(_) => return Response::not_ok(400, "remember must be session or always"),
+    };
+    if !svc.answer_for(payload.get("id").unwrap_or(&Value::Null), allow, hold) {
         return Response::not_ok(404, "nothing is waiting under that id");
     }
     Response::json(json!({"ok": true}))

@@ -31,6 +31,11 @@ use crate::link::transport::{Mcast, Serial, Tcp, TcpEvent, TcpIn, Udp};
 /// already delivered) stays invisible to it.
 pub type TxObserver = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
+/// Heard without a signature: a radio modem and a traffic receiver on the
+/// aircraft have no key, and what they say commands nothing.
+/// RADIO_STATUS, ADSB_VEHICLE, COLLISION.
+const UNSIGNED_ALLOWED: [u32; 3] = [109, 246, 247];
+
 /// What a connection is opened with.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -550,6 +555,9 @@ impl Connection {
         let mut signing = lock(&self.signing);
         let Some(key) = signing.as_mut() else { return true };
         if frame.signature.is_none() {
+            if UNSIGNED_ALLOWED.contains(&frame.msgid) {
+                return true;
+            }
             self.bump(UNSIGNED, 1);
             return false;
         }
@@ -875,6 +883,19 @@ mod tests {
         assert_eq!(first(&server).frame.sysid, 7);
         server.send(&heartbeat(4, 0)).unwrap();
         assert_eq!(first(&client).frame.sysid, 255);
+        // The client hangs up and another one dials: it is heard with no
+        // send from this side in between.
+        drop(client);
+        let client = open(
+            &format!("tcp:127.0.0.1:{port}"),
+            &Options {
+                source_system: 8,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        client.send(&heartbeat(3, 0)).unwrap();
+        assert_eq!(first(&server).frame.sysid, 8);
         drop(server);
         let mut result = Ok(Vec::new());
         for _ in 0..50 {
@@ -914,6 +935,11 @@ mod tests {
         let _ = gcs.recv(Duration::from_millis(50));
         let c = gcs.counters();
         assert_eq!((c.unsigned_dropped, c.bad_signatures, c.frames_received), (1, 1, 1));
+        // A radio modem has no key and commands nothing.
+        plain
+            .send(&Message::named("RADIO_STATUS", crate::plain::defs::Wire::V2).unwrap())
+            .unwrap();
+        assert_eq!(first(&gcs).frame.msgid, 109);
     }
 
     #[test]

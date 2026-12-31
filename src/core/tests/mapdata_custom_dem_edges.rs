@@ -176,3 +176,52 @@ fn a_hole_in_the_data_fades_too_and_no_fade_keeps_the_hard_cut() {
     assert!(cliff > 50.0, "without a fade the model is cut off as before: {cliff}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_damaged_model_is_skipped_and_the_others_stay() {
+    let (dir, store, id, [w, s, e, n]) = setup("damaged", 0.0);
+    let root = store.root().to_path_buf();
+    drop(store);
+    let good: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join(&id).join("model.json")).unwrap()).unwrap();
+    let mut damaged = Vec::new();
+    let mut add = |name: &str, change: &dyn Fn(&mut serde_json::Value)| {
+        let mut meta = good.clone();
+        meta["id"] = serde_json::json!(name);
+        change(&mut meta);
+        std::fs::create_dir_all(root.join(name)).unwrap();
+        for f in std::fs::read_dir(root.join(&id)).unwrap().flatten() {
+            std::fs::copy(f.path(), root.join(name).join(f.file_name())).unwrap();
+        }
+        std::fs::write(root.join(name).join("model.json"), meta.to_string()).unwrap();
+        damaged.push(name.to_string());
+    };
+    add("dem_0000000001", &|m| {
+        m["grids"][0]["levels"] = serde_json::json!([]);
+        m["grids"][0].as_object_mut().unwrap().remove("kind");
+    });
+    add("dem_0000000002", &|m| {
+        let mut second = m["grids"][0].clone();
+        second["levels"] = serde_json::json!([]);
+        m["grids"].as_array_mut().unwrap().push(second);
+    });
+    add("dem_0000000003", &|m| {
+        m["grids"][0]["levels"][0]["width"] = serde_json::json!(1u64 << 62);
+    });
+    add("dem_0000000004", &|m| {
+        m["grids"][0]["levels"][0]["width"] = serde_json::json!(0);
+    });
+
+    let store = cd::CustomDemStore::new(&root);
+    let (px, py) = cd::lonlat_pixel(Z, (w + e) / 2.0, (s + n) / 2.0);
+    let (x, y) = ((px / 256.0) as i64, (py / 256.0) as i64);
+    for name in &damaged {
+        assert!(store.tile(name, Z, x, y, None).is_none(), "{name}");
+        assert!(root.join(name).join("model.json").is_file(), "{name} keeps its files");
+        assert!(std::fs::read_dir(root.join(name)).unwrap().count() > 1, "{name}");
+    }
+    let listed: Vec<_> = store.list_models().iter().map(|m| m["id"].clone()).collect();
+    assert_eq!(listed, [serde_json::json!(id)]);
+    assert!(store.tile(&id, Z, x, y, None).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}

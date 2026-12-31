@@ -288,7 +288,15 @@ impl Aircraft {
                 "TRIROTOR",
             ],
             Aircraft::FixedWing => &["FIXED_WING"],
-            Aircraft::Vtol => &["VTOL_DUOROTOR", "VTOL_QUADROTOR", "VTOL_TILTROTOR"],
+            Aircraft::Vtol => &[
+                "VTOL_DUOROTOR",
+                "VTOL_QUADROTOR",
+                "VTOL_TILTROTOR",
+                "VTOL_FIXEDROTOR",
+                "VTOL_TAILSITTER",
+                "VTOL_TILTWING",
+                "VTOL_RESERVED5",
+            ],
             Aircraft::Rover => &["GROUNDED_ROVER", "SURFACE_BOAT"],
         }
     }

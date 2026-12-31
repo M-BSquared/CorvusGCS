@@ -381,6 +381,10 @@ fn refuses_what_it_cannot_do(rig: &Rig) {
         ("takeoff", Box::new(|| b.takeoff(10.0))),
         ("set home", Box::new(|| b.set_home(48.1, 11.7))),
         ("start", Box::new(|| b.start_mission(2))),
+        (
+            "start after an upload",
+            Box::new(|| b.start_mission_since(2, b.abort_mark())),
+        ),
         ("parameters", Box::new(|| b.request_param_list())),
         ("a parameter", Box::new(|| b.set_param("nav_rth_altitude", 50.0))),
         ("calibration", Box::new(|| b.calibrate("accel"))),

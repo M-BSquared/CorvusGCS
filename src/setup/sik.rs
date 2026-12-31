@@ -724,34 +724,41 @@ impl SikPage {
         let mut choice = None;
         let title = format!("Reset {} to factory defaults", side.label());
         let confirm = format!("Reset {}", side.label());
-        let closed = modal::show(ctx, "sikreset", modal::Size::Sm, &title, |ui, x, y, w| {
-            let lines = model::reset_detail(side);
-            let gs: Vec<_> = lines
-                .iter()
-                .map(|l| kit::wrapped_weight(ui, l, 12.0, Weight::W500, style::text_1(), w - 36.0, 1.5))
-                .collect();
-            let h: f32 = gs.iter().map(|g| g.size().y).sum::<f32>() + 8.0 + 24.0 + 2.0;
-            let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
-            card::paint(ui.painter(), r, card::Look::Tone(crate::ui::message::Tone::Err));
-            let mut ty = y + 13.0;
-            for g in gs {
-                let gh = g.size().y;
-                ui.painter().galley(Pos2::new(x + 22.0, ty), g, style::text_1());
-                ty += gh + 8.0;
-            }
-            let (hit, bottom) = modal::actions(
-                ui,
-                x,
-                r.bottom() + 16.0,
-                w,
-                vec![
-                    Button::new("Leave it alone", Variant::Secondary),
-                    Button::new(&confirm, Variant::Danger),
-                ],
-            );
-            choice = hit;
-            bottom
-        });
+        let closed = modal::ask(
+            ctx,
+            "sikreset",
+            modal::Size::Sm,
+            &title,
+            modal::Ask::IMPORTANT,
+            |ui, x, y, w| {
+                let lines = model::reset_detail(side);
+                let gs: Vec<_> = lines
+                    .iter()
+                    .map(|l| kit::wrapped_weight(ui, l, 12.0, Weight::W500, style::text_1(), w - 36.0, 1.5))
+                    .collect();
+                let h: f32 = gs.iter().map(|g| g.size().y).sum::<f32>() + 8.0 + 24.0 + 2.0;
+                let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
+                card::paint(ui.painter(), r, card::Look::Tone(crate::ui::message::Tone::Err));
+                let mut ty = y + 13.0;
+                for g in gs {
+                    let gh = g.size().y;
+                    ui.painter().galley(Pos2::new(x + 22.0, ty), g, style::text_1());
+                    ty += gh + 8.0;
+                }
+                let (hit, bottom) = modal::actions(
+                    ui,
+                    x,
+                    r.bottom() + 16.0,
+                    w,
+                    vec![
+                        Button::new("Leave it alone", Variant::Secondary),
+                        Button::new(&confirm, Variant::Danger),
+                    ],
+                );
+                choice = hit;
+                bottom
+            },
+        );
         if closed || choice == Some(0) {
             self.confirm_reset = None;
         } else if choice == Some(1) {

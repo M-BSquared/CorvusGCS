@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{json, Value};
 
+use crate::client;
 use crate::companion;
-use crate::data;
+use crate::logs;
 use crate::scene::{self, Scene, FRAME};
 use crate::vehicle::Vehicle;
 
@@ -21,6 +22,8 @@ const MAV_PORT: u16 = 14571;
 const HTTP_PORT: u16 = 8777;
 /// The window is up and listening before the aircraft is.
 const HEAD_START: f64 = 5.0;
+/// Where the program keeps its installed plugins, under `.corvus`.
+const PLUGINS: &str = "plugins-wasm";
 
 pub struct Options {
     pub root: PathBuf,
@@ -42,6 +45,37 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Lays `over` onto `base`, block by block.
+fn merge(base: &mut Value, over: &Value) {
+    match (base, over) {
+        (Value::Object(b), Value::Object(o)) => {
+            for (k, v) in o {
+                merge(b.entry(k.clone()).or_insert(Value::Null), v);
+            }
+        }
+        (b, o) => *b = o.clone(),
+    }
+}
+
+/// The finest elevation model the operator imported that holds `home`; its name
+/// is made anew at every import, so a scene only says that it wants one.
+fn own_model(tiles: &Path, (lat, lon): (f64, f64)) -> Option<String> {
+    let mut found: Vec<(f64, String)> = std::fs::read_dir(tiles.join("custom-dem"))
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let text = std::fs::read_to_string(e.path().join("model.json")).ok()?;
+            let m: Value = serde_json::from_str(&text).ok()?;
+            let b: Vec<f64> = m["bounds"].as_array()?.iter().filter_map(Value::as_f64).collect();
+            let [w, s, e, n] = b.try_into().ok()?;
+            let inside = (w..=e).contains(&lon) && (s..=n).contains(&lat);
+            inside.then_some((m["resolution_m"].as_f64()?, m["id"].as_str()?.to_string()))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.into_iter().next().map(|m| m.1)
+}
+
 fn sandbox(s: &Scene, o: &Options) -> Result<PathBuf, String> {
     // The folder is on screen (the Analysis page), so it has a plain name.
     let base = if cfg!(unix) {
@@ -57,15 +91,26 @@ fn sandbox(s: &Scene, o: &Options) -> Result<PathBuf, String> {
         Some(t) if !o.isolated_tiles => t,
         _ => dot.join("tiles"),
     };
+    let terrain = match s.text("terrain") {
+        "" => "auto".into(),
+        "own" => own_model(&tiles, s.home()).unwrap_or_else(|| {
+            eprintln!(
+                "{}: no elevation model of your own covers the field, so it is the free one",
+                s.id()
+            );
+            "auto".into()
+        }),
+        id => id.to_string(),
+    };
     let mut config = json!({
         "mavlink_connection": format!("udpin:127.0.0.1:{MAV_PORT}"),
         "http_port": HTTP_PORT,
         "tile_cache_dir": tiles.to_string_lossy(),
         "theme": {"name": s.text("theme")},
         "map": {"provider": "esri", "base_layer": "esri_world_imagery",
-                "terrain_source": if s.text("terrain").is_empty() { "auto" } else { s.text("terrain") }},
+                "terrain_source": terrain},
         "ui": {"scale": 1.0, "mission_page": true, "plugin_setup": 99, "welcome_done": true},
-        "updates": {"check": false},
+        "updates": {"check": false, "plugins": false},
         "ssh_connections": companion::ACCOUNTS.iter().map(|(name, user)| json!({
             "name": name, "host": "127.0.0.1", "port": companion::PORT, "username": user,
             "password": companion::PASSWORD, "key_path": "",
@@ -90,6 +135,9 @@ fn sandbox(s: &Scene, o: &Options) -> Result<PathBuf, String> {
         }
         config["fleet"] = json!({"links": links, "vehicles": names});
     }
+    if s.get("config").is_object() {
+        merge(&mut config, s.get("config"));
+    }
     write(&dot.join("config.json"), &config.to_string())?;
     // Unlocked and in full, as the pictures always showed the instruments.
     write(
@@ -111,16 +159,31 @@ fn sandbox(s: &Scene, o: &Options) -> Result<PathBuf, String> {
     for (id, v) in s.get("plugin_settings").as_object().into_iter().flatten() {
         write(&dot.join("plugins").join(id).join("config.json"), &v.to_string())?;
     }
-    if s.flag("review_log") {
-        let log = data::flight_log();
+    for (name, kind) in s.saved_logs() {
         let dir = dot.join("flightlogs");
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("log_009_2026-09-16_10-40.ulg"), log).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(&name), logs::flight(&kind)?).map_err(|e| format!("{name}: {e}"))?;
     }
     if let Some(p) = &o.plugins {
-        copy(p, &dot.join("plugin-packages")).map_err(|e| format!("plugins: {e}"))?;
+        copy(p, &dot.join(PLUGINS)).map_err(|e| format!("plugins: {e}"))?;
     }
     Ok(home)
+}
+
+/// Keeps what the program compiled the plugins to, so the next scene has them at once.
+fn keep_compiled(home: &Path, plugins: &Path) {
+    for folder in std::fs::read_dir(home.join(".corvus").join(PLUGINS))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        for f in std::fs::read_dir(folder.path()).into_iter().flatten().flatten() {
+            let to = plugins.join(folder.file_name()).join(f.file_name());
+            if f.path().extension().is_some_and(|e| e == "cwasm") && !to.exists() {
+                let _ = std::fs::copy(f.path(), to);
+            }
+        }
+    }
 }
 
 fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -164,12 +227,15 @@ pub fn run(s: &Scene, o: &Options) -> Result<Option<PathBuf>, String> {
     let stage = home.join("scene.json");
     write(&stage, &s.staging(shot_at)?.to_string())?;
     let _companion = s.flag("ssh").then(companion::start).transpose()?;
-    let _model = s.flag("model").then(crate::model::start).transpose()?;
+    let script = s.get("script").as_array().cloned();
+    let _model = script.map(crate::model::start).transpose()?;
+    let _tak = s.get("tak").as_array().map(|t| crate::tak::start(t)).transpose()?;
     let mut cmd = Command::new(&o.binary);
     cmd.args(["--page", s.first_page()])
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("CORVUS_ALLOW_MULTI", "1")
+        .env("CORVUS_API_KEY", client::KEY)
         .env("CORVUS_GUI_SCENE", &stage)
         .env("CORVUS_GUI_SIZE", format!("{},{}", o.window.0, o.window.1))
         .stdin(Stdio::null())
@@ -180,6 +246,10 @@ pub fn run(s: &Scene, o: &Options) -> Result<Option<PathBuf>, String> {
             .env("CORVUS_GUI_SHOT_AFTER", shot_at.to_string());
     }
     let mut window = Window(cmd.spawn().map_err(|e| format!("{}: {e}", o.binary.display()))?);
+    let _backstage = s
+        .get("backstage")
+        .as_array()
+        .map(|l| client::start(l, HTTP_PORT, home.join(".corvus/mcp-token")));
     std::thread::sleep(Duration::from_secs_f64(HEAD_START));
     let mut fleet = vec![Vehicle::start(MAV_PORT, s.vehicle()?)?];
     for (i, (_, _, v)) in s.fleet()?.into_iter().enumerate() {
@@ -194,6 +264,9 @@ pub fn run(s: &Scene, o: &Options) -> Result<Option<PathBuf>, String> {
     }
     drop(fleet);
     drop(window);
+    if let Some(p) = &o.plugins {
+        keep_compiled(&home, p);
+    }
     let _ = std::fs::remove_dir_all(&home);
     if o.hold {
         return Ok(None);
@@ -247,7 +320,6 @@ pub fn publish(s: &Scene, png: &Path, root: &Path) -> Result<Vec<PathBuf>, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
 
     #[test]
     fn a_picture_is_written_at_the_sizes_the_website_has() {
@@ -267,7 +339,7 @@ mod tests {
 
     #[test]
     fn a_home_holds_what_the_scene_says() {
-        let s = scene::all().into_iter().find(|s| s.id() == "fleet").unwrap();
+        let s = scene::all().unwrap().into_iter().find(|s| s.id() == "fleet").unwrap();
         let o = Options {
             root: PathBuf::new(),
             binary: PathBuf::new(),

@@ -1,14 +1,22 @@
 //! The Analysis page (`python/src/js/analysis.js`): live telemetry, the download
-//! folder, and four places to go: the logs on the vehicle, the tlogs Corvus
-//! recorded, Flight Review and Live Messages. Opening one replaces the page
+//! folder, and five places to go: the logs on the vehicle, the tlogs Corvus
+//! recorded, Flight Review, Compare and Live Messages. Opening one replaces the page
 //! and Back is the way out, as on Setup.
 
+mod compare;
 mod lists;
 pub mod model;
+mod notes;
+mod pdf;
 pub mod plot;
+mod plotview;
+mod report;
 mod review;
 mod scope;
+mod signals;
+mod templates;
 pub mod trackmap;
+mod tracks;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -33,7 +41,57 @@ enum View {
     Tlog,
     Review(Option<String>),
     TlogReview(String),
+    /// Flight Review that opens its log on the Compare tab.
+    Compare,
     Scope,
+}
+
+/// Logs an AI client asked to see (`corvus_core::logs::query`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Shown {
+    /// Names, and whether it is a recording.
+    pub files: Vec<(String, bool)>,
+    view: String,
+    pub signals: Vec<String>,
+    pub template: String,
+    /// Seconds of the log, from takeoff in the Compare view.
+    pub range: Option<(f64, f64)>,
+}
+
+impl Shown {
+    pub fn from_event(e: &Value) -> Option<Shown> {
+        let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let list = |k: &str| e.get(k).and_then(Value::as_array).into_iter().flatten();
+        let files: Vec<(String, bool)> = list("files")
+            .map(|f| (text(f, "file"), text(f, "kind") == "tlog"))
+            .filter(|f| !f.0.is_empty())
+            .collect();
+        let edge = |i: usize| e.get("range")?.get(i)?.as_f64();
+        (!files.is_empty()).then(|| Shown {
+            files,
+            view: text(e, "view"),
+            signals: list("signals").filter_map(Value::as_str).map(String::from).collect(),
+            template: text(e, "template"),
+            range: edge(0).zip(edge(1)).filter(|(a, b)| a < b),
+        })
+    }
+
+    fn tab(&self) -> review::Tab {
+        match self.view.as_str() {
+            "plot" => review::Tab::Plot,
+            "compare" => review::Tab::Compare,
+            _ => review::Tab::Review,
+        }
+    }
+}
+
+/// The tab a log opens on in `view`.
+fn first_tab(view: &View) -> review::Tab {
+    if *view == View::Compare {
+        review::Tab::Compare
+    } else {
+        review::Tab::Review
+    }
 }
 
 /// `POLL_BUSY_MS` and `POLL_IDLE_MS`.
@@ -120,9 +178,11 @@ impl AnalysisPage {
             "ulog" => View::Ulog,
             "tlog" => View::Tlog,
             "review" => View::Review(None),
+            "compare" => View::Compare,
             "scope" => View::Scope,
             _ => View::Tiles,
         };
+        self.review.tab = first_tab(&self.view);
     }
 
     /// Opens the page scrolled by `px` (the --scroll flag).
@@ -138,6 +198,7 @@ impl AnalysisPage {
     fn set_view(&mut self, v: View) {
         self.scope = scope::Scope::default();
         self.review.clear();
+        self.review.tab = first_tab(&v);
         if let View::Review(Some(f)) = &v {
             self.review.load_log(&f.clone());
         }
@@ -146,6 +207,46 @@ impl AnalysisPage {
         }
         self.view = v;
         self.scroll_top = true;
+    }
+
+    /// Whether the operator is in the middle of something here that opening
+    /// another log or page would lose.
+    pub fn holds_work(&self) -> bool {
+        self.erase_open || self.review.holds_work()
+    }
+
+    /// Opens the logs an AI client asked to show. One that is open already
+    /// stays as it is and only its view changes.
+    pub fn show_logs(&mut self, ctx: &egui::Context, shown: &Shown) {
+        let source = |(name, tlog): &(String, bool)| {
+            if *tlog {
+                signals::Source::Tlog(name.clone())
+            } else {
+                signals::Source::Saved(name.clone())
+            }
+        };
+        let Some((first, others)) = shown.files.split_first() else {
+            return;
+        };
+        if !self.review.is_on(&source(first)) {
+            self.set_view(if first.1 {
+                View::TlogReview(first.0.clone())
+            } else {
+                View::Review(Some(first.0.clone()))
+            });
+        }
+        self.scroll_top = true;
+        self.review.present(ctx, shown, others.iter().map(source).collect());
+    }
+
+    /// Templates or notes were changed outside this page.
+    pub fn changed(&mut self, ctx: &egui::Context, templates: bool, notes: &[String]) {
+        if templates {
+            self.review.templates.stale();
+        }
+        if !notes.is_empty() {
+            self.review.notes_changed(ctx, notes);
+        }
     }
 
     fn logs(&self) -> Vec<Value> {
@@ -269,7 +370,8 @@ impl AnalysisPage {
     /// Draws the page into `rect`.
     pub fn show(&mut self, ui: &mut egui::Ui, rect: Rect, state: &Value, units: &Units, imagery: &trackmap::Imagery) {
         self.poll(ui.ctx());
-        let ready = !matches!(self.view, View::Review(_) | View::TlogReview(_)) || self.review.has_data();
+        let ready =
+            !matches!(self.view, View::Review(_) | View::TlogReview(_) | View::Compare) || self.review.has_data();
         if ready && self.deferred_scroll.is_some() {
             self.scroll_to = self.deferred_scroll.take();
         }
@@ -297,7 +399,7 @@ impl AnalysisPage {
                 View::Tiles => self.landing(ui, &mut f, state, units),
                 View::Ulog => self.ulog_view(ui, &mut f),
                 View::Tlog => self.tlog_view(ui, &mut f),
-                View::Review(_) => self.review_view(ui, &mut f, false, units, imagery),
+                View::Review(_) | View::Compare => self.review_view(ui, &mut f, false, units, imagery),
                 View::TlogReview(_) => self.review_view(ui, &mut f, true, units, imagery),
                 View::Scope => self.scope_view(ui, &mut f),
             }
@@ -352,9 +454,9 @@ impl AnalysisPage {
             (
                 View::Ulog,
                 "hard-drive-download",
-                "Vehicle logs (ULog)",
+                "Vehicle logs",
                 if self.status.is_null() {
-                    "PX4's own flight log, on the flight controller's SD card.".to_string()
+                    "The autopilot's own flight log, on the flight controller's SD card.".to_string()
                 } else {
                     model::ulog_tile_desc(&self.status)
                 },
@@ -374,10 +476,16 @@ impl AnalysisPage {
                 "activity",
                 "Flight Review",
                 if self.status.is_null() {
-                    "Plot a downloaded ULog: motors, clipping, EKF, battery.".to_string()
+                    "Plot a downloaded flight log: motors, clipping, EKF, battery.".to_string()
                 } else {
                     model::review_tile_desc(&self.status)
                 },
+            ),
+            (
+                View::Compare,
+                "layers",
+                "Compare flights",
+                "Up to four flight logs in one diagram, lined up at takeoff.".to_string(),
             ),
             (
                 View::Scope,
@@ -571,5 +679,50 @@ mod tests {
         assert_eq!(p.view, View::Review(None));
         p.reset();
         assert_eq!(p.view, View::Tiles);
+        p.open("compare");
+        assert_eq!((&p.view, p.review.tab), (&View::Compare, review::Tab::Compare));
+    }
+
+    fn shown(view: &str) -> Shown {
+        let e = json!({"type": "logs", "view": view, "signals": ["altitude"], "range": [70, 85],
+                       "files": [{"file": "a.ulg", "kind": "log"}, {"file": "b.tlog", "kind": "tlog"}, {"file": ""}]});
+        Shown::from_event(&e).unwrap()
+    }
+
+    #[test]
+    fn an_event_names_logs_or_is_nothing() {
+        let s = shown("plot");
+        assert_eq!(s.files, [("a.ulg".to_string(), false), ("b.tlog".to_string(), true)]);
+        assert_eq!((s.range, s.tab()), (Some((70.0, 85.0)), review::Tab::Plot));
+        assert_eq!(Shown::from_event(&json!({"files": [], "view": "plot"})), None);
+        let back = json!({"files": [{"file": "a.ulg"}], "range": [9, 2]});
+        assert_eq!(Shown::from_event(&back).unwrap().range, None);
+    }
+
+    #[test]
+    fn logs_an_ai_client_shows_open_once_and_change_their_view() {
+        let ctx = egui::Context::default();
+        let mut p = AnalysisPage::new(Server::local(1));
+        p.show_logs(&ctx, &shown("compare"));
+        assert_eq!(p.view, View::Review(Some("a.ulg".into())));
+        assert_eq!(p.review.tab, review::Tab::Compare);
+        let first = signals::Source::Saved("a.ulg".into());
+        assert!(p.review.is_on(&first));
+        p.show_logs(&ctx, &shown("plot"));
+        assert_eq!(p.review.tab, review::Tab::Plot);
+        assert!(p.review.is_on(&first));
+        assert!(!p.holds_work());
+        p.erase_open = true;
+        assert!(p.holds_work());
+    }
+
+    #[test]
+    fn the_compare_tile_opens_its_log_on_the_compare_tab() {
+        let mut p = AnalysisPage::new(Server::local(1));
+        p.set_view(View::Compare);
+        p.review.load_log("a.ulg");
+        assert_eq!(p.review.tab, review::Tab::Compare);
+        p.set_view(View::Review(None));
+        assert_eq!(p.review.tab, review::Tab::Review);
     }
 }

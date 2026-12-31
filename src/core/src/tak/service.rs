@@ -139,6 +139,8 @@ struct Inner {
     next_listener: AtomicU64,
     seq: AtomicU64,
     store: OnceLock<Arc<VehicleStateStore>>,
+    /// Which store is the flown vehicle's; it changes with the vehicle.
+    hub: OnceLock<Arc<crate::hub::StoreHub>>,
     last_own: Mutex<f64>,
 }
 
@@ -169,6 +171,7 @@ impl TakService {
                 next_listener: AtomicU64::new(1),
                 seq: AtomicU64::new(0),
                 store: OnceLock::new(),
+                hub: OnceLock::new(),
                 last_own: Mutex::new(0.0),
             }),
             publisher: Mutex::new(None),
@@ -176,6 +179,11 @@ impl TakService {
     }
 
     /// Starts the publisher and the connections `settings` switches on.
+    /// Shares the position of the vehicle being flown, whichever that is.
+    pub fn follow(&self, hub: Arc<crate::hub::StoreHub>) {
+        let _ = self.inner.hub.set(hub);
+    }
+
     pub fn start(&self, settings: Settings, store: Arc<VehicleStateStore>) -> std::io::Result<()> {
         let _ = self.inner.store.set(store);
         self.inner.stop.store(false, Ordering::SeqCst);
@@ -649,7 +657,10 @@ impl Inner {
             }
             *last = now;
         }
-        let Some(store) = self.store.get() else { return };
+        let flown = self.hub.get().map(|h| h.current());
+        let Some(store) = flown.or_else(|| self.store.get().cloned()) else {
+            return;
+        };
         if store.get("connected") != Some(Value::Bool(true)) {
             return;
         }

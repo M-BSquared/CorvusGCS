@@ -10,14 +10,15 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
 
+use super::crash::{Flight, Line};
 use super::flight_review::{
     align, capitalize, correlate, decimate, during, f, finding, held_floor, limits_for, normalize_sensitivity_str,
     percentile, plot, rise, round_to, series_value, time_above, within, Limits, Mode, Span, GROUP_ORDER,
     MESSAGE_GRACE_S, MIN_MODE_S, RECOVERY_MODES,
 };
-use crate::dialect::{dialect_for_id, Stack};
+use crate::dialect::{dialect_for_id, dialect_for_stack, Stack};
 use crate::json::num;
-use crate::link::plain::frame::{Event, Parser};
+use crate::link::plain::frame::{Event, Frame, Parser};
 use crate::link::plain::{Message, Value as Mv};
 use crate::protocol::common::{py_max, py_min, py_sum};
 
@@ -29,6 +30,8 @@ const REBOOT_GAP_S: f64 = 5.0;
 const GAP_FLOOR_S: f64 = 2.0;
 const GAP_SHARE: f64 = 0.2;
 const MAX_GAPS: usize = 200;
+/// MAV_AUTOPILOT_INVALID: a camera, a companion or a ground station.
+const NO_AUTOPILOT: i128 = 8;
 const PREARM_BIT: i128 = 1 << 28;
 const TARGET_MAX_AGE_S: f64 = 2.0;
 const EARTH_RADIUS_M: f64 = 6371000.0;
@@ -217,18 +220,23 @@ struct Message2 {
     text: String,
 }
 
+/// Latitude, longitude and the speed over ground there, m/s.
+type Fix = (f64, f64, Option<f64>);
+
 #[derive(Default)]
 struct Recording {
     series: Vec<(String, Series)>,
     modes: Vec<Mode>,
     armed: Vec<Span>,
     messages: Vec<Message2>,
-    fixes: Vec<(f64, f64)>,
-    gps_fixes: Vec<(f64, f64)>,
+    fixes: Vec<Fix>,
+    gps_fixes: Vec<Fix>,
     meta_sw: Option<String>,
     meta_hw: Option<String>,
     meta_frame: Option<String>,
     meta_start_unix: Option<f64>,
+    /// The first component that is a flight controller says which one.
+    autopilot: Option<i64>,
     duration: f64,
     frames: i64,
     types: Vec<(String, i64)>,
@@ -374,7 +382,9 @@ fn note_interval(rec: &mut Recording, when: f64, length: f64) {
     }
 }
 
-fn dominant_system(blob: &[u8], start: usize) -> (Option<u8>, i64) {
+/// The system a recording is about, its autopilot's component, and the frames counted.
+fn dominant_system(blob: &[u8], start: usize) -> (Option<u8>, Option<u8>, i64) {
+    let mut pilots: Vec<((u8, u8), i64)> = Vec::new();
     let mut beats: Vec<(u8, i64)> = Vec::new();
     let mut ids: Vec<(u8, i64)> = Vec::new();
     let mut frames = 0;
@@ -406,6 +416,14 @@ fn dominant_system(blob: &[u8], start: usize) -> (Option<u8>, i64) {
                 continue;
             }
             bump(&mut beats, frame.sysid);
+            let id = message.get("autopilot").and_then(as_int).unwrap_or(NO_AUTOPILOT);
+            if id != NO_AUTOPILOT {
+                let who = (frame.sysid, frame.compid);
+                match pilots.iter_mut().find(|(k, _)| *k == who) {
+                    Some(e) => e.1 += 1,
+                    None => pilots.push((who, 1)),
+                }
+            }
         }
         offset = end;
     }
@@ -418,17 +436,80 @@ fn dominant_system(blob: &[u8], start: usize) -> (Option<u8>, i64) {
         }
         best.map(|b| b.0)
     };
-    if !beats.is_empty() {
-        return (first_max(&beats), frames);
+    let system = first_max(if beats.is_empty() { &ids } else { &beats });
+    let mut pilot: Option<(u8, i64)> = None;
+    for ((s, component), n) in pilots {
+        if Some(s) == system && pilot.is_none_or(|p| n > p.1) {
+            pilot = Some((component, n));
+        }
     }
-    (first_max(&ids), frames)
+    (system, pilot.map(|p| p.0), frames)
 }
 
-fn walk(blob: &[u8], start: usize, system: Option<u8>) -> Recording {
+/// Seconds since the start of a recording from the vehicle's boot clock, kept
+/// running over a reboot.
+#[derive(Default)]
+struct BootClock {
+    epoch: Option<f64>,
+    last_boot: Option<f64>,
+    now: Option<f64>,
+}
+
+impl BootClock {
+    /// Takes a boot time. Returns the moment before a reboot it reveals.
+    fn step(&mut self, boot: f64) -> Option<f64> {
+        let mut reboot = None;
+        if self.epoch.is_none() {
+            self.epoch = Some(boot);
+        } else if self.last_boot.is_some_and(|l| boot < l - REBOOT_GAP_S) {
+            let at = self.now.unwrap_or(0.0);
+            self.epoch = Some(boot - at);
+            reboot = Some(at);
+        }
+        self.last_boot = Some(boot);
+        self.now = Some(py_max(0.0, boot - self.epoch.unwrap_or(boot)));
+        reboot
+    }
+}
+
+/// Every frame of the vehicle a recording is about, at its time on the
+/// review's axis; 0 before the vehicle first told its clock.
+pub fn each_frame(blob: &[u8], mut on: impl FnMut(f64, &Frame, &Message)) -> Result<(), TlogError> {
+    if blob.len() > MAX_TLOG_BYTES {
+        return Err(TlogError("that recording is too large to review".into()));
+    }
+    let (_, start) = parse_header(blob);
+    let (system, pilot, _) = dominant_system(blob, start.min(blob.len()));
+    let mut clock = BootClock::default();
+    let mut parser = Parser::new();
+    for chunk in blob[start.min(blob.len())..].chunks(CHUNK_BYTES) {
+        for event in parser.feed(chunk) {
+            let Event::Frame(frame) = event else {
+                continue;
+            };
+            if system.is_some_and(|s| frame.sysid != s) {
+                continue;
+            }
+            let Ok(message) = frame.message() else {
+                continue;
+            };
+            let msg = Msg {
+                m: &message,
+                system: frame.sysid,
+            };
+            // A camera or companion of the same system counts its own uptime.
+            if let Some(boot) = clock_of(&msg).filter(|_| pilot.is_none_or(|c| frame.compid == c)) {
+                clock.step(boot);
+            }
+            on(clock.now.unwrap_or(0.0), &frame, &message);
+        }
+    }
+    Ok(())
+}
+
+fn walk(blob: &[u8], start: usize, system: Option<u8>, pilot: Option<u8>) -> Recording {
     let mut rec = Recording::default();
-    let mut epoch: Option<f64> = None;
-    let mut clock: Option<f64> = None;
-    let mut last_boot: Option<f64> = None;
+    let mut clock = BootClock::default();
     let mut mode_name_now: Option<String> = None;
     let mut mode_start = 0.0f64;
     let mut armed_since: Option<f64> = None;
@@ -450,28 +531,29 @@ fn walk(blob: &[u8], start: usize, system: Option<u8>) -> Recording {
                 m: &message,
                 system: frame.sysid,
             };
-            if system.is_some_and(|s| msg.system != s) {
+            let kind = message.name();
+            // A SiK radio reports on the link as a system of its own.
+            let radio = kind == "RADIO_STATUS" && (frame.sysid, frame.compid) == (51, 68);
+            if !radio && system.is_some_and(|s| msg.system != s) {
                 continue;
             }
-            let kind = message.name();
             rec.frames += 1;
             rec.count_type(kind);
+            // What a camera, gimbal or companion says of itself is not the flight.
+            let shared = matches!(kind, "STATUSTEXT" | "RADIO_STATUS" | "BATTERY_STATUS");
+            if !shared && pilot.is_some_and(|c| frame.compid != c) {
+                continue;
+            }
 
             if let Some(boot) = clock_of(&msg) {
-                if epoch.is_none() {
-                    epoch = Some(boot);
-                } else if last_boot.is_some_and(|l| boot < l - REBOOT_GAP_S) {
-                    epoch = Some(boot - clock.filter(|c| *c != 0.0).unwrap_or(0.0));
-                    let at = clock.filter(|c| *c != 0.0).unwrap_or(0.0);
+                let previous = clock.now;
+                if let Some(at) = clock.step(boot) {
                     rec.reboots.push(at);
                     if armed_since.is_some() {
                         rec.armed_reboots.push(at);
                     }
                 }
-                last_boot = Some(boot);
-                let previous = clock;
-                let now = py_max(0.0, boot - epoch.unwrap_or(boot));
-                clock = Some(now);
+                let now = clock.now.unwrap_or(0.0);
                 if let Some(p) = previous {
                     if now > p {
                         note_interval(&mut rec, p, now - p);
@@ -479,7 +561,7 @@ fn walk(blob: &[u8], start: usize, system: Option<u8>) -> Recording {
                 }
                 rec.duration = py_max(rec.duration, now);
             }
-            let Some(now) = clock else {
+            let Some(now) = clock.now else {
                 if kind == "STATUSTEXT" {
                     let m = statustext(&msg, 0.0);
                     rec.messages.push(m);
@@ -491,9 +573,6 @@ fn walk(blob: &[u8], start: usize, system: Option<u8>) -> Recording {
                 "GLOBAL_POSITION_INT" => {
                     let lat = msg.int("lat", 0) as f64 / 1e7;
                     let lon = msg.int("lon", 0) as f64 / 1e7;
-                    if lat != 0.0 || lon != 0.0 {
-                        rec.fixes.push((lat, lon));
-                    }
                     rec.add("alt_amsl", now, msg.int("alt", 0) as f64 / 1000.0);
                     rec.add("alt_rel", now, msg.int("relative_alt", 0) as f64 / 1000.0);
                     let vx = msg.int("vx", 0) as f64 / 100.0;
@@ -502,6 +581,9 @@ fn walk(blob: &[u8], start: usize, system: Option<u8>) -> Recording {
                     rec.add("vel_e", now, vy);
                     rec.add("vel_d", now, msg.int("vz", 0) as f64 / 100.0);
                     rec.add("groundspeed", now, vx.hypot(vy));
+                    if lat != 0.0 || lon != 0.0 {
+                        rec.fixes.push((lat, lon, Some(vx.hypot(vy))));
+                    }
                 }
                 "ATTITUDE" => {
                     rec.add("roll", now, msg.float("roll", f64::NAN).to_degrees());
@@ -531,7 +613,9 @@ fn walk(blob: &[u8], start: usize, system: Option<u8>) -> Recording {
                     let lat = msg.int("lat", 0) as f64 / 1e7;
                     let lon = msg.int("lon", 0) as f64 / 1e7;
                     if lat != 0.0 || lon != 0.0 {
-                        rec.gps_fixes.push((lat, lon));
+                        let vel = msg.int_or("vel", 65535, 65535);
+                        rec.gps_fixes
+                            .push((lat, lon, (vel != 65535).then_some(vel as f64 / 100.0)));
                     }
                 }
                 "SYS_STATUS" => {
@@ -651,6 +735,10 @@ fn walk(blob: &[u8], start: usize, system: Option<u8>) -> Recording {
                     }
                 }
                 "HEARTBEAT" => {
+                    if rec.autopilot.is_none() {
+                        let id = msg.int_or("autopilot", NO_AUTOPILOT, NO_AUTOPILOT);
+                        rec.autopilot = i64::try_from(id).ok().filter(|_| id != NO_AUTOPILOT);
+                    }
                     if rec.meta_frame.is_none() {
                         rec.meta_frame = Some(mav_type(msg.int_or("type", 0, 0)).to_string());
                     }
@@ -733,12 +821,13 @@ fn silences(rec: &Recording) -> Vec<(f64, f64)> {
 // Plots
 // ---------------------------------------------------------------------------
 
-fn project_points(points: &[(f64, f64)], name: &str, sin_lat0: f64, cos_lat0: f64, lon0: f64) -> Option<Value> {
+fn project_points(points: &[Fix], name: &str, sin_lat0: f64, cos_lat0: f64, lon0: f64) -> Option<Value> {
     if points.is_empty() {
         return None;
     }
     let (mut east, mut north): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
-    for &(lat_deg, lon_deg) in points {
+    let mut speeds = Vec::new();
+    for &(lat_deg, lon_deg, speed) in points {
         if !((-90.0..=90.0).contains(&lat_deg) && (-180.0..=180.0).contains(&lon_deg)) {
             continue;
         }
@@ -751,6 +840,7 @@ fn project_points(points: &[(f64, f64)], name: &str, sin_lat0: f64, cos_lat0: f6
         let scale = if angle.abs() > 1e-12 { angle / angle.sin() } else { 1.0 };
         north.push(scale * (cos_lat0 * sin_lat - sin_lat0 * cos_lat * d_lon.cos()) * EARTH_RADIUS_M);
         east.push(scale * cos_lat * d_lon.sin() * EARTH_RADIUS_M);
+        speeds.push(speed);
     }
     if east.is_empty() {
         return None;
@@ -762,12 +852,14 @@ fn project_points(points: &[(f64, f64)], name: &str, sin_lat0: f64, cos_lat0: f6
             .collect();
         east = picks.iter().map(|i| east[*i]).collect();
         north = picks.iter().map(|i| north[*i]).collect();
+        speeds = picks.iter().map(|i| speeds[*i]).collect();
     }
-    Some(json!({
+    let line = json!({
         "name": name,
         "x": east.iter().map(|v| num(round_to(*v, 2))).collect::<Vec<_>>(),
         "y": north.iter().map(|v| num(round_to(*v, 2))).collect::<Vec<_>>(),
-    }))
+    });
+    Some(super::flight_review::with_speeds(line, &speeds))
 }
 
 fn track(rec: &Recording) -> Option<Value> {
@@ -1478,11 +1570,11 @@ pub fn review_bytes_uncached(blob: &[u8], name: &str, sensitivity: &str) -> Resu
     if start >= blob.len() {
         return Err(TlogError("that recording is empty".into()));
     }
-    let (system, frames) = dominant_system(blob, start);
+    let (system, pilot, frames) = dominant_system(blob, start);
     if frames == 0 {
         return Err(TlogError("no MAVLink frames in that recording".into()));
     }
-    let rec = walk(blob, start, system);
+    let rec = walk(blob, start, system, pilot);
 
     let plots = build_plots(&rec);
     let mut duration = rec.duration;
@@ -1548,7 +1640,7 @@ pub fn review_bytes_uncached(blob: &[u8], name: &str, sensitivity: &str) -> Resu
     }))
 }
 
-const CACHE_ENTRIES: usize = 2;
+const CACHE_ENTRIES: usize = 4;
 type CacheKey = (String, u64, i128, String);
 static CACHE: Mutex<Vec<(CacheKey, Arc<Value>)>> = Mutex::new(Vec::new());
 
@@ -1609,4 +1701,43 @@ pub fn review_file(path: &std::path::Path, name: &str, sensitivity: &str) -> Res
 /// Reviews a tlog handed over as bytes (no cache: Python keeps none for bytes either).
 pub fn review_bytes(blob: &[u8], name: &str, sensitivity: &str) -> Result<Value, TlogError> {
     review_bytes_uncached(blob, name, sensitivity)
+}
+
+/// The flight as the crash evidence reads it, at the rate the link carried it.
+pub fn flight(blob: &[u8]) -> Result<Flight, TlogError> {
+    if blob.len() > MAX_TLOG_BYTES {
+        return Err(TlogError("that recording is too large to review".into()));
+    }
+    let (_, start) = parse_header(blob);
+    let start = start.min(blob.len());
+    let (system, pilot, _) = dominant_system(blob, start);
+    let rec = walk(blob, start, system, pilot);
+    let line = |names: &[&str]| {
+        let found = names.iter().find_map(|n| rec.get(n));
+        found.map_or_else(Line::default, |s| Line::new(&s.xs, &s.ys))
+    };
+    Ok(Flight {
+        dialect: rec
+            .autopilot
+            .map_or_else(|| dialect_for_stack(Stack::Generic), dialect_for_id),
+        altitude: line(&["alt_rel", "alt_amsl"]),
+        speed: line(&["groundspeed", "hud_groundspeed"]),
+        roll: line(&["roll"]),
+        pitch: line(&["pitch"]),
+        roll_setpoint: line(&["sp_roll"]),
+        pitch_setpoint: line(&["sp_pitch"]),
+        throttle: line(&["throttle", "sp_thrust"]),
+        voltage: line(&["batt_v", "batt_pack_v"]),
+        acceleration: Line::default(),
+        armed: rec.armed.iter().map(|s| (s.start, s.end)).collect(),
+        modes: rec.modes.iter().map(|m| (m.mode.clone(), m.start, m.end)).collect(),
+        messages: rec
+            .messages
+            .iter()
+            .map(|m| (m.t, m.level.to_string(), m.text.clone()))
+            .collect(),
+        detector: None,
+        open: rec.ended_armed.is_some(),
+        cut: false,
+    })
 }

@@ -6,7 +6,7 @@
 use eframe::egui::{self, Pos2, Rect, Stroke, Vec2};
 use serde_json::{json, Value};
 
-use super::tabs::{MEASURE, REGIONS, TRACK};
+use super::tabs::{MEASURE, ONBOARD_BUTTON, REGIONS, SPEED_BUTTON, TRACK};
 use super::{model, refused, Dialog, SettingsPage};
 use crate::ui::chip::Chip;
 use crate::ui::form::{self, control_h, Form};
@@ -67,13 +67,11 @@ impl SettingsPage {
                 }
             });
             form::card(ui, f, "Map tools", |ui, f| {
-                let on = model::flag(&self.cfg, "ui", MEASURE.key, MEASURE.default);
-                if let Some(v) = form::switch(ui, f, "measure", MEASURE.label, MEASURE.hint, on) {
-                    self.write(ui.ctx(), model::patch("ui", MEASURE.key, json!(v)), true);
-                }
-                let on = model::flag(&self.cfg, "ui", REGIONS.key, REGIONS.default);
-                if let Some(v) = form::switch(ui, f, "regions", REGIONS.label, REGIONS.hint, on) {
-                    self.write(ui.ctx(), model::patch("ui", REGIONS.key, json!(v)), true);
+                for r in [&MEASURE, &REGIONS, &SPEED_BUTTON, &ONBOARD_BUTTON] {
+                    let on = model::flag(&self.cfg, "ui", r.key, r.default);
+                    if let Some(v) = form::switch(ui, f, ("tool", r.key), r.label, r.hint, on) {
+                        self.write(ui.ctx(), model::patch("ui", r.key, json!(v)), true);
+                    }
                 }
             });
             let rate = model::map_rate(&self.cfg).to_string();
@@ -831,11 +829,12 @@ impl SettingsPage {
                 let mut go = false;
                 let mut close = false;
                 let busy = self.is_busy("dem_remove");
-                let closed = crate::ui::modal::show(
+                let closed = crate::ui::modal::ask(
                     ctx,
                     "demremove",
                     crate::ui::modal::Size::Md,
                     "Remove elevation model",
+                    crate::ui::modal::Ask::CORNER,
                     |ui, x, y, w| {
                         let mut f = Form::new(x, y, w);
                         form::note(

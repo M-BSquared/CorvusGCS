@@ -165,7 +165,7 @@ impl AnalysisPage {
         let top = f.y;
         let mut inner = Form::new(f.x + 19.0, top + 19.0, f.w - 38.0);
         // head
-        let (_, th) = form::head_title(ui, Pos2::new(inner.x, inner.y), "Vehicle logs (ULog)");
+        let (_, th) = form::head_title(ui, Pos2::new(inner.x, inner.y), "Vehicle logs");
         let refresh = Button::new("Read from vehicle", Variant::Secondary)
             .icon("refresh-cw")
             .small()
@@ -574,11 +574,12 @@ impl AnalysisPage {
         let lines = model::erase_lines(logs.len(), missing);
         let (mut keep, mut erase) = (false, false);
         let confirm = if missing > 0 { "Erase anyway" } else { "Erase all logs" };
-        let closed = crate::ui::modal::show(
+        let closed = crate::ui::modal::ask(
             ctx,
             "erase",
             crate::ui::modal::Size::Sm,
             "Erase all logs on the vehicle",
+            crate::ui::modal::Ask::IMPORTANT,
             |ui, x, y, w| {
                 let mut f = Form::new(x, y, w);
                 for (i, l) in lines.iter().enumerate() {

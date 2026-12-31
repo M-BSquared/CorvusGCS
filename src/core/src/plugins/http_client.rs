@@ -196,11 +196,9 @@ fn dechunk(mut data: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(out);
         }
-        if data.len() < size + 2 {
-            return None;
-        }
+        let end = size.checked_add(2).filter(|end| *end <= data.len())?;
         out.extend_from_slice(&data[..size]);
-        data = &data[size + 2..];
+        data = &data[end..];
     }
 }
 
@@ -329,6 +327,10 @@ mod tests {
     fn a_chunked_body_is_put_together() {
         assert_eq!(dechunk(b"3\r\nabc\r\n2;x=1\r\nde\r\n0\r\n\r\n").unwrap(), b"abcde");
         assert!(dechunk(b"5\r\nab").is_none());
+        assert!(
+            dechunk(b"ffffffffffffffff\r\nab\r\n").is_none(),
+            "a size no body can have"
+        );
     }
 
     /// Answers one connection with `reply`, and closes.

@@ -121,7 +121,6 @@ Open:
 - [ ] Right after the downloads in the setup one picture showed a light veil over the map. Probably
       the page fade (`kit::enter`), which starts again after 0.3 s without a frame and is unchanged
       since 2026.11.93. See whether it flashes in normal use.
-- [ ] The manual's picture of Settings, Plugins shows no permission lines yet.
 - [ ] `src/plugins/wasm/fixtures/README.md` still says the frozen module may change until the first
       release. Take that part out.
 - [ ] Delete the branches `wasm-plugins` here and in the eight plugin repositories. Each `main` holds
@@ -199,9 +198,12 @@ CI has no Python job left (`rust-gui`, `rust-windows`, the three bundle jobs,
   ArduPilot), whether PX4's orbit counts its turns, the ring route that stands in for an orbit on
   ArduPilot, and DO_GIMBAL_MANAGER_PITCHYAW, which PX4 may refuse from a station that did not take
   control of the gimbal (DO_GIMBAL_MANAGER_CONFIGURE is not on the command list).
-* P2 See the MCP card and the permissions dialog of Settings on screen, and AI Chat with a real
-  model. Seen: the chat with a scripted model, its question dialog, the drawings on both maps. Drawings show on the Home map only, not
+* P2 See AI Chat with a real model. Seen: the MCP card, the permissions dialog, the chat with a
+  scripted model, its question dialog, the drawings on both maps. Drawings show on the Home map only, not
   in the planner, and end with the program.
+* P2 The tools of `mcp/bench.rs` and `mcp/station.rs` are held to scripted vehicles. **Verify** on
+  real equipment: calibration, autotune and the shell on PX4 1.16 to 1.18, calibration, autotune and
+  the motor test on ArduPilot, a command over SSH, a SiK radio and an RTK receiver.
 * P3 Give the plugin crates a `plugin.json` and replace the table in
   `registry.rs` by `include_str!`.
 * P1 Plugin repositories (src/README.md, "Plugins as libraries"): see one through. No plugin has
@@ -557,6 +559,75 @@ scenarios:
       defaults), the libevents argument decoding and the lost event requests.
       It cannot be checked without a PX4 that sends events (a SITL the operator
       runs), so it waits for one.
+
+### 2.3 Audit of the whole program (2026-12-30)
+
+Read from the code by ten reviewers, the fixes checked by tests, for the flight
+commands against a scripted vehicle. A few fixes have no test of their own
+(flash port reopened, SiK retune, TAK vehicle switch, elevation switch, macOS
+Quit, HTTP write limit). Nothing was seen on a live PX4 yet, and the open
+findings below were read, not reproduced.
+
+**Verify** on a SITL (v1.16, v1.17, v1.18):
+
+- [ ] A mode PX4 refuses (Position without a position) is reported as refused.
+- [ ] RTL while a command waits for its answer goes out at once.
+- [ ] A takeoff refused for arming leaves the vehicle in its earlier mode.
+- [ ] Autotune: the poll every 0.5 s follows a whole tune, and a tune that
+      failed or ended does not start again.
+- [ ] READY and NOT READY follow `can_arm_mode_flags` in SYS_STATUS.
+- [ ] Quit from the macOS menu (Cmd+Q) stops the core and closes the logs.
+- [ ] Flash a board over USB: the port that vanishes during the reboot is
+      opened again.
+
+**The user decides**, because a frozen fixture holds the old answer:
+
+- [ ] **P1** ArduPilot failsafe and switch tables (`FS_EKF_THRESH`,
+      `FS_GCS_ENABLE`, `FS_SHORT_ACTN`, `FS_OPTIONS`, Rover, `RCx_OPTION` 17, 29
+      and 41) do not match ArduPilot's own.
+- [ ] **P2** A STATUSTEXT of exactly 50, 100, ... characters, or one with a lost
+      part, is dropped (`status.rs`, `chunks_time_out`).
+- [ ] **P2** ArduPilot 4.5 and later: the item total of MISSION_CURRENT is one too low.
+- [ ] **P2** Vibration in PX4 logs is judged by ArduPilot's limits (30 and 60);
+      PX4's Flight Review uses 4.905 and 9.81.
+- [ ] **P3** The default value records of a ULog (`Q`) replace the flown
+      values, so `SYS_AUTOSTART` can read wrong.
+- [ ] **P2** The question for the AI tool `send_command` names the command but not
+      its values, so the operator allows something unseen (`ai_mcp_engine` case).
+- [ ] **P3** Arming whose every ACK was lost is reported as failed although
+      telemetry shows it armed; a lost parameter list request is not repeated.
+
+Open:
+
+- [ ] **P2** 3D map: aircraft and track stand at the ground below plus the
+      height above home, which is wrong over higher or lower ground
+      (`map3d/mod.rs`, `line_items`, `paint_layers`).
+- [ ] **P2** 3D map: the tracks of other vehicles look the terrain up for every
+      point and frame (`map/others.rs`); the flown track has a budget.
+- [ ] **P2** Stop in the AI badge does not break off an upload and start or a
+      takeoff that is already running (`mcp/engine.rs`).
+- [ ] **P2** A fence changed by another station is not noticed (`fence_id`).
+- [ ] **P2** The motor assignment is written even when the read before it lost
+      answers (`control_routes.rs`, `api_motors_assign`).
+- [ ] **P3** A plan upload without home on PX4 takes the altitude above home as
+      above sea level; DroneCAN batteries with an id other than 0 are not
+      shown; the actuator test ends after 3 s on PX4 whatever was asked.
+- [ ] **P2** `COM_QC_ACT` is shown one off and `GF_SOURCE` swapped on PX4. Fixed in
+      the uncommitted work of the worktree `px4-releases`, not here.
+- [ ] **P2** NTRIP: a caster that hangs up is noticed only as silence, and an
+      answer in chunks is not taken apart (`rtk/io.rs`).
+- [ ] **P2** The firmware list calls a file from before 2026-12-30 cached although
+      its release is unknown and it is fetched again, which fails offline;
+      `list_cached_images` does not look into the folders of the releases.
+- [ ] **P3** TAK writes `config.json` on the very first start, so a welcome closed
+      unanswered does not come back. The HTTP server moves to another port only
+      when the first is taken, and takes any number of connections. A reposition
+      outside the geofence is not refused before it is sent. The question texts
+      of AI clients are not cleaned of control characters. The RTK survey keeps
+      its last frame time.
+- [ ] **P3** TAK jumps with the wall clock; a failed settings write is only in
+      the log; two quick switches in Settings can be stored in the wrong
+      order; a log opened from the computer is capped at 128 MB.
 
 ---
 

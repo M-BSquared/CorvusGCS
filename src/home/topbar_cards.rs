@@ -336,7 +336,7 @@ pub fn altitude(state: &Value, units: &Units, rangefinder: bool) -> Option<Conte
 /// the landing. A fresh link on a disarmed vehicle, or an autopilot reboot,
 /// starts over; a link that drops and returns mid-flight does not.
 #[derive(Default)]
-pub struct TopSpeeds(HashMap<i64, Rec>);
+pub struct TopSpeeds(HashMap<String, Rec>);
 
 #[derive(Default, Clone, Copy)]
 struct Rec {
@@ -351,13 +351,13 @@ struct Rec {
 impl TopSpeeds {
     /// `trackTopSpeed`.
     pub fn track(&mut self, state: &Value) {
-        let key = state.get("vehicle_id").and_then(Value::as_i64).unwrap_or(0);
-        let rec = self.0.entry(key).or_default();
+        let key = state.get("vehicle_id").and_then(Value::as_str).unwrap_or("");
+        let rec = self.0.entry(key.to_string()).or_default();
         let connected = truthy(state, "connected");
         let armed = truthy(state, "armed");
         let boot = num(state, "boot_ms");
         let boot = if boot.is_nan() { 0.0 } else { boot };
-        let rebooted = rec.boot_ms > 0.0 && boot > 0.0 && boot < rec.boot_ms;
+        let rebooted = crate::data::track::rebooted(rec.boot_ms, boot);
         if connected {
             let fresh_link = !rec.connected && !armed;
             let just_armed = rec.connected && !rec.armed && armed;
@@ -384,8 +384,8 @@ impl TopSpeeds {
     }
 
     fn rec(&self, state: &Value) -> Rec {
-        let key = state.get("vehicle_id").and_then(Value::as_i64).unwrap_or(0);
-        self.0.get(&key).copied().unwrap_or_default()
+        let key = state.get("vehicle_id").and_then(Value::as_str).unwrap_or("");
+        self.0.get(key).copied().unwrap_or_default()
     }
 
     /// `groundspeedDetail`.
@@ -587,6 +587,18 @@ mod tests {
                 ("Above home".into(), "12 m".into(), ""),
                 ("GPS".into(), "611 m".into(), ""),
             ]
+        );
+    }
+
+    #[test]
+    fn every_vehicle_has_a_top_speed_of_its_own() {
+        let mut t = TopSpeeds::default();
+        let state = |id: &str, v: f64| json!({"connected": true, "vehicle_id": id, "groundspeed": v});
+        t.track(&state("main:1", 22.0));
+        t.track(&state("main:2", 3.0));
+        assert_eq!(
+            (t.rec(&state("main:1", 0.0)).max, t.rec(&state("main:2", 0.0)).max),
+            (22.0, 3.0)
         );
     }
 }

@@ -76,6 +76,11 @@ pub enum DownloadError {
 pub trait ImageSource: Send + Sync {
     fn resolve(&self, release_tag: &str, board_name: &str) -> Option<Value>;
     fn cached_path(&self, name: &str) -> Option<String>;
+    /// Is the image of exactly this release at hand?
+    fn is_cached(&self, entry: &Value) -> bool {
+        let name = super::util::py_str(entry.get("name"));
+        self.cached_path(&name).is_some()
+    }
     fn download(
         &self,
         entry: &Value,
@@ -91,6 +96,10 @@ impl ImageSource for super::catalog::FirmwareCatalog {
 
     fn cached_path(&self, name: &str) -> Option<String> {
         super::catalog::FirmwareCatalog::cached_path(self, name)
+    }
+
+    fn is_cached(&self, entry: &Value) -> bool {
+        self.cached_image(entry).is_some()
     }
 
     fn download(
@@ -218,6 +227,11 @@ impl FlashService {
 
     // ------------------------------------------------------------- status
 
+    /// Is an image being fetched or written? The serial port is the uploader's then.
+    pub fn is_busy(&self) -> bool {
+        Self::busy(&lock(&self.inner))
+    }
+
     /// Live status from the bridge, the store and the flash state.
     pub fn status(&self) -> Value {
         let transport = self.host.transport();
@@ -319,10 +333,17 @@ impl FlashService {
                 return false;
             };
             let (image, board_id) = (parsed.image, parsed.board_id);
-            g.worker = std::thread::Builder::new()
+            let worker = std::thread::Builder::new()
                 .name("firmware-flash".into())
-                .spawn(move || me.run(&conn, &image, board_id, &bootloader))
-                .ok();
+                .spawn(move || me.run(&conn, &image, board_id, &bootloader));
+            match worker {
+                Ok(worker) => g.worker = Some(worker),
+                Err(_) => {
+                    drop(g);
+                    self.set("failed", 0, "flash failed unexpectedly");
+                    return self.refuse("flash failed unexpectedly");
+                }
+            }
         }
         self.notify(&entry("flashing", 0, preparing));
         true
@@ -365,10 +386,17 @@ impl FlashService {
             let Some(me) = self.me.upgrade() else {
                 return false;
             };
-            g.worker = std::thread::Builder::new()
+            let worker = std::thread::Builder::new()
                 .name("firmware-download".into())
-                .spawn(move || me.run_release(&conn, &found, &bootloader))
-                .ok();
+                .spawn(move || me.run_release(&conn, &found, &bootloader));
+            match worker {
+                Ok(worker) => g.worker = Some(worker),
+                Err(_) => {
+                    drop(g);
+                    self.set("failed", 0, "firmware download failed unexpectedly");
+                    return self.refuse("firmware download failed unexpectedly");
+                }
+            }
         }
         self.notify(&entry("downloading", 0, &message));
         true
@@ -380,8 +408,8 @@ impl FlashService {
             return;
         };
         let name = super::util::py_str(Some(found.get("name").unwrap_or(&json!(""))));
-        let fetched = (|| -> Result<Fetched, DownloadError> {
-            let cached = catalog.cached_path(&name).is_some();
+        let fetch = || -> Result<Fetched, DownloadError> {
+            let cached = catalog.is_cached(found);
             if cached {
                 self.set("downloading", 100, &format!("Using cached {name}"));
             }
@@ -404,7 +432,9 @@ impl FlashService {
                 return Ok(None);
             }
             Ok(Some((parsed.image, parsed.board_id)))
-        })();
+        };
+        let fetched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fetch))
+            .unwrap_or_else(|_| Err(DownloadError::Crash("panic".into())));
         let (image, board_id) = match fetched {
             Ok(Some(pair)) => pair,
             Ok(None) => return,

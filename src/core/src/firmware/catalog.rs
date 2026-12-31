@@ -496,9 +496,9 @@ impl FirmwareCatalog {
             }
         }
         let cached = self.list_cached_images();
-        let cached_names: Vec<&str> = cached.iter().filter_map(|c| c["name"].as_str()).collect();
         for release in releases.iter_mut().filter_map(Value::as_object_mut) {
             release.entry("vendor").or_insert_with(|| json!("px4"));
+            let tag = text_or_empty(release.get("tag"));
             for board in release
                 .get_mut("boards")
                 .and_then(Value::as_array_mut)
@@ -509,13 +509,7 @@ impl FirmwareCatalog {
                     continue;
                 };
                 let name = board.get("name").cloned();
-                board.insert(
-                    "cached".into(),
-                    json!(name
-                        .as_ref()
-                        .and_then(Value::as_str)
-                        .is_some_and(|n| cached_names.contains(&n))),
-                );
+                board.insert("cached".into(), json!(self.is_cached(&tag, board)));
                 for (k, v) in describe_board(&text_or_empty(name.as_ref())) {
                     board.insert(k, v);
                 }
@@ -524,7 +518,8 @@ impl FirmwareCatalog {
         }
         for release in ardupilot_releases.iter_mut().filter_map(Value::as_object_mut) {
             release.entry("vendor").or_insert_with(|| json!("ardupilot"));
-            let parsed = ardupilot::parse_tag(&text_or_empty(release.get("tag")));
+            let tag = text_or_empty(release.get("tag"));
+            let parsed = ardupilot::parse_tag(&tag);
             release
                 .entry("vehicle")
                 .or_insert_with(|| json!(parsed.map_or(String::new(), |p| p.0)));
@@ -537,14 +532,8 @@ impl FirmwareCatalog {
                 let Some(board) = board.as_object_mut() else {
                     continue;
                 };
-                let name = board.get("name").cloned();
-                board.insert(
-                    "cached".into(),
-                    json!(name
-                        .as_ref()
-                        .and_then(Value::as_str)
-                        .is_some_and(|n| cached_names.contains(&n))),
-                );
+                let cached = self.is_cached(&tag, board);
+                board.insert("cached".into(), json!(cached));
                 for (k, v) in ardupilot::describe_board(&text_or_empty(board.get("board"))) {
                     board.insert(k, v);
                 }
@@ -612,6 +601,34 @@ impl FirmwareCatalog {
         None
     }
 
+    /// Where the image of one release is kept. Two releases name a board's
+    /// file alike, so each has a folder of its own.
+    fn image_path(&self, entry: &Map<String, Value>) -> std::path::PathBuf {
+        let name = safe_name(&text_or_empty(entry.get("name")));
+        let tag = safe_name(&text_or_empty(entry.get("tag")));
+        if tag.is_empty() || tag.chars().all(|c| c == '.') {
+            return self.path(&name);
+        }
+        Path::new(&self.dir).join(tag).join(name)
+    }
+
+    /// The downloaded image of exactly this release, when it is whole.
+    pub fn cached_image(&self, entry: &Value) -> Option<std::path::PathBuf> {
+        let path = self.image_path(entry.as_object()?);
+        let held = std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file)?.len();
+        let size = entry.get("size").and_then(Value::as_u64).unwrap_or(0);
+        (size == 0 || size == held).then_some(path)
+    }
+
+    fn is_cached(&self, tag: &str, board: &Map<String, Value>) -> bool {
+        let mut entry = board.clone();
+        entry.insert("tag".into(), json!(tag));
+        // A file from before releases had folders still shows, though its
+        // release is not known and it is fetched again rather than flashed.
+        self.cached_image(&Value::Object(entry)).is_some()
+            || self.cached_path(&text_or_empty(board.get("name"))).is_some()
+    }
+
     /// Path of an already downloaded image, or `None`.
     pub fn cached_path(&self, name: &str) -> Option<String> {
         let path = self.path(&safe_name(name));
@@ -641,7 +658,7 @@ impl FirmwareCatalog {
         } else {
             return Err("not a firmware image (.px4 or .apj)".into());
         }
-        if let Some(cached) = self.cached_path(&name) {
+        if let Some(cached) = self.cached_image(entry) {
             if let Ok(bytes) = std::fs::read(cached) {
                 return Ok(bytes);
             }
@@ -681,9 +698,11 @@ impl FirmwareCatalog {
         {
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let write = || -> std::io::Result<()> {
-                std::fs::create_dir_all(&self.dir)?;
-                let path = self.path(&name);
-                let tmp = self.path(&format!("{name}.part"));
+                let path = entry
+                    .as_object()
+                    .map_or_else(|| self.path(&name), |e| self.image_path(e));
+                let tmp = path.with_file_name(format!("{name}.part"));
+                std::fs::create_dir_all(path.parent().unwrap_or(Path::new(&self.dir)))?;
                 std::fs::write(&tmp, &buf)?;
                 std::fs::rename(tmp, path)
             };

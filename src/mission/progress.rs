@@ -65,9 +65,15 @@ pub struct Tracker {
 impl Tracker {
     /// This plan is now what the vehicle holds, at the backend's `revision`.
     pub fn sync_with(&mut self, plan: &Plan, revision: Option<i64>, vehicle_id: &str) {
+        self.sync_sent(plan, plan.key(), revision, vehicle_id);
+    }
+
+    /// The same for a plan sent a while ago: `key` and `vehicle_id` are from
+    /// then, `plan` may have been edited since.
+    pub fn sync_sent(&mut self, plan: &Plan, key: String, revision: Option<i64>, vehicle_id: &str) {
         self.synced = revision.map(|revision| Synced {
             revision,
-            key: plan.key(),
+            key,
             vehicle: vehicle_id.to_string(),
         });
         self.apply(plan);
@@ -375,5 +381,19 @@ mod tests {
             "a return heads for the start"
         );
         assert_eq!(vehicle_line(&t, &p).0, "Returning to launch.");
+    }
+
+    #[test]
+    fn a_plan_edited_while_it_is_uploaded_is_not_the_one_on_the_vehicle() {
+        let mut p = plan();
+        let sent = p.key();
+        p.items[1].alt += 5.0;
+        let mut t = Tracker::default();
+        t.sync_sent(&p, sent, Some(3), "v1");
+        t.on_frame(&p, &frame(3, 1, "active"));
+        assert_eq!(t.progress, None);
+        p.items[1].alt -= 5.0;
+        t.apply(&p);
+        assert!(t.progress.is_some(), "undone, it is");
     }
 }

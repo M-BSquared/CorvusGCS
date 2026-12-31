@@ -20,7 +20,7 @@ use super::common::{
 };
 use super::missions::MissionItem;
 use super::targeted;
-use crate::dialect::{is_ground_vehicle, plugin_position_commands, Action, Dialect, ModeCommand};
+use crate::dialect::{is_ground_vehicle, plugin_position_commands, Action, Dialect, ModeCommand, Stack};
 use crate::priority_lock::PriorityLock;
 
 /// How long to watch for the arm or disarm to show up in telemetry: six
@@ -199,6 +199,9 @@ impl FlightEngine {
     pub fn wait_for_armed_state(&self, host: &dyn FlightHost, armed: bool, timeout: f64) -> bool {
         let deadline = host.now() + timeout;
         while host.now() < deadline {
+            if host.stopping() {
+                return false;
+            }
             let snap = host.snapshot();
             if snap.connected && snap.armed == armed {
                 return true;
@@ -213,12 +216,21 @@ impl FlightEngine {
     /// telemetry lags the vehicle, and the wait for the vehicle's own report
     /// runs outside the lock.
     pub fn arm(&self, host: &dyn FlightHost, arm: bool) -> bool {
+        self.arm_unless(host, arm, None)
+    }
+
+    /// `arm` as a step of a sequence: with the lock in hand it looks once more
+    /// whether an abort ran since the mark, which may have gone first.
+    fn arm_unless(&self, host: &dyn FlightHost, arm: bool, sequence: Option<(u64, &str)>) -> bool {
         let verdict = {
             let _gate = if arm {
                 host.lock().lock()
             } else {
                 host.lock().priority()
             };
+            if sequence.is_some_and(|(mark, action)| self.sequence_interrupted(host, mark, action)) {
+                return false;
+            }
             self.arm_command(host, arm)
         };
         match verdict {
@@ -266,6 +278,35 @@ impl FlightEngine {
         let completed = if arm { "Armed" } else { "Disarmed" };
         host.console("ARM", &format!("{completed} successfully"), "success");
         true
+    }
+
+    /// PX4 keeps the mode a refused takeoff or mission start put it in, and
+    /// the next arming would then fly it. Back to the mode from before, while
+    /// the vehicle says it is disarmed and still in that one.
+    fn leave_refused_mode(&self, host: &dyn FlightHost, before: &str, entered: &str) {
+        let error = host.last_error();
+        let back = if before == entered {
+            host.dialect().hold_mode(host.mav_type())
+        } else {
+            before
+        };
+        if before.is_empty() || back.is_empty() || host.dialect().stack() != Stack::Px4 {
+            return;
+        }
+        if !self.wait_for_mode(host, entered, MODE_CONFIRM_S) {
+            return;
+        }
+        // Whatever took over meanwhile may have chosen a mode of its own.
+        host.sleep(1.0);
+        if host.snapshot().mode != entered || !self.reports_armed_state(host, false) {
+            return;
+        }
+        if !self.set_mode(host, back) {
+            let text = format!("The vehicle is still in {entered} mode: it would fly as soon as it is armed");
+            host.console("MODE", &text, "warning");
+            host.store_warning(&text, "critical");
+        }
+        host.set_error(&error);
     }
 
     /// Is the aircraft off the ground? Its landed state first, else height
@@ -401,6 +442,7 @@ impl FlightEngine {
         let mark = host.lock().abort_mark();
         let nan = f64::NAN;
         let plan = host.dialect().takeoff_plan(mav);
+        let before = host.snapshot().mode;
         let (takeoff_alt, note) = if plan.altitude_frame == "relative" {
             (
                 altitude_agl,
@@ -458,15 +500,14 @@ impl FlightEngine {
                 return host.command_failure("Takeoff", result);
             }
             host.console("TAKEOFF", "Takeoff target accepted; arming …", "info");
-            if self.sequence_interrupted(host, mark, "Takeoff") {
-                return false;
-            }
-            if !self.arm(host, true) {
+            if self.sequence_interrupted(host, mark, "Takeoff") || !self.arm_unless(host, true, Some((mark, "Takeoff")))
+            {
+                self.leave_refused_mode(host, &before, "TAKEOFF");
                 return false;
             }
         } else {
             host.console("TAKEOFF", "Arming before takeoff …", "info");
-            if !self.arm(host, true) {
+            if !self.arm_unless(host, true, Some((mark, "Takeoff"))) {
                 return false;
             }
             if self.sequence_interrupted(host, mark, "Takeoff") {
@@ -474,6 +515,9 @@ impl FlightEngine {
             }
             let result = {
                 let _gate = host.lock().lock();
+                if self.sequence_interrupted(host, mark, "Takeoff") {
+                    return false;
+                }
                 self.command(host, takeoff, &params, 5.0, 1)
             };
             if result != accepted() {
@@ -756,6 +800,7 @@ impl FlightEngine {
         let (first, last) = dialect.mission_start_params(count);
         let arm_mode = dialect.mission_arm_mode(mav);
         let mut armed_here = false;
+        let before = host.snapshot();
         if !arm_mode.is_empty() && !host.snapshot().armed {
             let entered = if arm_mode == dialect.mission_mode() {
                 self.enter_mission_mode(host, action)
@@ -768,7 +813,7 @@ impl FlightEngine {
             if self.sequence_interrupted(host, mark, action) {
                 return false;
             }
-            if !self.arm(host, true) {
+            if !self.arm_unless(host, true, Some((mark, action))) {
                 return false;
             }
             armed_here = true;
@@ -778,6 +823,10 @@ impl FlightEngine {
         }
         let result = {
             let _gate = host.lock().lock();
+            // RTL, Land or Disarm may have gone first while this waited.
+            if self.sequence_interrupted(host, mark, action) {
+                return false;
+            }
             self.command(
                 host,
                 constant_or("MAV_CMD_MISSION_START", 300),
@@ -795,7 +844,11 @@ impl FlightEngine {
                 );
                 self.arm(host, false);
             }
-            return host.command_failure(action, result);
+            host.command_failure(action, result);
+            if arm_mode.is_empty() && !before.armed {
+                self.leave_refused_mode(host, &before.mode, dialect.mission_mode());
+            }
+            return false;
         }
         if !arm_mode.is_empty() {
             // ArduPilot's MISSION_START is itself the switch to AUTO, and the
@@ -990,8 +1043,13 @@ impl FlightEngine {
 
     /// Run the mission already on the vehicle; `count` is how many items were uploaded.
     pub fn start_mission(&self, host: &dyn FlightHost, count: i64) -> bool {
+        self.start_mission_since(host, count, host.lock().abort_mark())
+    }
+
+    /// `start_mission` as the end of an upload that began at `mark`: an RTL,
+    /// Land or Disarm pressed since then has taken the aircraft back.
+    pub fn start_mission_since(&self, host: &dyn FlightHost, count: i64, mark: u64) -> bool {
         host.set_error("");
-        let mark = host.lock().abort_mark();
         if count <= 0 {
             host.set_error("mission item count must be positive");
             return false;

@@ -22,6 +22,12 @@ const INSET: f32 = 14.0;
 const GAP: f32 = 8.0;
 const BTN: f32 = 34.0;
 
+/// How far from the map's right edge the rail, the search and the download
+/// buttons at the top reach.
+pub fn top_reserve() -> f32 {
+    INSET + 14.0 + 2.0 * GAP + 3.0 * btn()
+}
+
 /// A rail button's side: 34 px, or `--touch-target` in tablet mode.
 pub fn btn() -> f32 {
     if crate::app::touch::on() {
@@ -43,6 +49,8 @@ pub enum Item {
     Layers,
     Regions,
     ThreeD,
+    /// The last flight in the colours of its speed; there while `ui.speed_button` is on.
+    Speed,
     /// The flight view: the 3D map from the aircraft or behind it.
     Flight,
     Measure,
@@ -60,6 +68,7 @@ impl Item {
             Item::Layers => ("layers", "Map layers"),
             Item::Regions => ("frame", "Show downloaded areas"),
             Item::ThreeD => ("box", "3D mode"),
+            Item::Speed => ("gauge", "Colour the last flight by speed, once it has landed"),
             Item::Flight => ("eye", "Onboard view: the 3D map from the aircraft"),
             Item::Measure => ("ruler", "Measure a distance (click two points)"),
             Item::Camera => ("video", "Camera windows (set up under Setup, Video)"),
@@ -78,6 +87,7 @@ impl Item {
                 | Item::Regions
                 | Item::Measure
                 | Item::ThreeD
+                | Item::Speed
                 | Item::Flight
                 | Item::Camera
         )
@@ -115,6 +125,7 @@ fn items_all(measure: bool, planner: bool, camera: bool) -> Vec<Item> {
         Item::Layers,
         Item::Regions,
         Item::ThreeD,
+        Item::Speed,
         Item::Flight,
     ];
     if measure {
@@ -137,6 +148,10 @@ pub struct MapRail {
     pub measure: bool,
     /// Settings, Map: the downloaded areas button; off by default.
     pub regions_button: bool,
+    /// Settings, Map: the speed colours button (off by default) and the
+    /// onboard view button (on by default).
+    pub speed_button: bool,
+    pub onboard_button: bool,
     /// The mission planner's rail: Fit instead of 3D and the ruler, and the
     /// centre button goes to the aircraft without following it.
     pub planner: bool,
@@ -161,13 +176,21 @@ fn glass_box(painter: &egui::Painter, key: (&str, usize), r: Rect) {
 }
 
 impl MapRail {
+    /// Whether the settings leave a button in the rail.
+    fn offers(&self, item: Item) -> bool {
+        match item {
+            Item::Regions => self.regions_button,
+            Item::Speed => self.speed_button,
+            Item::Flight => self.onboard_button,
+            _ => true,
+        }
+    }
+
     /// Draws the rail and the two buttons inside `area` (the map view).
     pub fn show(&mut self, ui: &mut egui::Ui, area: Rect, map: &mut Map, state: &Value) {
         let painter = ui.painter().clone();
         let mut list = items(self.measure, self.planner, !self.cameras.list.is_empty());
-        if !self.regions_button {
-            list.retain(|i| *i != Item::Regions);
-        }
+        list.retain(|i| self.offers(*i));
         let h = 12.0
             + list
                 .iter()
@@ -221,6 +244,7 @@ impl MapRail {
                 || (item == Item::Regions && map.regions_visible)
                 || (item == Item::Measure && map.measure.active)
                 || (item == Item::ThreeD && map.three_d() && !map.fly_mode().flies())
+                || (item == Item::Speed && map.look.speed_colors)
                 || (item == Item::Flight && (map.fly_mode().flies() || map.pip_on))
                 || (item == Item::Camera && !self.open_cameras.is_empty());
             let (fill, color) = if active {
@@ -257,6 +281,7 @@ impl MapRail {
                             map.tilt_three_d(on);
                         }
                     }
+                    Item::Speed => map.look.speed_colors = !map.look.speed_colors,
                     Item::Flight => {
                         if map.fly_mode().flies() {
                             map.set_fly_mode(ui.ctx(), crate::map3d::fly::Mode::Map);
@@ -470,7 +495,7 @@ mod tests {
 
     #[test]
     fn the_rail_as_map_js_builds_it() {
-        assert_eq!(items(true, false, false).len(), 9);
+        assert_eq!(items(true, false, false).len(), 10);
         assert_eq!(*items(false, false, false).last().unwrap(), Item::Flight);
         assert_eq!(items(true, false, false)[3], Item::Divider);
         assert_eq!(
@@ -488,6 +513,23 @@ mod tests {
         );
         assert!(Item::Layers.works() && Item::Regions.works() && Item::Measure.works() && Item::ThreeD.works());
         assert!(Item::Flight.works());
+    }
+
+    #[test]
+    fn the_settings_take_buttons_off_the_rail_and_put_them_on() {
+        let shown = |rail: &MapRail| -> Vec<Item> {
+            let list = items(false, false, false).into_iter();
+            list.filter(|i| rail.offers(*i)).skip(4).collect()
+        };
+        let mut rail = MapRail {
+            onboard_button: true,
+            ..Default::default()
+        };
+        assert_eq!(shown(&rail), [Item::Layers, Item::ThreeD, Item::Flight]);
+        rail.speed_button = true;
+        assert_eq!(shown(&rail), [Item::Layers, Item::ThreeD, Item::Speed, Item::Flight]);
+        rail.onboard_button = false;
+        assert_eq!(shown(&rail), [Item::Layers, Item::ThreeD, Item::Speed]);
     }
 
     #[test]

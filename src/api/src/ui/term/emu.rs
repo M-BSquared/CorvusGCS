@@ -149,6 +149,19 @@ impl Screen {
         while self.grid.len() < rows {
             self.grid.push(vec![Cell::default(); cols]);
         }
+        // The shell's screen behind a full screen program comes back in this size.
+        if let Some((mut saved, (x, y))) = self.main.take() {
+            let over = saved.len().saturating_sub(rows);
+            for mut line in saved.drain(..over).collect::<Vec<_>>() {
+                line.resize(cols, Cell::default());
+                self.push_scrollback(line);
+            }
+            for line in saved.iter_mut() {
+                line.resize(cols, Cell::default());
+            }
+            saved.resize(rows, vec![Cell::default(); cols]);
+            self.main = Some((saved, (x, y.saturating_sub(over))));
+        }
         self.cols = cols;
         self.rows = rows;
         self.top = 0;
@@ -638,5 +651,19 @@ mod tests {
         e.feed(b"\x1b[5;9H");
         e.screen.resize(4, 2);
         assert!(e.screen.x < 4 && e.screen.y < 2);
+    }
+
+    #[test]
+    fn a_resize_behind_a_full_screen_program_is_there_when_it_ends() {
+        for (cols, rows) in [(20, 8), (4, 2), (20, 2), (4, 8)] {
+            let mut e = Emulator::new(10, 4);
+            e.feed(b"one\r\ntwo\r\n$ \x1b[?1049hvim");
+            e.screen.resize(cols, rows);
+            e.feed(b"\x1b[?1049l");
+            for y in 0..rows {
+                assert_eq!(e.screen.line_at(0, y).len(), cols);
+            }
+            e.feed(b"\x1b[2Jabcdefghijklmnopqrstuvwxyz\r\n\r\n\r\n");
+        }
     }
 }

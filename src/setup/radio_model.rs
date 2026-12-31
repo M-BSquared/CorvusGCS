@@ -510,11 +510,22 @@ impl Measurement {
             .into_iter()
             .map(|channel| {
                 let (min, max) = (self.min[&channel], self.max[&channel]);
-                let trim = match self.centre.get(&channel) {
-                    None => js_round((min + max) / 2.0),
-                    Some(c) => c.clamp(min, max),
-                };
                 let stick = by_channel.get(&channel);
+                let throttle = self.sticks.get("throttle").is_some_and(|m| m.channel == channel);
+                // PX4 scales a channel from its trim to either end. A switch
+                // rests at an end, so its resting pulse as trim leaves it no
+                // travel on one side; the throttle has its zero at the bottom.
+                let trim = match (stick, self.centre.get(&channel)) {
+                    (Some(s), _) if throttle => {
+                        if s.reversed {
+                            max
+                        } else {
+                            min
+                        }
+                    }
+                    (Some(_), Some(c)) => c.clamp(min, max),
+                    _ => js_round((min + max) / 2.0),
+                };
                 ReviewRow {
                     channel,
                     min,
@@ -817,8 +828,9 @@ mod tests {
         let rows = m.review_rows();
         let ch: Vec<u32> = rows.iter().map(|r| r.channel).collect();
         assert_eq!(ch, [1, 2, 3, 5]);
-        // the centre 1990 is above channel 2's own top of 1950, and 900 below channel 3's 1000
-        assert_eq!((rows[1].trim, rows[2].trim), (1950.0, 1000.0));
+        // channel 2 is a switch: the middle of its travel, wherever it rested.
+        // channel 3 is a throttle that runs backwards: its zero is the top.
+        assert_eq!((rows[1].trim, rows[2].trim), (1475.0, 2000.0));
         assert_eq!(rows[0].trim, 1500.0);
         // channel 5 never had a centre captured: the middle of its travel
         assert_eq!(rows[3].trim, 1200.0);
@@ -913,5 +925,21 @@ mod tests {
             "Push the pitch stick all the way FORWARD (nose down) and hold it."
         );
         assert_eq!(STICKS[0].param, "RC_MAP_THROTTLE");
+    }
+
+    #[test]
+    fn a_switch_keeps_travel_on_both_sides_and_the_throttle_starts_at_its_end() {
+        let mut m = Measurement::default();
+        m.centre.extend([(3, 1012.0), (5, 1000.0)]);
+        m.min.extend([(3, 1000.0), (5, 1000.0)]);
+        m.max.extend([(3, 2000.0), (5, 2000.0)]);
+        let stick = Measured {
+            channel: 3,
+            reversed: false,
+        };
+        m.sticks.insert("throttle", stick);
+        let rows = m.review_rows();
+        assert_eq!(rows[0].trim, 1000.0, "exactly the minimum, not where the stick stood");
+        assert_eq!(rows[1].trim, 1500.0, "a switch resting at its end");
     }
 }

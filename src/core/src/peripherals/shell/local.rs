@@ -30,6 +30,10 @@ pub const EARLY_EXIT_S: f64 = 1.0;
 /// How much of a background program's output is kept for that answer.
 pub const OUTPUT_TAIL: usize = 4096;
 pub const TERM_TIMEOUT_S: f64 = 2.0;
+/// How long typed input waits for a program that takes none of it: as long as
+/// the interface waits for the answer.
+#[cfg(unix)]
+const WRITE_LIMIT: Duration = Duration::from_secs(10);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -351,7 +355,9 @@ impl Utf8Decoder {
 
 #[cfg(unix)]
 mod pty {
+    use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::time::{Duration, Instant};
 
     /// A master side of a pty: closed when the last reference goes.
     pub struct Master(pub OwnedFd);
@@ -387,6 +393,8 @@ mod pty {
         unsafe {
             libc::fcntl(m, libc::F_SETFD, libc::FD_CLOEXEC);
             libc::fcntl(s, libc::F_SETFD, libc::FD_CLOEXEC);
+            // Only our side: a write to a full pty must not hold its caller.
+            libc::fcntl(m, libc::F_SETFL, libc::fcntl(m, libc::F_GETFL) | libc::O_NONBLOCK);
             Ok((Master(OwnedFd::from_raw_fd(m)), OwnedFd::from_raw_fd(s)))
         }
     }
@@ -415,6 +423,42 @@ mod pty {
         let rc = unsafe { libc::poll(&mut p, 1, ms) };
         rc > 0 && p.revents != 0
     }
+
+    /// Writes all of `data` to the non blocking `fd`, in order. Gives up when
+    /// nothing was taken for `limit`, or once `open` says the session ended.
+    pub fn write_all(fd: RawFd, mut data: &[u8], limit: Duration, open: &dyn Fn() -> bool) -> io::Result<()> {
+        let mut taken = Instant::now();
+        while !data.is_empty() {
+            if !open() {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            // SAFETY: writes from a live buffer to a descriptor the caller keeps open.
+            let n = unsafe { libc::write(fd, data.as_ptr() as *const _, data.len()) };
+            if n > 0 {
+                data = &data[n as usize..];
+                taken = Instant::now();
+                continue;
+            }
+            let e = io::Error::last_os_error();
+            match e.kind() {
+                io::ErrorKind::Interrupted if n < 0 => continue,
+                io::ErrorKind::WouldBlock if n < 0 => {}
+                _ if n < 0 => return Err(e),
+                _ => {}
+            }
+            if taken.elapsed() >= limit {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let mut p = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd.
+            unsafe { libc::poll(&mut p, 1, 100) };
+        }
+        Ok(())
+    }
 }
 
 struct LocalState {
@@ -434,6 +478,9 @@ struct Local {
     running: AtomicBool,
     error: Mutex<String>,
     size: Mutex<(u16, u16)>,
+    /// Held for a whole `send`, so two of them never mix.
+    #[cfg(unix)]
+    input: Mutex<()>,
     state: Mutex<LocalState>,
 }
 
@@ -477,6 +524,8 @@ impl LocalSession {
             running: AtomicBool::new(false),
             error: Mutex::new(String::new()),
             size: Mutex::new((80, 24)),
+            #[cfg(unix)]
+            input: Mutex::new(()),
             state: Mutex::new(LocalState {
                 child: None,
                 #[cfg(unix)]
@@ -671,18 +720,8 @@ impl Terminal for LocalSession {
                 st.master.clone()
             };
             let Some(master) = master else { return };
-            let mut payload = data.as_bytes();
-            while !payload.is_empty() {
-                // SAFETY: writes from a live buffer to a descriptor kept open by the Arc.
-                let n = unsafe { libc::write(master.fd(), payload.as_ptr() as *const _, payload.len()) };
-                if n < 0 {
-                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    break;
-                }
-                payload = &payload[n as usize..];
-            }
+            let _turn = lock(&self.0.input);
+            let _ = pty::write_all(master.fd(), data.as_bytes(), WRITE_LIMIT, &|| self.connected());
         }
         #[cfg(not(unix))]
         let _ = data;
@@ -734,6 +773,24 @@ pub struct LocalRunner {
     running: Mutex<indexmap::IndexMap<u32, Entry>>,
     closed: AtomicBool,
     early_exit: Duration,
+}
+
+/// Stops a program that never made it onto the list, and everything it started.
+fn end_program(child: &mut Child) {
+    #[cfg(unix)]
+    stop_session(child, libc::SIGTERM);
+    #[cfg(not(unix))]
+    stop_session(child, 0);
+}
+
+fn join_reader(reader: JoinHandle<()>) {
+    let end = Instant::now() + Duration::from_secs_f64(TERM_TIMEOUT_S);
+    while !reader.is_finished() && Instant::now() < end {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if reader.is_finished() {
+        let _ = reader.join();
+    }
 }
 
 impl Default for LocalRunner {
@@ -824,7 +881,7 @@ impl LocalRunner {
         }
         let child = cmd.spawn();
         drop(cmd);
-        let child = match child {
+        let mut child = match child {
             Ok(c) => c,
             Err(e) => return json!({"ok": false, "error": format!("It could not be started: {}", os_error_text(&e))}),
         };
@@ -853,19 +910,28 @@ impl LocalRunner {
         let reader = match reader {
             Ok(r) => r,
             Err(e) => {
-                let mut child = child;
-                let _ = child.kill();
+                end_program(&mut child);
                 return json!({"ok": false, "error": format!("It could not be started: {}", os_error_text(&e))});
             }
         };
+        let mut running = lock(&self.running);
+        // `shutdown` closes before it empties the list: what is not on it by
+        // then is stopped here.
+        if self.closed.load(Ordering::SeqCst) {
+            drop(running);
+            end_program(&mut child);
+            join_reader(reader);
+            return json!({"ok": false, "error": "Corvus is shutting down."});
+        }
         let child = Arc::new(Mutex::new(child));
-        lock(&self.running).insert(
+        running.insert(
             pid,
             Entry {
                 child: Arc::clone(&child),
                 reader,
             },
         );
+        drop(running);
         let end = Instant::now() + self.early_exit;
         let code = loop {
             if let Ok(Some(status)) = lock(&child).try_wait() {
@@ -944,5 +1010,88 @@ impl LocalRunner {
                 let _ = e.reader.join();
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_started_during_the_shutdown_is_not_left_behind() {
+        let r = LocalRunner::with_early_exit(Duration::from_millis(50));
+        let answer = thread::scope(|s| {
+            // Holds `run` between its first look at `closed` and the spawn.
+            let held = lock(&r.running);
+            let run = s.spawn(|| r.run("exec sleep 300", ""));
+            thread::sleep(Duration::from_millis(300));
+            r.closed.store(true, Ordering::SeqCst);
+            drop(held);
+            run.join().unwrap()
+        });
+        let left = r.count();
+        r.shutdown();
+        assert_eq!(answer["error"], "Corvus is shutting down.", "{answer}");
+        assert_eq!(left, 0);
+    }
+
+    fn raw_pty() -> (pty::Master, std::fs::File) {
+        use std::os::fd::AsRawFd;
+        let (master, slave) = pty::open(24, 80).unwrap();
+        // SAFETY: a zeroed termios is filled by tcgetattr before it is used.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(slave.as_raw_fd(), &mut t), 0);
+            libc::cfmakeraw(&mut t);
+            assert_eq!(libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &t), 0);
+        }
+        (master, std::fs::File::from(slave))
+    }
+
+    #[test]
+    fn input_nobody_reads_gives_up_and_ends_with_the_session() {
+        let (master, _slave) = raw_pty();
+        let data = vec![b'x'; 1 << 20];
+        let t0 = Instant::now();
+        let e = pty::write_all(master.fd(), &data, Duration::from_millis(300), &|| true).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        let open = AtomicBool::new(true);
+        thread::scope(|s| {
+            let write = s.spawn(|| {
+                pty::write_all(master.fd(), &data, Duration::from_secs(60), &|| {
+                    open.load(Ordering::SeqCst)
+                })
+            });
+            thread::sleep(Duration::from_millis(100));
+            open.store(false, Ordering::SeqCst);
+            assert_eq!(
+                write.join().unwrap().unwrap_err().kind(),
+                std::io::ErrorKind::BrokenPipe
+            );
+        });
+        assert!(t0.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_large_paste_reaches_a_slow_reader_whole_and_in_order() {
+        use std::io::Read;
+        let (master, mut slave) = raw_pty();
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let want = data.clone();
+        let reader = thread::spawn(move || {
+            let mut got = Vec::new();
+            let mut buf = [0u8; 700];
+            while got.len() < want.len() {
+                let n = slave.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                if got.len() % 7 == 0 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            got == want
+        });
+        pty::write_all(master.fd(), &data, Duration::from_secs(10), &|| true).unwrap();
+        assert!(reader.join().unwrap());
     }
 }

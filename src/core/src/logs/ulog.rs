@@ -1,9 +1,8 @@
 //! A minimal ULog reader (`ulog.py`): the header, the definitions, the
 //! topics a review asks for, the log messages and the dropouts.
 //!
-//! An ArduPilot DataFlash log reaches this reader too (it lands in the same
-//! folder) and is refused with the sentence Python gives, because it is a
-//! different container.
+//! An ArduPilot DataFlash log is a different container and is refused here with
+//! the sentence Python gave. The review asks [`super::dataflash`] for it first.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -116,6 +115,20 @@ pub enum Col {
 }
 
 impl Col {
+    /// Drops the first `n` rows.
+    pub fn drop_first(&mut self, n: usize) {
+        fn cut<T>(v: &mut Vec<T>, n: usize) {
+            v.drain(..n.min(v.len()));
+        }
+        match self {
+            Col::Int(v) => cut(v, n),
+            Col::Bool(v) => cut(v, n),
+            Col::Float(v) => cut(v, n),
+            Col::Str(v) => cut(v, n),
+            Col::Arr(v) => cut(v, n),
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Col::Int(v) => v.len(),
@@ -272,6 +285,8 @@ pub struct ULog {
     /// topic -> multi id -> field -> values
     pub data: BTreeMap<String, BTreeMap<u8, HashMap<String, Col>>>,
     pub truncated: bool,
+    /// Set when the topics were laid out from an ArduPilot DataFlash log.
+    pub dataflash: Option<super::dataflash::Dataflash>,
 }
 
 impl ULog {
@@ -374,17 +389,24 @@ fn is_padding(name: &str) -> bool {
     name.starts_with("_padding") || name.contains(".._padding")
 }
 
+/// The size of a ULog record is a 16 bit number.
+const MAX_RECORD_BYTES: usize = 65_535;
+/// How many nested parts one format may unfold to.
+const MAX_NESTED: usize = 20_000;
+
 fn build_layout(
     fields: &Format,
     formats: &HashMap<String, Format>,
     prefix: &str,
     depth: usize,
+    budget: &mut usize,
 ) -> Result<(Vec<Field>, usize), UlogError> {
     let mut out = Vec::new();
     let mut offset = 0usize;
     if depth > 6 {
         return Ok((out, offset));
     }
+    let too_large = || UlogError("a format describes more than a record can hold".into());
     for (type_, count, name) in fields {
         let full = format!("{prefix}{name}");
         let count_u = usize::try_from(*count).unwrap_or(0);
@@ -395,24 +417,30 @@ fn build_layout(
                 count: count_u,
                 offset,
             });
-            offset += prim.size() * count_u;
+            let end = prim.size().checked_mul(count_u).and_then(|n| n.checked_add(offset));
+            offset = end.filter(|n| *n <= MAX_RECORD_BYTES).ok_or_else(too_large)?;
             continue;
         }
         let Some(nested) = formats.get(type_) else {
             return Err(UlogError(format!("unknown field type {type_:?}")));
         };
         for index in 0..count_u {
+            // A format that holds itself would unfold without end.
+            *budget = budget.checked_sub(1).ok_or_else(too_large)?;
             let sub_prefix = if *count == 1 {
                 format!("{full}.")
             } else {
                 format!("{full}[{index}].")
             };
-            let (sub, size) = build_layout(nested, formats, &sub_prefix, depth + 1)?;
+            let (sub, size) = build_layout(nested, formats, &sub_prefix, depth + 1, budget)?;
             for mut f in sub {
                 f.offset += offset;
                 out.push(f);
             }
             offset += size;
+            if offset > MAX_RECORD_BYTES {
+                return Err(too_large());
+            }
         }
     }
     Ok((out, offset))
@@ -522,6 +550,30 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 /// A file cut short (power lost mid write) is not an error: everything up to
 /// the cut is returned with `truncated` set.
 pub fn read(blob: &[u8], topics: Option<&[&str]>) -> Result<ULog, UlogError> {
+    check_header(blob)?;
+    let mut log = ULog {
+        start_timestamp: u64_at(blob, 8).unwrap_or(0),
+        ..ULog::default()
+    };
+    let wanted: Option<std::collections::HashSet<&str>> = topics.map(|t| t.iter().copied().collect());
+
+    let mut layouts: HashMap<String, Arc<Layout>> = HashMap::new();
+    let mut subscriptions: HashMap<u16, Sink> = HashMap::new();
+    let truncated = each_message(blob, |msg_type, body| {
+        let _ = handle(
+            &mut log,
+            &mut layouts,
+            &mut subscriptions,
+            wanted.as_ref(),
+            msg_type,
+            body,
+        );
+    });
+    log.truncated = truncated;
+    Ok(log)
+}
+
+fn check_header(blob: &[u8]) -> Result<(), UlogError> {
     if blob.len() > MAX_FILE_BYTES {
         return Err(UlogError("log is too large to review".into()));
     }
@@ -536,14 +588,11 @@ pub fn read(blob: &[u8], topics: Option<&[&str]>) -> Result<ULog, UlogError> {
         }
         return Err(UlogError("not a ULog file".into()));
     }
-    let mut log = ULog {
-        start_timestamp: u64_at(blob, 8).unwrap_or(0),
-        ..ULog::default()
-    };
-    let wanted: Option<std::collections::HashSet<&str>> = topics.map(|t| t.iter().copied().collect());
+    Ok(())
+}
 
-    let mut layouts: HashMap<String, Arc<Layout>> = HashMap::new();
-    let mut subscriptions: HashMap<u16, Sink> = HashMap::new();
+/// Hands every message to `on`; true when the last one was cut short.
+fn each_message(blob: &[u8], mut on: impl FnMut(u8, &[u8])) -> bool {
     let total = blob.len();
     let mut offset = HEADER_BYTES;
 
@@ -553,21 +602,89 @@ pub fn read(blob: &[u8], topics: Option<&[&str]>) -> Result<ULog, UlogError> {
         let body_start = offset + 3;
         let body_end = body_start + size;
         if body_end > total {
-            log.truncated = true;
-            break;
+            return true;
         }
-        let body = &blob[body_start..body_end];
         offset = body_end;
-        let _ = handle(
-            &mut log,
-            &mut layouts,
-            &mut subscriptions,
-            wanted.as_ref(),
-            msg_type,
-            body,
-        );
+        on(msg_type, &blob[body_start..body_end]);
     }
-    Ok(log)
+    false
+}
+
+/// One instance of a topic, without its data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopicInfo {
+    pub name: String,
+    pub multi_id: u8,
+    pub count: u64,
+    /// The numeric fields and how many elements each has.
+    pub fields: Vec<(String, usize)>,
+}
+
+/// What a log holds: its topics, without decoding their data, and the
+/// parameters the vehicle flew with.
+pub fn catalog(blob: &[u8]) -> Result<(Vec<TopicInfo>, BTreeMap<String, f64>), UlogError> {
+    check_header(blob)?;
+    let mut formats: HashMap<String, Format> = HashMap::new();
+    let mut topics: Vec<TopicInfo> = Vec::new();
+    let mut ids: HashMap<u16, usize> = HashMap::new();
+    let mut params = BTreeMap::new();
+    each_message(blob, |kind, body| match kind {
+        b'F' => {
+            let (name, fields) = parse_format(&lossy(body));
+            formats.insert(name, fields);
+        }
+        b'A' => {
+            let (Some(&multi_id), Some(id)) = (body.first(), u16_at(body, 1)) else {
+                return;
+            };
+            let name = lossy(slice(body, 3, usize::MAX));
+            if let Some(at) = topics.iter().position(|t| t.name == name && t.multi_id == multi_id) {
+                ids.insert(id, at);
+                return;
+            }
+            let Some((flat, _)) = formats
+                .get(&name)
+                .and_then(|f| build_layout(f, &formats, "", 0, &mut { MAX_NESTED }).ok())
+            else {
+                return;
+            };
+            let fields = flat
+                .into_iter()
+                .filter(|f| f.prim != Prim::Char && f.name != "timestamp" && !is_padding(&f.name))
+                .map(|f| (f.name, f.count))
+                .collect();
+            ids.insert(id, topics.len());
+            topics.push(TopicInfo {
+                name,
+                multi_id,
+                count: 0,
+                fields,
+            });
+        }
+        b'D' => {
+            if let Some(at) = u16_at(body, 0).and_then(|id| ids.get(&id)) {
+                topics[*at].count += 1;
+            }
+        }
+        // `Q` carries the firmware's defaults, not what was set.
+        b'P' => {
+            let Some(&len) = body.first() else { return };
+            let key = lossy(slice(body, 1, 1 + usize::from(len)));
+            let Some((kind, name)) = key.split_once(' ') else {
+                return;
+            };
+            let value = match read_value(kind, slice(body, 1 + usize::from(len), usize::MAX)) {
+                Some(Scalar::Int(i)) => i as f64,
+                Some(Scalar::Float(f)) => f,
+                _ => return,
+            };
+            params.insert(name.to_string(), value);
+        }
+        _ => {}
+    });
+    topics.retain(|t| t.count > 0 && !t.fields.is_empty());
+    topics.sort_by(|a, b| (&a.name, a.multi_id).cmp(&(&b.name, b.multi_id)));
+    Ok((topics, params))
 }
 
 fn handle(
@@ -594,7 +711,7 @@ fn handle(
             }
             if !layouts.contains_key(&topic) {
                 let fields = log.formats.get(&topic)?;
-                let (flat, _) = build_layout(fields, &log.formats, "", 0).ok()?;
+                let (flat, _) = build_layout(fields, &log.formats, "", 0, &mut { MAX_NESTED }).ok()?;
                 layouts.insert(topic.clone(), Arc::new(compile(flat)));
             }
             log.data.entry(topic.clone()).or_default().entry(multi_id).or_default();

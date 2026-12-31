@@ -24,7 +24,7 @@
 //! back to the connection it came from. Every thread, socket and queue is
 //! released by [`Forwarder::stop`].
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -69,6 +69,10 @@ const ACCEPT_POLL: Duration = Duration::from_millis(50);
 const CORVUS_SYSTEM_ID: u8 = 254;
 
 type Addr = (String, u16);
+
+/// How many refused stations are remembered: a port scan or a peer that
+/// changes its port with every frame must not grow the list without end.
+const MAX_REFUSED_PEERS: usize = 256;
 
 fn text(addr: &Addr) -> String {
     format!("{}:{}", addr.0, addr.1)
@@ -296,7 +300,8 @@ struct State {
     dropped: u64,
     sysid_conflict: bool,
     refused: u64,
-    refused_peers: BTreeSet<Addr>,
+    /// The oldest first, at most [`MAX_REFUSED_PEERS`].
+    refused_peers: VecDeque<Addr>,
     loop_blocked: Option<Addr>,
     tcp_listener: Option<Arc<TcpListener>>,
     tcp_bound: Option<Addr>,
@@ -476,7 +481,7 @@ impl Forwarder {
             dropped: 0,
             sysid_conflict: false,
             refused: 0,
-            refused_peers: BTreeSet::new(),
+            refused_peers: VecDeque::new(),
             loop_blocked: None,
             tcp_listener: None,
             tcp_bound: None,
@@ -909,6 +914,8 @@ impl Forwarder {
         let targets = inner.targets();
         let st = lock(&inner.st);
         let running = st.sock.is_some() && !inner.stopping.load(Ordering::SeqCst);
+        let mut refused_from: Vec<&Addr> = st.refused_peers.iter().collect();
+        refused_from.sort();
         json!({
             "running": running,
             "host": cfg.host,
@@ -926,7 +933,7 @@ impl Forwarder {
             "dropped": st.dropped,
             "sysid_conflict": st.sysid_conflict,
             "commands_refused": st.refused,
-            "commands_refused_from": st.refused_peers.iter().map(text).collect::<Vec<_>>(),
+            "commands_refused_from": refused_from.into_iter().map(text).collect::<Vec<_>>(),
             "loop_blocked": st.loop_blocked.as_ref().map(text).unwrap_or_default(),
             "notice": if st.notice.is_empty() { Self::loop_text(&st) } else { st.notice.clone() },
             "error": st.error,
@@ -1775,7 +1782,14 @@ impl Inner {
         let first = {
             let mut st = lock(&self.st);
             st.refused += 1;
-            st.refused_peers.insert(addr.clone())
+            let first = !st.refused_peers.contains(addr);
+            if first {
+                if st.refused_peers.len() >= MAX_REFUSED_PEERS {
+                    st.refused_peers.pop_front();
+                }
+                st.refused_peers.push_back(addr.clone());
+            }
+            first
         };
         if !first {
             return;
@@ -1923,5 +1937,29 @@ mod tests {
         drop(out);
         peer.teardown();
         assert!(peer.gone.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_stations_refused_are_not_remembered_without_end() {
+        let said = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&said);
+        let logger: Logger = Arc::new(move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let fwd = Forwarder::new(ForwarderConfig::default(), None, None, logger);
+        let before = said.load(Ordering::SeqCst);
+        for port in 1..=1000 {
+            fwd.inner.note_command_refused(&("192.0.2.1".into(), port));
+            fwd.inner.note_command_refused(&("192.0.2.1".into(), port));
+        }
+        assert_eq!(said.load(Ordering::SeqCst) - before, 1000, "each is said once");
+        let status = fwd.status();
+        assert_eq!(status["commands_refused"], 2000);
+        let from = status["commands_refused_from"].as_array().unwrap();
+        assert_eq!(from.len(), 256);
+        assert_eq!(
+            (&from[0], &from[255]),
+            (&json!("192.0.2.1:745"), &json!("192.0.2.1:1000"))
+        );
     }
 }

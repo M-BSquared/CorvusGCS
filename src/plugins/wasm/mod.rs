@@ -362,7 +362,7 @@ impl Inner {
                     .unwrap_or(Ret::Unsupported(wire::Empty {})),
             ),
             Err(why) => {
-                self.streams.clear();
+                self.streams.drain().for_each(|(_, s)| s.retire());
                 self.fetches.clear();
                 self.scan = None;
                 panic!("{why}");
@@ -578,7 +578,9 @@ impl Inner {
             }
             Effect::Subscribe(ask) => self.subscribe(ask, h),
             Effect::Unsubscribe(s) => {
-                self.streams.remove(&s.id);
+                if let Some(stream) = self.streams.remove(&s.id) {
+                    stream.retire();
+                }
             }
             Effect::Fetch(ask) => self.fetch(ask, h),
             Effect::CancelFetch(f) => {

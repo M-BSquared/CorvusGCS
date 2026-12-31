@@ -220,6 +220,9 @@ pub struct SetupPage {
     /// Settings, Layout, Always show Betaflight: the Betaflight tile stays on
     /// the overview without a Betaflight aircraft.
     pub betaflight_always: bool,
+    /// The vehicle the open page is about.
+    vehicle: String,
+    connected: bool,
 }
 
 impl SetupPage {
@@ -233,6 +236,8 @@ impl SetupPage {
             video_windows: VideoWindows::default(),
             caps: Default::default(),
             betaflight_always: false,
+            vehicle: String::new(),
+            connected: true,
         }
     }
 
@@ -297,38 +302,81 @@ impl SetupPage {
         self.initial_scroll = Some(px);
     }
 
+    /// An open page belongs to the vehicle it was read from: its values, what
+    /// was typed and the "propellers are off" tick say nothing about another
+    /// one, so the page starts over when the vehicle changes. A vehicle that
+    /// comes back on the same link may be another airframe with the same id,
+    /// so its settings are read again too. True when the page started over.
+    fn follow_vehicle(&mut self, state: &Value, ctx: &egui::Context) -> bool {
+        let connected = state.get("connected") == Some(&Value::Bool(true));
+        let before = std::mem::replace(&mut self.connected, connected);
+        let returned = connected && !before;
+        let id = state.get("vehicle_id").and_then(Value::as_str).unwrap_or("");
+        let changed = !id.is_empty() && id != self.vehicle;
+        if changed {
+            self.vehicle = id.to_string();
+        }
+        let sensor = match &self.view {
+            View::Safety(p) => p.sensor_open().map(str::to_string),
+            _ => None,
+        };
+        let page = match &self.view {
+            View::Safety(_) => "safety",
+            View::Motors(_) => "motors",
+            View::Battery(_) => "battery",
+            View::Tuning(_) => "tuning",
+            View::RemoteId(_) => "remoteid",
+            View::Radio(p) if changed || !p.in_wizard() => "control",
+            View::Parameters(_) if changed => "parameters",
+            View::Calibration(_) if changed => "calibration",
+            View::FirstSetup(_) if changed => "firstsetup",
+            _ => return false,
+        };
+        if !changed && !returned {
+            return false;
+        }
+        // The old page lets go of its streams before the new one asks for them.
+        self.view = View::Tiles;
+        match sensor {
+            Some(sensor) => self.open(&format!("{page}:{sensor}"), ctx),
+            None => self.open(page, ctx),
+        }
+        true
+    }
+
     /// Opens a tile's page, as clicking it does.
     pub fn open(&mut self, id: &str, ctx: &egui::Context) {
+        let server = self.server.for_vehicle(&self.vehicle);
         let (id, sensor) = match id.split_once(':') {
             Some((page, sensor)) => (page, Some(sensor)),
             None => (id, None),
         };
         self.view = match id {
-            "parameters" => View::Parameters(Box::new(ParamsPage::new(self.server.clone(), ctx))),
+            "parameters" => View::Parameters(Box::new(ParamsPage::new(server.clone(), ctx))),
             "safety" => {
-                let mut page = SafetyPage::new(self.server.clone(), ctx, self.env.clone());
+                let mut page = SafetyPage::new(server.clone(), ctx, self.env.clone());
                 if let Some(sensor) = sensor {
                     page.open_sensor(sensor);
                 }
                 View::Safety(Box::new(page))
             }
-            "motors" => View::Motors(Box::new(MotorsPage::new(self.server.clone(), ctx))),
-            "battery" => View::Battery(Box::new(BatteryPage::new(self.server.clone(), ctx))),
-            "calibration" => View::Calibration(Box::new(CalibrationPage::new(self.server.clone(), ctx))),
-            "control" => View::Radio(Box::new(RadioPage::new(self.server.clone(), ctx))),
-            "tuning" => View::Tuning(Box::new(TuningPage::new(self.server.clone(), ctx))),
-            "rtk" => View::Rtk(Box::new(RtkPage::new(self.server.clone(), ctx))),
-            "firmware" => View::Firmware(Box::new(FirmwarePage::new(self.server.clone(), ctx))),
+            "motors" => View::Motors(Box::new(MotorsPage::new(server.clone(), ctx))),
+            "battery" => View::Battery(Box::new(BatteryPage::new(server.clone(), ctx))),
+            "calibration" => View::Calibration(Box::new(CalibrationPage::new(server.clone(), ctx))),
+            "control" => View::Radio(Box::new(RadioPage::new(server.clone(), ctx))),
+            "tuning" => View::Tuning(Box::new(TuningPage::new(server.clone(), ctx))),
+            "rtk" => View::Rtk(Box::new(RtkPage::new(server.clone(), ctx))),
+            "firmware" => View::Firmware(Box::new(FirmwarePage::new(server.clone(), ctx))),
             "firstsetup" => View::FirstSetup(Box::new(FirstSetupPage::new(
-                self.server.clone(),
+                server.clone(),
                 self.env.clone(),
                 ctx,
                 None,
             ))),
-            "video" => View::Video(Box::new(VideoPage::new(self.server.clone(), ctx))),
-            "sik" => View::Sik(Box::new(SikPage::new(self.server.clone(), ctx))),
-            "betaflight" => View::Betaflight(Box::new(BetaflightPage::new(self.server.clone(), ctx))),
-            "remoteid" => View::RemoteId(Box::new(RemoteIdPage::new(self.server.clone(), ctx))),
+            "video" => View::Video(Box::new(VideoPage::new(server.clone(), ctx))),
+            "sik" => View::Sik(Box::new(SikPage::new(server.clone(), ctx))),
+            "betaflight" => View::Betaflight(Box::new(BetaflightPage::new(server.clone(), ctx))),
+            "remoteid" => View::RemoteId(Box::new(RemoteIdPage::new(server.clone(), ctx))),
             other => match TILES.iter().find(|t| t.0 == other) {
                 Some(t) => View::Elsewhere(t.2),
                 None => View::Tiles,
@@ -340,7 +388,7 @@ impl SetupPage {
     /// detector's dialog does.
     pub fn open_first_setup(&mut self, step: &str, ctx: &egui::Context) {
         self.view = View::FirstSetup(Box::new(FirstSetupPage::new(
-            self.server.clone(),
+            self.server.for_vehicle(&self.vehicle),
             self.env.clone(),
             ctx,
             Some(step),
@@ -399,6 +447,7 @@ impl SetupPage {
         checklist: &mut crate::setup::checklist::Checklist,
     ) {
         pagekit::background(ui, rect);
+        self.follow_vehicle(state, ui.ctx());
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         child.set_clip_rect(rect);
         let mut area = egui::ScrollArea::vertical()
@@ -426,7 +475,8 @@ impl SetupPage {
                     );
                     let caps = self.caps.get(ui.ctx(), &self.server, state).clone();
                     let betaflight = betaflight_tile_shown(betaflight_connected(state), self.betaflight_always);
-                    y = grid(ui, x, y, w, &mut self.view, &self.server, &self.env, &caps, betaflight);
+                    let server = self.server.for_vehicle(&self.vehicle);
+                    y = grid(ui, x, y, w, &mut self.view, &server, &self.env, &caps, betaflight);
                 }
                 View::Parameters(_)
                 | View::Safety(_)
@@ -665,6 +715,28 @@ fn grid(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_open_page_starts_over_for_another_vehicle_and_for_one_that_came_back() {
+        let ctx = egui::Context::default();
+        let mut page = SetupPage::new(Server::local(1), geofence::Env::new(Value::Null));
+        let state = |id: &str, up: bool| json!({"connected": up, "vehicle_id": id});
+        page.follow_vehicle(&state("main:1", true), &ctx);
+        page.open("motors", &ctx);
+        assert!(!page.follow_vehicle(&state("main:1", true), &ctx), "nothing happened");
+        assert!(page.follow_vehicle(&state("main:2", true), &ctx));
+        assert!(page.is_on("motors"), "the same page, about the other one");
+        assert_eq!(page.vehicle, "main:2");
+        assert!(
+            !page.follow_vehicle(&state("main:2", false), &ctx),
+            "a lost link keeps the page"
+        );
+        assert!(page.follow_vehicle(&state("main:2", true), &ctx));
+        // Flashing takes the link down on purpose.
+        page.open("firmware", &ctx);
+        page.follow_vehicle(&state("main:2", false), &ctx);
+        assert!(!page.follow_vehicle(&state("main:2", true), &ctx));
+    }
 
     #[test]
     fn the_betaflight_tile_follows_the_aircraft_unless_the_operator_asked_for_it_always() {

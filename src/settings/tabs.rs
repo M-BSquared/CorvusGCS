@@ -67,6 +67,13 @@ const NOTIFICATIONS: Sw = ui_sw(
     "Coloured bars above and below the level icon on a notification: blue for info, amber for a warning, red for a fault. Off by default. The icon already carries the level in its colour. Turn them on to underline it.",
 );
 
+const CENTRED: Sw = ui_sw(
+    "confirm_centred",
+    true,
+    "Flight requests in the middle",
+    "Flying a mission, takeoff, landing and other requests of an AI client that move the vehicle, and erasing data, are asked in a dialog in the middle of the screen with the rest blurred. Off: they are asked in a card in the top right corner, like other questions. In both places Y says yes and X says no.",
+);
+
 const TOP_BAR_DOTS: Sw = ui_sw(
     "topbar_status_dots",
     false,
@@ -185,6 +192,20 @@ pub(super) const REGIONS: Sw = ui_sw(
     "Off (the default), the map's right-hand bar has no button for the downloaded areas. You can still outline them from the Offline map dialog, under Downloaded areas. On, the button sits in the bar and switches the outlines on and off.",
 );
 
+pub(super) const SPEED_BUTTON: Sw = ui_sw(
+    "speed_button",
+    false,
+    "Show the speed colours button",
+    "Off (the default), the speed colours of the last flight are switched here only, under Flown track. On, a button below the 3D button on the Home map switches them on and off.",
+);
+
+pub(super) const ONBOARD_BUTTON: Sw = ui_sw(
+    "onboard_button",
+    true,
+    "Show the onboard view button",
+    "On (the default), the eye button on the Home map opens the onboard view, the 3D map from the aircraft. Off, the button is gone. An onboard view that is open stays open until you close it.",
+);
+
 const APP_ICON: [Sw; 2] = [
     ui_sw(
         "inverted_app_icon",
@@ -291,7 +312,9 @@ impl SettingsPage {
         });
         form::section(ui, f, "Windows and notifications", |ui, f| {
             self.windows_card(ui, f);
-            form::card(ui, f, "Notifications", |ui, f| self.switches(ui, f, &[NOTIFICATIONS]));
+            form::card(ui, f, "Notifications", |ui, f| {
+                self.switches(ui, f, &[CENTRED, NOTIFICATIONS])
+            });
         });
     }
 
@@ -356,13 +379,14 @@ impl SettingsPage {
                     },
                 );
                 if let Some((i, released)) = moved {
-                    let v = json!(model::GAIN_STEPS[i].0);
+                    let patch = model::patch("controls", "key_gain", json!(model::GAIN_STEPS[i].0));
                     if released {
-                        if i != cur {
-                            self.write(ui.ctx(), model::patch("controls", "key_gain", v), true);
+                        let dragged = self.let_go();
+                        if dragged || i != cur {
+                            self.write(ui.ctx(), patch, true);
                         }
                     } else if i != cur {
-                        model::merge(&mut self.cfg, &model::patch("controls", "key_gain", v));
+                        self.slide(&patch);
                     }
                 }
             });
@@ -471,16 +495,31 @@ impl SettingsPage {
         if let Some((i, released)) = moved {
             let patch = model::patch("ui", "scale", json!(model::SCALE_STEPS[i].0));
             if released {
-                if i != cur || (model::SCALE_STEPS[i].0 - scale).abs() > f32::EPSILON {
+                let dragged = self.let_go();
+                if dragged || i != cur || (model::SCALE_STEPS[i].0 - scale).abs() > f32::EPSILON {
                     let undo = model::merge(&mut self.cfg, &patch);
                     self.sync_effects();
                     self.post(ui.ctx(), patch, undo, false);
                 }
             } else if i != cur {
-                model::merge(&mut self.cfg, &patch);
+                self.slide(&patch);
                 self.sync_effects();
             }
         }
+    }
+
+    /// Shows a dragged slider's value without writing it, and remembers what was there.
+    pub(super) fn slide(&mut self, patch: &Value) {
+        let before = model::merge(&mut self.cfg, patch);
+        self.slid.get_or_insert(before);
+    }
+
+    /// The slider was let go: puts back what it replaced, so the write that
+    /// follows has the real value to return to. True when it was dragged.
+    pub(super) fn let_go(&mut self) -> bool {
+        let Some(before) = self.slid.take() else { return false };
+        model::merge(&mut self.cfg, &before);
+        true
     }
 
     /// Tablet mode. Unlike everything else on this page it is not in the
@@ -572,11 +611,14 @@ mod tests {
             .chain([
                 &MISSION,
                 &BETAFLIGHT,
+                &CENTRED,
                 &NOTIFICATIONS,
                 &TOP_BAR_DOTS,
                 &COMPASS,
                 &MEASURE,
                 &REGIONS,
+                &SPEED_BUTTON,
+                &ONBOARD_BUTTON,
             ])
         {
             assert!(!keys.contains(&s.key), "{}", s.key);
@@ -588,21 +630,31 @@ mod tests {
             );
         }
         let by = |k: &str| {
-            [&MISSION, &BETAFLIGHT, &MEASURE, &REGIONS, &COMPASS, &TOP_BAR_DOTS]
-                .into_iter()
-                .chain(&SIDE_PANEL)
-                .chain(&HUD)
-                .chain(&TRACK)
-                .chain(&TOP_BAR_BLOCKS)
-                .find(|s| s.key == k)
-                .unwrap()
-                .default
+            [
+                &MISSION,
+                &BETAFLIGHT,
+                &MEASURE,
+                &REGIONS,
+                &SPEED_BUTTON,
+                &ONBOARD_BUTTON,
+                &COMPASS,
+                &TOP_BAR_DOTS,
+            ]
+            .into_iter()
+            .chain(&SIDE_PANEL)
+            .chain(&HUD)
+            .chain(&TRACK)
+            .chain(&TOP_BAR_BLOCKS)
+            .find(|s| s.key == k)
+            .unwrap()
+            .default
         };
         assert!(!by("mission_page") && by("measure_tool") && by("console_tab") && by("ssh_tab"));
         assert!(
             !by("betaflight_always"),
             "Betaflight shows only with a Betaflight aircraft by default"
         );
+        assert!(by("onboard_button") && !by("speed_button") && !by("regions_button"));
         assert!(by("flight_hud") && !by("hud_square") && !by("compass_nose_up"));
         assert!(
             by("track_earlier_flights") && !by("track_rainbow") && !by("track_clear_on_restart") && by("track_in_air")

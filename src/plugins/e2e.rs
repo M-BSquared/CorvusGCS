@@ -412,7 +412,7 @@ impl Window {
         let mut out = ctx.run_ui(raw, |ui| {
             reg.show_cards(ui, testlib::AREA, &state);
             if let Some(mcp) = mcp {
-                mcp.show(ui.ctx(), None, 0.0);
+                mcp.show(ui.ctx(), None, egui::Vec2::ZERO);
             }
         });
         out.textures_delta.set.clear();

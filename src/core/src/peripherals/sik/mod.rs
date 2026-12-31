@@ -35,10 +35,10 @@ impl SikHost for VehicleSikHost {
             .unwrap_or_default()
     }
 
-    /// The bridge does not say whether its cycle is live, only whether it is
-    /// connected: a link that is still connecting is left as it is.
+    /// Running, not connected: a link that is still looking for its vehicle
+    /// holds the port as well, and has to be started again afterwards.
     fn link_running(&self) -> bool {
-        self.vehicle.handles(MAIN_LINK).is_some_and(|h| h.bridge.is_connected())
+        self.vehicle.handles(MAIN_LINK).is_some_and(|h| h.bridge.is_running())
     }
 
     fn stop_link(&self) {
@@ -47,15 +47,11 @@ impl SikHost for VehicleSikHost {
         }
     }
 
-    /// The bridge keeps the connection string it was made with, so it can come
-    /// back on the same one only; a new baud needs `Bridge::set_connection`.
     fn restart_link(&self, conn: &str) -> Result<(), String> {
         let Some(h) = self.vehicle.handles(MAIN_LINK) else {
             return Err("there is no link".into());
         };
-        if h.bridge.connection_string() != conn {
-            return Err(format!("the link cannot be moved to {conn} yet"));
-        }
+        h.bridge.set_connection(conn)?;
         h.bridge.start();
         Ok(())
     }

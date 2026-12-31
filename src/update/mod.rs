@@ -152,7 +152,8 @@ impl Update {
         }
         let mut hit = None;
         let note = self.note.clone();
-        let closed = modal::show(ctx, "update", Size::Lg, "Update available", |ui, x, y, w| {
+        let how = modal::Ask::CORNER;
+        let closed = modal::ask(ctx, "update", Size::Lg, "Update available", how, |ui, x, y, w| {
             let mut y = y;
             let lead = kit::wrapped(
                 ui,
@@ -216,7 +217,7 @@ impl Update {
                     Button::new("Open release", Variant::Primary).icon("download"),
                     Button::new("Copy link", Variant::Secondary),
                     Button::new("Skip this version", Variant::Secondary),
-                    Button::new("Later", Variant::Secondary),
+                    Button::new("Later", Variant::Secondary).reject(),
                 ],
             );
             hit = h;

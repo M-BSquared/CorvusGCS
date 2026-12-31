@@ -81,6 +81,8 @@ struct Shared {
     conn_str: Mutex<String>,
     header_written: AtomicBool,
     failed: AtomicBool,
+    /// The writer thread did not end in time and may hold `file` for as long as the disk is stuck.
+    stuck: AtomicBool,
     max_queue: usize,
     on_failure: Box<dyn Fn(&str) + Send + Sync>,
 }
@@ -198,6 +200,7 @@ impl TlogWriter {
             conn_str: Mutex::new(String::new()),
             header_written: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            stuck: AtomicBool::new(false),
             max_queue: max_queue.max(1),
             on_failure: Box::new(on_failure),
         });
@@ -256,7 +259,14 @@ impl TlogWriter {
             }
             if thread.is_finished() {
                 let _ = thread.join();
+            } else {
+                self.shared.stuck.store(true, Ordering::SeqCst);
             }
+        }
+        // The thread writes the header and closes the file itself once the disk
+        // answers. Waiting for it here would hold the shutdown.
+        if self.shared.stuck.load(Ordering::SeqCst) {
+            return;
         }
         // Best effort final header, flush and close, so a failing disk cannot
         // skip the close and leak the descriptor.

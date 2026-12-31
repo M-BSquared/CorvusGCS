@@ -377,8 +377,11 @@ fn api_run(core: &Core, req: &Request) -> Response {
             if username.is_empty() {
                 username = str_of(s, "username").to_string();
             }
-            password = Some(str_of(s, "password").to_string()).filter(|p| !p.is_empty());
-            key_path = Some(str_of(s, "key_path").to_string()).filter(|p| !p.is_empty());
+            // The password belongs to the computer it was saved for.
+            if host.eq_ignore_ascii_case(str_of(s, "host")) {
+                password = Some(str_of(s, "password").to_string()).filter(|p| !p.is_empty());
+                key_path = Some(str_of(s, "key_path").to_string()).filter(|p| !p.is_empty());
+            }
         }
     }
     let from_saved = !name.is_empty() && saved.is_some();

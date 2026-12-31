@@ -20,7 +20,7 @@ mod tabs;
 use std::collections::HashMap;
 
 use eframe::egui;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::data::units::Units;
 use crate::net::bg::Pending;
@@ -42,6 +42,8 @@ pub struct Effects {
     pub betaflight_always: bool,
     pub measure_tool: bool,
     pub regions_button: bool,
+    pub speed_button: bool,
+    pub onboard_button: bool,
     pub console_tab: bool,
     pub ssh_tab: bool,
     pub base_layer: String,
@@ -54,6 +56,7 @@ pub struct Effects {
     pub rangefinder: bool,
     pub flight_bar_shrink: bool,
     pub notification_marks: bool,
+    pub confirm_centred: bool,
     pub takeoff_land_split: bool,
     pub updates_check: bool,
     pub plugin_updates: bool,
@@ -78,6 +81,8 @@ impl Effects {
             betaflight_always: model::flag(cfg, "ui", "betaflight_always", false),
             measure_tool: model::flag(cfg, "ui", "measure_tool", true),
             regions_button: model::flag(cfg, "ui", "regions_button", false),
+            speed_button: model::flag(cfg, "ui", "speed_button", false),
+            onboard_button: model::flag(cfg, "ui", "onboard_button", true),
             console_tab: model::flag(cfg, "ui", "console_tab", true),
             ssh_tab: model::flag(cfg, "ui", "ssh_tab", true),
             base_layer: model::text(cfg, "map", "base_layer").to_string(),
@@ -90,6 +95,7 @@ impl Effects {
             rangefinder: model::flag(cfg, "ui", "topbar_show_rangefinder", false),
             flight_bar_shrink: model::flag(cfg, "ui", "flight_bar_shrink", false),
             notification_marks: model::flag(cfg, "ui", "notification_marks", false),
+            confirm_centred: model::flag(cfg, "ui", "confirm_centred", true),
             takeoff_land_split: model::flag(cfg, "ui", "takeoff_land_split", false),
             updates_check: model::flag(cfg, "updates", "check", true),
             plugin_updates: model::flag(cfg, "updates", "plugins", true),
@@ -168,6 +174,8 @@ pub struct SettingsPage {
     /// The full screen switch was pressed.
     fullscreen_request: Option<bool>,
     cfg: Value,
+    /// What a slider being dragged replaced, until it is let go.
+    slid: Option<Value>,
     tab: usize,
     calls: Vec<Call>,
     res: HashMap<&'static str, Slot>,
@@ -191,6 +199,8 @@ pub struct SettingsPage {
     dem_progress: std::sync::Arc<std::sync::Mutex<String>>,
     logo: Option<Vec<u8>>,
     logo_load: Option<Pending<Option<Vec<u8>>>>,
+    /// The revision that did not come, so it is not asked for on every frame.
+    logo_missing: Option<u32>,
     logo_rev: u32,
     import_bundle: Option<Value>,
     notes: Vec<String>,
@@ -204,6 +214,7 @@ impl SettingsPage {
             reset_request: false,
             fullscreen_request: None,
             cfg: config.clone(),
+            slid: None,
             tab: 0,
             calls: Vec::new(),
             res: HashMap::new(),
@@ -226,6 +237,7 @@ impl SettingsPage {
             dem_progress: Default::default(),
             logo: None,
             logo_load: None,
+            logo_missing: None,
             logo_rev: 0,
             import_bundle: None,
             notes: Vec::new(),
@@ -240,6 +252,36 @@ impl SettingsPage {
         self.msgs.clear();
         self.get(ctx, "config", "/api/config");
         self.get(ctx, "version", "/api/version");
+    }
+
+    /// Takes over a config that something else changed. False while a change
+    /// made here is still on its way: that one is newer than `config`.
+    pub fn adopt(&mut self, ctx: &egui::Context, config: Value) -> bool {
+        self.poll(ctx);
+        if self.calls.iter().any(|c| matches!(c.tag, Tag::Config(..))) {
+            return false;
+        }
+        self.cfg = config;
+        self.sync_effects();
+        true
+    }
+
+    /// A switch of the `ui` section pressed on the map, which already shows it:
+    /// kept here and saved like one pressed on this page, without applying
+    /// the other settings again (they would undo a map layer picked since).
+    pub fn set_from_map(&mut self, ctx: &egui::Context, key: &str, on: bool) {
+        let patch = model::patch("ui", key, json!(on));
+        let undo = model::merge(&mut self.cfg, &patch);
+        self.effects = Effects::of(&self.cfg);
+        self.effects.company_logo_rev = self.logo_rev;
+        self.post(ctx, patch, undo, true);
+    }
+
+    /// Hears whether a setting was saved while another page is open.
+    pub fn settle(&mut self, ctx: &egui::Context) {
+        if self.calls.iter().any(|c| matches!(c.tag, Tag::Config(..))) {
+            self.poll(ctx);
+        }
     }
 
     /// Opens on a pill by its id (the `--page settings:map` flag).
@@ -558,7 +600,7 @@ impl SettingsPage {
             "tokens" | "token_remove" => self.token_done(ctx, name, arg, answer),
             "dem_import" | "dem_rename" | "dem_remove" => self.dem_done(ctx, name, arg, answer),
             "logo" | "logo_remove" => self.logo_done(ctx, name, answer),
-            "ssh_connect" | "ssh_remove" => self.ssh_done(ctx, name, arg, answer),
+            "ssh_save" | "ssh_remove" => self.ssh_done(ctx, name, arg, answer),
             "fleet_add" | "fleet_remove" | "vehicle_remove" => self.fleet_done(ctx, name, answer),
             "mcp_save" | "mcp_token" => self.mcp_done(ctx, name, answer),
             "cache_clear" => self.cache_done(ctx, answer),
@@ -612,6 +654,9 @@ mod tests {
                 && !set.track.speed_colors
         );
         assert!(set.compass_nose_up);
+        assert!(!none.speed_button && none.onboard_button);
+        let rail = Effects::of(&serde_json::json!({"ui": {"speed_button": true, "onboard_button": false}}));
+        assert!(rail.speed_button && !rail.onboard_button);
         assert_eq!(set.topbar_hidden, vec!["Altitude", "Vertical speed"]);
     }
 
@@ -646,6 +691,25 @@ mod tests {
     }
 
     #[test]
+    fn a_config_changed_elsewhere_is_taken_over_but_not_past_a_change_made_here() {
+        let ctx = egui::Context::default();
+        let mut page = SettingsPage::new(Server::local(1), &json!({"ui": {"units": {"speed": "kmh"}}}));
+        let other = json!({"ui": {"units": {"speed": "kmh", "length": "ft"}, "flight_hud": false}});
+        assert!(page.adopt(&ctx, other.clone()));
+        assert_eq!(page.cfg, other, "the next change of a unit here keeps both");
+        assert_eq!(
+            page.take_effects().map(|e| (e.units.length.id, e.flight_hud)),
+            Some(("ft", false))
+        );
+        page.write(&ctx, model::patch("ui", "hud_square", json!(true)), false);
+        if page.adopt(&ctx, json!({})) {
+            assert!(page.calls.is_empty());
+        } else {
+            assert_eq!(page.cfg["ui"]["hud_square"], true);
+        }
+    }
+
+    #[test]
     fn a_refused_answer_is_told_in_the_backends_words() {
         assert_eq!(refused(&Err("boom".into()), "x").as_deref(), Some("boom"));
         assert_eq!(
@@ -677,5 +741,47 @@ mod tests {
         assert_eq!(page.cfg["ui"]["scale"], 1.0);
         assert_eq!(page.take_effects().map(|e| e.scale), Some(1.0));
         assert_eq!(page.take_errors().len(), 1);
+    }
+
+    #[test]
+    fn a_switch_pressed_on_the_map_is_kept_and_taken_back_when_it_was_not_saved() {
+        let ctx = egui::Context::default();
+        let mut page = SettingsPage::new(Server::local(1), &json!({}));
+        page.set_from_map(&ctx, "track_speed_colors", false);
+        assert_eq!(page.cfg["ui"]["track_speed_colors"], false);
+        assert!(page.take_effects().is_none(), "the map shows it already");
+        for _ in 0..100 {
+            page.settle(&ctx);
+            if page.calls.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(page.take_effects().map(|e| e.track.speed_colors), Some(true));
+        assert_eq!(page.take_errors().len(), 1);
+    }
+
+    #[test]
+    fn a_dragged_slider_is_put_back_before_it_is_written() {
+        let start = serde_json::json!({"controls": {"key_gain": 0.5}});
+        let mut page = super::SettingsPage::new(crate::net::http::Server::local(1), &start);
+        assert!(!page.let_go(), "a click");
+        for v in [0.75, 1.0] {
+            page.slide(&serde_json::json!({"controls": {"key_gain": v}}));
+        }
+        assert_eq!(page.cfg["controls"]["key_gain"], 1.0, "shown while it is dragged");
+        assert!(page.let_go(), "so it is written on release");
+        assert_eq!(
+            page.cfg["controls"]["key_gain"], 0.5,
+            "and a refusal goes back to the start"
+        );
+    }
+
+    #[test]
+    fn a_saved_connection_is_answered() {
+        let mut page = super::SettingsPage::new(crate::net::http::Server::local(1), &serde_json::json!({}));
+        let ctx = egui::Context::default();
+        page.done(&ctx, "ssh_save", "", Err("the name is taken".into()));
+        assert!(page.msgs.contains_key("ssh_dialog"));
     }
 }

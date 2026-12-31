@@ -723,11 +723,12 @@ impl VideoPage {
                 "this camera".into()
             };
             let mut choice = None;
-            let closed = modal::show(
+            let closed = modal::ask(
                 ctx,
                 "videoremove",
                 modal::Size::Sm,
                 "Remove camera",
+                modal::Ask::CORNER,
                 |ui, mx, my, mw| {
                     let g = kit::wrapped_weight(
                         ui,

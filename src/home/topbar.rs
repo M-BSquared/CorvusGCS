@@ -96,6 +96,10 @@ const VEHICLE_TYPES: &[(&str, &str)] = &[
     ("VTOL_DUOROTOR", "VTOL Duorotor"),
     ("VTOL_QUADROTOR", "VTOL Quadrotor"),
     ("VTOL_TILTROTOR", "VTOL Tiltrotor"),
+    ("VTOL_FIXEDROTOR", "VTOL Fixed Rotor"),
+    ("VTOL_TAILSITTER", "VTOL Tailsitter"),
+    ("VTOL_TILTWING", "VTOL Tiltwing"),
+    ("VTOL_RESERVED5", "VTOL"),
 ];
 
 /// The airframe as an operator names it; a frame this build predates is

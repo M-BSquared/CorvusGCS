@@ -116,10 +116,18 @@ impl Map {
         if self.view.is_none() || DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        match std::env::var("CORVUS_GUI_FLY").as_deref() {
-            Ok("chase") => self.set_fly_mode(ctx, Mode::Chase),
-            Ok("cockpit") => self.set_fly_mode(ctx, Mode::Cockpit),
-            Ok("pip") => self.pip_on = true,
+        if let Ok(how) = std::env::var("CORVUS_GUI_FLY") {
+            self.stage_flight(ctx, &how);
+        }
+    }
+
+    /// The flight view by its name (`chase`, `cockpit`, `pip`), or `map` to leave it.
+    pub fn stage_flight(&mut self, ctx: &egui::Context, how: &str) {
+        match how {
+            "chase" => self.set_fly_mode(ctx, Mode::Chase),
+            "cockpit" => self.set_fly_mode(ctx, Mode::Cockpit),
+            "pip" => self.pip_on = true,
+            "map" => self.set_fly_mode(ctx, Mode::Map),
             _ => {}
         }
     }
@@ -271,6 +279,7 @@ impl Map {
         });
         pip.share_feeds(main);
         pip.flight.sight = main.flight.sight;
+        pip.flight.warn_on = main.flight.warn_on;
         pip.flight.warn = main.flight.warn;
         let painter = ui.painter_at(rect);
         painter.rect_filled(win.expand(2.0), 10, Color32::from_black_alpha(90));
@@ -291,6 +300,7 @@ impl Map {
                 track_color: color,
                 past_colors: Vec::new(),
                 in_air: false,
+                by_speed: None,
                 track_width: 1.0,
                 allow_pan: false,
                 pose,

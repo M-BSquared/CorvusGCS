@@ -160,6 +160,21 @@ impl SettingsPage {
             if let Some(id) = picked {
                 self.write(ui.ctx(), json!({ "review": { "sensitivity": id } }), true);
             }
+            let on = model::pdf_version_of(&self.cfg);
+            let mut stamp = None;
+            form::card(ui, f, "PDF report", |ui, f| {
+                stamp = form::switch(
+                    ui,
+                    f,
+                    "pdfversion",
+                    "Version number in the footer",
+                    "The Corvus GCS version that made the report, at the foot of every page.",
+                    on,
+                );
+            });
+            if let Some(v) = stamp {
+                self.write(ui.ctx(), json!({ "review": { "pdf_version": v } }), true);
+            }
         });
         form::section(ui, f, "Export and import", |ui, f| {
             let mut hit = None;
@@ -561,11 +576,12 @@ impl SettingsPage {
             }
             Some(Dialog::Reset) => {
                 let (mut go, mut close) = (false, false);
-                let closed = crate::ui::modal::show(
+                let closed = crate::ui::modal::ask(
                     ctx,
                     "reset",
                     crate::ui::modal::Size::Sm,
                     "Reset to factory settings",
+                    crate::ui::modal::Ask::IMPORTANT,
                     |ui, x, y, w| {
                         let mut f = Form::new(x, y, w);
                         form::desc(
@@ -634,7 +650,7 @@ impl SettingsPage {
     fn read_import(&mut self, path: &str) {
         let expanded = path.trim().trim_matches('"');
         let expanded = expanded.strip_prefix("~/").map_or(expanded.to_string(), |r| {
-            format!("{}/{r}", std::env::var("HOME").unwrap_or_default())
+            format!("{}/{r}", corvus_core::paths::user_home().unwrap_or_default().display())
         });
         self.hush("transfer_dialog");
         match std::fs::read_to_string(&expanded) {

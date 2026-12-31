@@ -8,6 +8,7 @@ use egui::{self, Pos2, Rect, Vec2};
 use crate::ui::card::{self, Look};
 use crate::ui::icons;
 use crate::ui::style::{self, Weight};
+use crate::ui::tip::HoverTr;
 
 /// Seconds the raised pill takes to slide to a newly chosen segment.
 const PILL_SLIDE: f32 = 0.16;
@@ -20,6 +21,8 @@ pub struct Segment {
     pub count: String,
     pub icon: Option<&'static str>,
     pub enabled: bool,
+    /// Said under the pointer; empty for none. What cannot be pressed says why here.
+    pub hint: &'static str,
 }
 
 impl Segment {
@@ -29,6 +32,7 @@ impl Segment {
             count: String::new(),
             icon: None,
             enabled: true,
+            hint: "",
         }
     }
 
@@ -39,6 +43,11 @@ impl Segment {
 
     pub fn icon(mut self, icon: &'static str) -> Segment {
         self.icon = Some(icon);
+        self
+    }
+
+    pub fn hint(mut self, hint: &'static str) -> Segment {
+        self.hint = hint;
         self
     }
 
@@ -165,7 +174,10 @@ pub fn show(
         } else {
             egui::Sense::hover()
         };
-        let resp = ui.interact(r, ui.scope_id().with((id, i)), sense);
+        let mut resp = ui.interact(r, ui.scope_id().with((id, i)), sense);
+        if !s.hint.is_empty() {
+            resp = resp.on_hover_tr(s.hint);
+        }
         let sel = i == selected;
         let color = if sel || (resp.hovered() && s.enabled) {
             style::text_1()

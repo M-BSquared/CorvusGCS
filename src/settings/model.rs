@@ -174,6 +174,14 @@ pub const REVIEW: [(&str, &str, &str); 3] = [
     ("strict", "Strict", "Every early sign, for tuning and new airframes."),
 ];
 
+/// Whether a PDF report names the version that made it: yes unless turned off.
+pub fn pdf_version_of(cfg: &Value) -> bool {
+    cfg.get("review")
+        .and_then(|r| r.get("pdf_version"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
 /// The saved sensitivity, "normal" when it is none of the three.
 pub fn review_of(cfg: &Value) -> &'static str {
     let saved = cfg
@@ -697,17 +705,15 @@ pub fn clients_line(status: &Value) -> String {
 }
 
 /// "3 of 6 permissions on, 1 of them ask you first." (`permissionSummary`).
-pub fn permission_summary(settings: &Value, catalog: &[Value]) -> String {
-    let perms = settings.get("permissions");
-    let confirm = settings.get("confirm");
-    let on = |m: Option<&Value>, id: &str| m.and_then(|m| m.get(id)).and_then(Value::as_bool).unwrap_or(false);
-    let id_of = |p: &Value| p.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-    let enabled: Vec<&Value> = catalog.iter().filter(|p| on(perms, &id_of(p))).collect();
-    let asking = enabled
-        .iter()
-        .filter(|p| p.get("writes").and_then(Value::as_bool).unwrap_or(false) && on(confirm, &id_of(p)))
-        .count();
-    let base = format!("{} of {} permissions on", enabled.len(), catalog.len());
+pub fn permission_summary(levels: &Value, catalog: &[Value]) -> String {
+    let level = |p: &Value| {
+        let id = p.get("id").and_then(Value::as_str).unwrap_or("");
+        levels.get(id).and_then(Value::as_str).unwrap_or("off").to_string()
+    };
+    let of: Vec<String> = catalog.iter().map(level).collect();
+    let on = of.iter().filter(|l| *l != "off").count();
+    let asking = of.iter().filter(|l| *l == "confirm" || *l == "section").count();
+    let base = format!("{on} of {} permissions on", catalog.len());
     if asking > 0 {
         format!("{base}, {asking} of them ask you first.")
     } else {
@@ -910,14 +916,10 @@ mod tests {
                 {"name": "old", "seen_s": 900}]})),
             "Connected: opencode 1.0 (12 s ago)"
         );
-        let catalog = vec![
-            json!({"id": "read", "writes": false}),
-            json!({"id": "fly", "writes": true}),
-            json!({"id": "plan", "writes": true}),
-        ];
-        let settings = json!({"permissions": {"read": true, "fly": true}, "confirm": {"fly": true, "plan": true}});
+        let catalog = vec![json!({"id": "read"}), json!({"id": "fly"}), json!({"id": "plan"})];
+        let levels = json!({"read": "allow", "fly": "section", "plan": "off"});
         assert_eq!(
-            permission_summary(&settings, &catalog),
+            permission_summary(&levels, &catalog),
             "2 of 3 permissions on, 1 of them ask you first."
         );
         assert_eq!(permission_summary(&json!({}), &catalog), "0 of 3 permissions on.");
@@ -930,6 +932,8 @@ mod tests {
     fn small_pickers_fall_back_as_the_web_does() {
         assert_eq!(review_of(&json!({"review": {"sensitivity": "strict"}})), "strict");
         assert_eq!(review_of(&json!({"review": {"sensitivity": "wild"}})), "normal");
+        assert!(pdf_version_of(&json!({})));
+        assert!(!pdf_version_of(&json!({"review": {"pdf_version": false}})));
         assert_eq!(
             altitude_ref(&json!({"ui": {"topbar_altitude": "relative"}})),
             "relative"

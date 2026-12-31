@@ -114,6 +114,8 @@ struct SessionInner {
 /// Auto connect state that lives for one process and is never persisted.
 pub struct SessionState {
     inner: Mutex<SessionInner>,
+    /// Held while the main link is dialled or closed ([`SessionState::hold_dial`]).
+    dial: Mutex<()>,
 }
 
 impl Default for SessionState {
@@ -141,7 +143,19 @@ impl SessionState {
                 reason: String::new(),
                 winner: String::new(),
             }),
+            dial: Mutex::new(()),
         }
+    }
+
+    /// One at a time: the watcher from its last look at the session to the end
+    /// of the dial, the operator's connect or disconnect from the mark on.
+    pub fn hold_dial(&self) -> MutexGuard<'_, ()> {
+        lock(&self.dial)
+    }
+
+    /// Sets the manual mark alone and returns what it was, for a connect that is refused.
+    pub fn mark_manual(&self, manual: bool) -> bool {
+        std::mem::replace(&mut lock(&self.inner).manual_override, manual)
     }
 
     /// Refreshes the toggles from a coerced `autoconnect` config block.
@@ -270,6 +284,15 @@ fn serial_device(conn: &str) -> String {
     }
 }
 
+/// `conn` with the options (`?link=elrs&dtr=off`) the operator gave the same
+/// port in `known`: an ExpressLRS port dialled without them resets its module.
+fn with_options(conn: String, device: &str, known: &str) -> String {
+    match known.split_once('?') {
+        Some((_, options)) if same_port(device, &serial_device(known)) => format!("{conn}?{options}"),
+        _ => conn,
+    }
+}
+
 /// The baud rate already chosen for `device`, else the factory default.
 fn baud_for(device: &str, known: &[&str]) -> u32 {
     for conn in known {
@@ -350,7 +373,12 @@ pub fn resolve_startup_connection(
         return decision(cli_arg.unwrap_or("").trim(), REASON_CLI, String::new());
     }
     if let Some((device, _, kind)) = pick_usb_serial(ports, options.usb_enabled, options.sik_enabled) {
-        let conn = serial_connection_string(&device, baud_for(&device, &[configured.unwrap_or("")]));
+        let known = configured.unwrap_or("").trim();
+        let conn = with_options(
+            serial_connection_string(&device, baud_for(&device, &[known])),
+            &device,
+            known,
+        );
         let reason = if kind == "usb" { REASON_USB } else { REASON_SIK };
         let candidates = ports.iter().filter(|p| p.kind == kind && usable(p)).count();
         let detail = if candidates < 2 {
@@ -643,7 +671,11 @@ impl AutoConnectWatcher {
     fn auto_dial(&self, pick: &(String, u32, &'static str)) -> String {
         let (device, _, kind) = pick;
         let link = self.bridge.connection_string();
-        let conn = serial_connection_string(device, baud_for(device, &[&link]));
+        let conn = with_options(
+            serial_connection_string(device, baud_for(device, &[&link])),
+            device,
+            &link,
+        );
         if self.session.dialled_recently(&conn, REDIAL_AFTER) {
             return "noop: already-dialled".into();
         }
@@ -652,6 +684,14 @@ impl AutoConnectWatcher {
             return "noop: invalid".into();
         }
         let reason = if *kind == "usb" { REASON_USB } else { REASON_SIK };
+        // The operator may have chosen or closed the link since this pass began.
+        let _dial = self.session.hold_dial();
+        if self.session.manual_override() {
+            return "noop: manual-override".into();
+        }
+        if !self.bridge.is_running() {
+            return "noop: bridge-stopped".into();
+        }
         self.session.set_last_dial_key(Some(conn.clone()));
         if self.bridge.switch_connection(&conn).is_err() {
             return "dial-failed".into();
@@ -666,9 +706,20 @@ impl AutoConnectWatcher {
     /// same manual override flag. This is the operator's link, renamed by the
     /// operating system, not a new choice.
     fn follow(&self, link: &str, port: &PortInfo) -> String {
-        let conn = serial_connection_string(&port.device, split_serial_connection(link).1);
+        let mut conn = serial_connection_string(&port.device, split_serial_connection(link).1);
+        if let Some((_, options)) = link.split_once('?') {
+            conn = format!("{conn}?{options}");
+        }
         if self.bridge.validate_connection(&conn).is_err() {
             return "noop: invalid".into();
+        }
+        // The link that moved may have been closed or replaced since this pass began.
+        let _dial = self.session.hold_dial();
+        if !self.bridge.is_running() {
+            return "noop: bridge-stopped".into();
+        }
+        if self.bridge.connection_string() != link {
+            return "noop: link-changed".into();
         }
         self.session.set_last_dial_key(Some(conn.clone()));
         if self.bridge.switch_connection(&conn).is_err() {
@@ -790,5 +841,13 @@ mod tests {
         );
         s.set_last_dial_key(None);
         assert!(!s.dialled_recently(key, REDIAL_AFTER));
+    }
+
+    #[test]
+    fn a_port_keeps_the_options_it_was_given_and_no_other_port_gets_them() {
+        let known = "serial:/dev/ttyUSB0:460800?link=elrs&dtr=off&rts=off";
+        let dial = |device: &str| with_options(serial_connection_string(device, 460_800), device, known);
+        assert_eq!(dial("/dev/ttyUSB0"), known);
+        assert_eq!(dial("/dev/ttyUSB1"), "serial:/dev/ttyUSB1:460800");
     }
 }

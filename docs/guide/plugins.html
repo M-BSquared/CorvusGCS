@@ -180,6 +180,13 @@
   <div><p>A plugin runs in a sandbox: it reaches only what its permissions name. Permissions that run commands or control other computers give it wide reach, and not every plugin has been reviewed. Install only what you trust. You do so at your own risk. Corvus itself is complete without any.</p></div>
 </div>
 <h2 id="permissions">What a plugin may do</h2>
+<figure class="doc-shot">
+  <a href="../assets/images/settings-plugins.jpg"><img src="../assets/images/settings-plugins-800.jpg"
+     srcset="../assets/images/settings-plugins-800.jpg 800w, ../assets/images/settings-plugins.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="Settings, Plugins: the eight plugins with their versions and what each may do."></a>
+  <figcaption>Settings, Plugins: what is installed and what each plugin may do.</figcaption>
+</figure>
 <p>
   Under each plugin, in the setup and in Settings, stands what it may do before you install it:
   for example <em>Run programs on this computer</em>, <em>Run commands on the autopilot over the
@@ -223,15 +230,14 @@
   had there are still in place.
 </p>
 
+<h2 id="vibration">Vibration Monitor</h2>
 <figure class="doc-shot">
-  <a href="../assets/images/plugins.jpg"><img src="../assets/images/plugins-800.jpg"
-     srcset="../assets/images/plugins-800.jpg 800w, ../assets/images/plugins.jpg 1600w"
+  <a href="../assets/images/plugin-vibration.jpg"><img src="../assets/images/plugin-vibration-800.jpg"
+     srcset="../assets/images/plugin-vibration-800.jpg 800w, ../assets/images/plugin-vibration.jpg 1600w"
      sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
      alt="The map with a curved flown track across a field, the instrument panel, and the Vibration Monitor plugin in the side workspace charting gyro and accelerometer vibration live."></a>
   <figcaption>The Vibration Monitor running live beside the map.</figcaption>
 </figure>
-
-<h2 id="vibration">Vibration Monitor</h2>
 <p>
   A live graph of gyro coning, gyro high frequency and accelerometer high
   frequency vibration, with the cumulative clipping counters beside it. While
@@ -402,6 +408,14 @@
   Nothing is opened until you switch a connection on, and the aircraft is not
   shared until you say so.
 </p>
+<figure class="doc-shot">
+  <a href="../assets/images/plugin-tak.jpg"><img src="../assets/images/plugin-tak-800.jpg"
+     srcset="../assets/images/plugin-tak-800.jpg 800w, ../assets/images/plugin-tak.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The TAK plugin beside the map: the members of a search team, an ambulance, a route and a circle on the Home map around the flown track."></a>
+  <figcaption>A search team on the Home map, with its route and its search circle.</figcaption>
+</figure>
+
 <h3 id="tak-connections">Connections</h3>
 <p>
   Press <strong>+</strong> under <strong>Connections</strong> and pick a kind.
@@ -525,16 +539,32 @@
   answer at once. With a model on this computer it works without internet.
 </p>
 
+<figure class="doc-shot">
+  <a href="../assets/images/plugin-ai-chat.jpg"><img src="../assets/images/plugin-ai-chat-800.jpg"
+     srcset="../assets/images/plugin-ai-chat-800.jpg 800w, ../assets/images/plugin-ai-chat.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The AI Chat plugin beside the map: the model was asked to mark a search area and a keep out zone, called the tools draw_on_map and list_drawings, and the map shows a yellow area and a red circle beside the flown track."></a>
+  <figcaption>AI Chat marks a search area and a keep out zone. A script stands in for the model here.</figcaption>
+</figure>
+
 <h2 id="remote-id-check">Remote ID Check</h2>
 <p>
   Lists the codes of the Remote ID this station sends, names each one as ASTM F3411 and
   ASD-STAN do, and says when the standard has no such code. It reads only: the identity, the broadcast and the aircraft stay as
   they are, and it is no proof that an identity is valid. Its tables are copied from
   <a href="https://github.com/Mattbusel/remoteid" target="_blank" rel="noopener">remoteid</a> by Matthew Busel (MIT).
-  <strong>Third party code</strong> at the top of the view warns that it uses third party open source packages:
-  use it with caution. The credits are there and under the list.
+  A yellow info icon on its card and at the top of the view warns that it uses third party open source packages:
+  use it with caution. The credits are under the list.
   The identity itself is under <a href="hardware.html#remote-id">Setup, Remote ID</a>.
 </p>
+
+<figure class="doc-shot">
+  <a href="../assets/images/plugin-remote-id-check.jpg"><img src="../assets/images/plugin-remote-id-check-800.jpg"
+     srcset="../assets/images/plugin-remote-id-check-800.jpg 800w, ../assets/images/plugin-remote-id-check.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The Remote ID Check plugin: the coded fields of the Remote ID with the name the standard gives each code."></a>
+  <figcaption>Every code with the name the standard gives it.</figcaption>
+</figure>
 
 <h2 id="more">Each plugin is a repository of its own</h2>
 <p>
@@ -851,10 +881,10 @@ fn options_changed(&amp;mut self, h: &amp;mut Host) {
   answer back from <code>mcp_take</code> once it has one, which may take a few
   frames. A tool exists only while a Corvus window is open, because the
   plugin runs there. The operator still decides: the client sees a plugin's
-  tools only with <strong>Plugin tools</strong> on and that plugin's switch on
-  under Settings, Connections, MCP, and with <strong>Ask me first</strong> on
+  tools only while the section <strong>Plugin tools</strong> is not off
+  under Settings, Connections, MCP. On <strong>Always ask</strong>
   each call waits for them, with what the tool is called with in the question. A tool
-  with <code>confirm</code> set is always asked about. Map Entities, NuttX Console,
+  with <code>confirm</code> set is asked about on every step of the slider but <strong>Allow all</strong>. Map Entities, NuttX Console,
   Schwalby and TAK offer tools.
 </p>
 

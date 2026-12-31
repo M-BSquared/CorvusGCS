@@ -97,6 +97,11 @@ fn param_value(name: &str, ty: i64, bits: u32, index: i64, count: i64) -> Messag
 
 impl Vehicle {
     fn start(port: u16) -> Vehicle {
+        Vehicle::with(port, 12)
+    }
+
+    /// `autopilot` is the MAV_AUTOPILOT: 12 for PX4, 3 for ArduPilot.
+    fn with(port: u16, autopilot: i64) -> Vehicle {
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Arc::new(Mutex::new(Vec::new()));
         // PX4 carries an INT32 as its own bytes in the float field.
@@ -149,7 +154,7 @@ impl Vehicle {
                         &Message::named("HEARTBEAT", Wire::V2)
                             .unwrap()
                             .with("type", int(2))
-                            .with("autopilot", int(12))
+                            .with("autopilot", int(autopilot))
                             .with("base_mode", int(base))
                             .with("custom_mode", int(custom_mode))
                             .with("system_status", int(if armed { 4 } else { 3 }))
@@ -229,6 +234,14 @@ impl Vehicle {
                                 21 => custom_mode = (4 << 16) | (6 << 24),
                                 20 => custom_mode = (4 << 16) | (5 << 24),
                                 192 => custom_mode = (4 << 16) | (3 << 24),
+                                241 if seen.f("param1") == 1.0 => {
+                                    let _ = conn.send(
+                                        &Message::named("STATUSTEXT", Wire::V2)
+                                            .unwrap()
+                                            .with("severity", int(6))
+                                            .with("text", Value::Bytes("[cal] calibration started: 2 gyro".into())),
+                                    );
+                                }
                                 _ => {}
                             }
                             if (command == 512 && seen.f("param1") == 148.0) || command == 520 {
@@ -240,11 +253,43 @@ impl Vehicle {
                                 );
                             }
                             // PX4 answers a command it does not know with UNSUPPORTED.
+                            let motor = if autopilot == 3 { 209 } else { 310 };
                             let known = [
                                 400, 176, 22, 21, 20, 192, 512, 520, 300, 179, 178, 195, 34, 189, 187, 203, 206, 211,
-                                224, 1000, 3000, 511, 519, 2500, 2800, 245, 246, 252,
+                                224, 1000, 3000, 511, 519, 2500, 2800, 245, 246, 252, motor, 241,
                             ];
                             let _ = conn.send(&ack(command, if known.contains(&command) { 0 } else { 3 }));
+                        }
+                        // PX4's shell: the banner, what is typed comes back, then the answer.
+                        "SERIAL_CONTROL" => {
+                            let count = seen.f("count") as usize;
+                            let typed: Vec<u8> = match msg.get("data") {
+                                Some(Value::Array(a)) => {
+                                    a.iter().take(count).map(|v| v.as_i64().unwrap_or(0) as u8).collect()
+                                }
+                                _ => Vec::new(),
+                            };
+                            let line = String::from_utf8_lossy(&typed).trim().to_string();
+                            if line.is_empty() || line == "\u{3}" {
+                                continue;
+                            }
+                            let answer = match line.as_str() {
+                                "ver sw" => "PX4 version: 1.16.0\r\n".to_string(),
+                                other => format!("nsh: {other}: command not found\r\n"),
+                            };
+                            let text = format!("\r\nNuttShell (NSH)\r\nnsh> {line}\r\n{answer}nsh> ");
+                            for part in text.as_bytes().chunks(70) {
+                                let mut data = part.to_vec();
+                                data.resize(70, 0);
+                                let _ = conn.send(
+                                    &Message::named("SERIAL_CONTROL", Wire::V2)
+                                        .unwrap()
+                                        .with("device", int(10))
+                                        .with("flags", int(1))
+                                        .with("count", int(part.len() as i64))
+                                        .with("data", Value::Array(data.iter().map(|b| int(i64::from(*b))).collect())),
+                                );
+                            }
                         }
                         "PARAM_REQUEST_LIST" => {
                             let t = table.lock().unwrap().clone();
@@ -663,8 +708,10 @@ fn an_mcp_client_flies_a_px4_over_http() {
         listed(&mut ai).len(),
         corvus_core::mcp::tools::builtin()
             .iter()
-            .filter(|t| ["map", "pages", "planner"].contains(&t.permission)
-                || !corvus_core::mcp::settings::EXTENSIONS.contains(&t.permission))
+            .filter(
+                |t| corvus_core::mcp::settings::permission(t.permission).is_some_and(|p| p.default_on)
+                    || !corvus_core::mcp::settings::EXTENSIONS.contains(&t.permission)
+            )
             .count(),
         "every built in tool the switches above open is listed"
     );
@@ -837,6 +884,10 @@ fn an_mcp_client_flies_a_px4_over_http() {
         "send_command",
         json!({"command": "MAV_CMD_DO_ORBIT", "params": [20, 2], "lat": 48.08, "lon": 11.64, "alt": 40}),
     );
+    for name in ["DO_AUX_FUNCTION", "MAV_CMD_DO_AUX_FUNCTION", "do_aux_function", "218"] {
+        let why = ai.refused("send_command", json!({"command": name, "params": [153, 2]}));
+        assert!(why.contains("not available here"), "{name}: {why}");
+    }
     let orbit = command(&vehicle.take(), 34);
     assert_eq!((orbit.f("param1"), orbit.f("param2")), (20.0, 2.0), "{orbit:?}");
     for forbidden in [
@@ -1122,17 +1173,24 @@ struct Station {
 
 impl Station {
     fn start(tag: &str) -> Station {
+        Station::with(tag, 12)
+    }
+
+    fn with(tag: &str, autopilot: i64) -> Station {
         let port = free_port();
         let dir = std::env::temp_dir().join(format!("corvus-mcp-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("config.json"),
-            json!({"mavlink_connection": format!("udp:127.0.0.1:{port}"), "tlog_dir": dir.join("tlogs")}).to_string(),
+            json!({"mavlink_connection": format!("udp:127.0.0.1:{port}"), "tlog_dir": dir.join("tlogs"),
+                   "log_download_dir": dir.join("flightlogs")})
+            .to_string(),
         )
         .unwrap();
         let core = CoreBuilder::new(CoreOptions::in_dir(&dir))
             .module(VehicleModule::new())
+            .module(corvus_core::LogsModule::new())
             .module(corvus_core::PluginsModule::new())
             .module(corvus_core::McpModule::new())
             .module(corvus_core::DrawingsModule::new())
@@ -1148,7 +1206,7 @@ impl Station {
         let addr = core.service::<HttpInfo>().unwrap().addr().unwrap();
         remember_key(&core, addr);
         core.service::<VehicleService>().unwrap().active().bridge.start();
-        let vehicle = Vehicle::start(port);
+        let vehicle = Vehicle::with(port, autopilot);
         wait_for("the vehicle", Duration::from_secs(15), || {
             core.store().get("connected").is_some_and(|v| v == true)
         });
@@ -1796,4 +1854,248 @@ fn the_chat_reads_telemetry_draws_simply_and_plans_in_the_planner() {
     assert_eq!(plan["items"][0]["type"], "takeoff", "asked for, it comes first");
     ai.refused("open_mission_plan", json!({"name": "Nowhere"}));
     ai.refused("open_mission_plan", json!({}));
+}
+
+#[test]
+fn the_chat_finds_compares_and_shows_the_last_flights() {
+    let st = Station::start("logs");
+    let folder = st.dir.join("flightlogs");
+    std::fs::create_dir_all(&folder).unwrap();
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/logs");
+    for (from, to) in [
+        ("clean_quad.ulg", "log_001_2026-09-10_14-32.ulg"),
+        ("failure_failsafe.ulg", "log_002_2026-09-11_10-00.ulg"),
+        ("battery_sag.ulg", "log_003_2026-09-12_10-00.ulg"),
+    ] {
+        std::fs::copy(data.join(from), folder.join(to)).unwrap();
+    }
+    let mut ai = st.sign_in(&st.chat_token());
+    // "take the last flight logs and compare them", nobody asked for anything
+    let list = ai.ok("list_flight_logs", json!({"kind": "log"}));
+    assert_eq!(list["logs"][0]["file"], "log_003_2026-09-12_10-00.ulg", "{list}");
+    let summary = ai.ok("summarize_flight_logs", json!({"kind": "log", "newest": "3"}));
+    let mut rows = summary["logs"].as_array().unwrap().clone();
+    assert_eq!(rows.len(), 3, "{summary}");
+    rows.sort_by_key(|r| std::cmp::Reverse(r["interest"].as_u64()));
+    assert_eq!(rows[0]["file"], "log_002_2026-09-11_10-00.ulg", "{summary}");
+    let files = json!([rows[0]["file"], rows[1]["file"]]);
+    let c = ai.ok("compare_flight_logs", json!({"files": files, "signals": ["altitude"]}));
+    assert_eq!(c["logs"].as_array().unwrap().len(), 2);
+    let end = ai.ok("find_crash_cause", json!({"file": "latest"}));
+    assert_eq!(end["file"], "log_003_2026-09-12_10-00.ulg");
+
+    let svc = st.core.service::<McpService>().unwrap();
+    let why = ai.refused("show_flight_logs", json!({"files": files}));
+    assert!(why.contains("No Corvus window is open"), "{why}");
+    svc.window_heartbeat(&json!("w1"), &json!([])).unwrap();
+    assert_eq!(ai.ok("show_flight_logs", json!({"files": files}))["view"], "compare");
+
+    // writing asks, and one answer is enough for the rest of the session
+    let make = json!({"name": "Before impact", "signals": ["altitude", "vehicle_local_position/z"],
+                      "from": -10, "to": 5, "around": "impact"});
+    let mut c = Client {
+        addr: st.addr,
+        auth: ai.auth.clone(),
+        next: 70,
+    };
+    let t = std::thread::spawn(move || c.call("save_plot_template", make));
+    wait_for("the question", Duration::from_secs(5), || {
+        !svc.status()["pending"].as_array().unwrap().is_empty()
+    });
+    let q = svc.status()["pending"][0].clone();
+    assert!(q["summary"].as_str().unwrap().contains("Before impact"), "{q}");
+    let (status, _, _) = http(
+        st.addr,
+        "POST",
+        "/api/mcp/confirm",
+        "",
+        Some(&json!({"id": q["id"], "allow": true, "remember": "forever"})),
+    );
+    assert_eq!(status, 400);
+    let (status, _, _) = http(
+        st.addr,
+        "POST",
+        "/api/mcp/confirm",
+        "",
+        Some(&json!({"id": q["id"], "allow": true, "remember": "session"})),
+    );
+    assert_eq!(status, 200);
+    let (is_error, saved) = t.join().unwrap();
+    assert!(!is_error, "{saved}");
+    let list = ai.ok("list_plot_templates", json!({}));
+    assert_eq!(
+        list["templates"][0],
+        json!({"name": "Before impact", "signals": ["altitude", "raw:vehicle_local_position/z"],
+               "window": {"from": -10.0, "to": 5.0, "around": "impact"}})
+    );
+    ai.ok(
+        "add_log_note",
+        json!({"file": files[0], "text": "Look here", "from": 1, "around": "takeoff"}),
+    );
+    let review = ai.ok("review_flight_log", json!({"file": files[0]}));
+    let note = &review["notes"][0];
+    let takeoff = review["moments"]["takeoff"].as_f64().unwrap();
+    assert!(
+        (note["from"].as_f64().unwrap() - takeoff - 1.0).abs() < 1e-6,
+        "{review}"
+    );
+    ai.ok("remove_log_note", json!({"file": files[0], "id": note["id"]}));
+    ai.ok("delete_plot_template", json!({"name": "Before impact"}));
+    ai.refused("delete_plot_template", json!({"name": "Before impact"}));
+
+    // nothing here can reach an erase
+    let (_, body) = ai.rpc("tools/list", json!({}));
+    assert!(!body.to_string().contains("erase_"), "no tool erases logs");
+}
+
+/// The workbench: a motor, a calibration, the shell, and Stop, which ends what turns.
+#[test]
+fn the_chat_works_at_the_bench_and_stop_ends_it() {
+    let st = Station::start("bench");
+    let on = json!({"setup": true, "motors": true, "shell": true, "arm": true});
+    let quiet = json!({"setup": false, "motors": false, "shell": false, "arm": false});
+    st.set(json!({"permissions": on, "confirm": quiet}));
+    let mut ai = st.sign_in(&st.chat_token());
+    let spun = |seen: &[Seen]| -> Vec<(i64, f64)> {
+        // MAV_CMD_ACTUATOR_TEST: how much, how long, and the output function of the motor.
+        let all = commands(seen).into_iter().filter(|c| c.f("command") == 310.0);
+        all.map(|c| (c.f("param5") as i64, c.f("param1"))).collect()
+    };
+    st.vehicle.take();
+
+    // ---- one motor, and the end of it by the client ----
+    ai.ok("test_motor", json!({"motor": 2, "throttle_percent": 12, "seconds": 3}));
+    let sent = command(&st.vehicle.take(), 310);
+    assert!((sent.f("param1") - 0.12).abs() < 1e-6, "{sent:?}");
+    assert_eq!((sent.f("param2"), sent.f("param5")), (3.0, 2.0), "{sent:?}");
+    ai.refused("test_motor", json!({"motor": 2, "throttle_percent": 120}));
+    ai.refused("test_motor", json!({"motor": 2, "seconds": 60}));
+    ai.refused("test_motor", json!({}));
+    assert!(spun(&st.vehicle.take()).is_empty(), "nothing turned for those");
+    ai.ok("test_motor", json!({"stop": true}));
+    let stops = spun(&st.vehicle.take());
+    assert!(!stops.is_empty() && stops.iter().all(|s| s.1.is_nan()), "{stops:?}");
+
+    // ---- a calibration and what is said about it ----
+    ai.refused("calibrate", json!({"type": "motor"}));
+    ai.refused("calibrate", json!({}));
+    ai.ok("calibrate", json!({"type": "gyro"}));
+    command(&st.vehicle.take(), 241);
+    wait_for("the words of the autopilot", Duration::from_secs(5), || {
+        let page = ai.ok("get_setup_page", json!({"page": "calibration"}));
+        assert_eq!(page["calibration"], "gyro");
+        page["messages"].to_string().contains("[cal] calibration started")
+    });
+
+    // ---- the pages, small enough to read ----
+    let motors = ai.ok("get_setup_page", json!({"page": "motors"}));
+    assert_eq!(motors["connected"], true, "{motors}");
+    let rc = ai.ok("get_setup_page", json!({"page": "rc", "text": "accepted input"}));
+    assert_eq!(rc["parameters"][0]["param"], "COM_RC_IN_MODE", "{rc}");
+    assert!(rc["parameters"][0]["options"].is_object(), "{rc}");
+
+    // ---- the shell, and not while armed ----
+    let out = ai.ok("run_vehicle_shell", json!({"command": "ver sw"}));
+    assert_eq!(out["output"], "PX4 version: 1.16.0");
+    let out = ai.ok("run_vehicle_shell", json!({"command": "nope"}));
+    assert_eq!(out["output"], "nsh: nope: command not found");
+    ai.ok("arm", json!({}));
+    wait_for("the arming", Duration::from_secs(5), || {
+        st.core.store().get("armed").is_some_and(|v| v == true)
+    });
+    st.vehicle.take();
+    assert!(ai
+        .refused("run_vehicle_shell", json!({"command": "commander disarm -f"}))
+        .contains("armed"));
+    ai.refused("test_motor", json!({"motor": 1}));
+    ai.refused("calibrate", json!({"type": "gyro"}));
+    ai.refused("reboot_vehicle", json!({}));
+    let seen = st.vehicle.take();
+    assert!(seen.iter().all(|s| s.name != "SERIAL_CONTROL"), "the shell stayed shut");
+    assert!(commands(&seen)
+        .iter()
+        .all(|c| ![310.0, 241.0, 246.0].contains(&c.f("command"))));
+    ai.ok("disarm", json!({}));
+    wait_for("the disarming", Duration::from_secs(5), || {
+        st.core.store().get("armed").is_some_and(|v| v == false)
+    });
+
+    // ---- Stop ends the motor and the calibration, and takes the permissions ----
+    ai.ok("calibrate", json!({"type": "gyro"}));
+    ai.ok("test_motor", json!({"motor": 4, "throttle_percent": 10, "seconds": 9}));
+    st.vehicle.take();
+    let (status, _, body) = http(st.addr, "POST", "/api/mcp/stop", "", Some(&json!({})));
+    assert_eq!(status, 200, "{body}");
+    let seen = st.vehicle.take();
+    let stops = spun(&seen);
+    assert!(stops.iter().all(|s| s.1.is_nan()), "{stops:?}");
+    assert_eq!(stops[0].0, 4, "the one that turned comes first: {stops:?}");
+    let cancel = command(&seen, 241);
+    assert!((1..=7).all(|i| cancel.f(&format!("param{i}")) == 0.0), "{cancel:?}");
+    ai.refused("test_motor", json!({"motor": 1}));
+    ai.refused("run_vehicle_shell", json!({"command": "ver sw"}));
+}
+
+#[test]
+fn an_ardupilot_turns_a_motor_its_own_way_and_has_no_shell() {
+    let st = Station::with("bench-ap", 3);
+    let on = json!({"motors": true, "shell": true});
+    st.set(json!({"permissions": on, "confirm": {"motors": false, "shell": true}}));
+    let mut ai = st.sign_in(&st.chat_token());
+    st.vehicle.take();
+    ai.ok("test_motor", json!({"motor": 2, "throttle_percent": 12, "seconds": 3}));
+    let sent = command(&st.vehicle.take(), 209);
+    let of = |c: &Seen| (c.f("param1"), c.f("param2"), c.f("param3"), c.f("param4"));
+    assert_eq!(of(&sent), (2.0, 0.0, 12.0, 3.0), "{sent:?}");
+    let why = ai.refused("run_vehicle_shell", json!({"command": "ver sw"}));
+    assert!(
+        why.contains("ArduPilot has no shell"),
+        "refused before anybody is asked: {why}"
+    );
+    let (status, _, body) = http(st.addr, "POST", "/api/mcp/stop", "", Some(&json!({})));
+    assert_eq!(status, 200, "{body}");
+    let seen = st.vehicle.take();
+    let stop = command(&seen, 209);
+    assert_eq!((stop.f("param1"), stop.f("param3")), (2.0, 0.0), "{stop:?}");
+    assert!(seen.iter().all(|s| s.name != "SERIAL_CONTROL"));
+}
+
+#[test]
+fn a_client_sees_the_links_and_does_not_choose_a_vehicle_the_operator_keeps() {
+    let st = Station::start("links");
+    st.set(json!({"permissions": {"connections": true}, "confirm": {"connections": false}}));
+    let mut ai = st.sign_in(&st.chat_token());
+    let all = ai.ok("list_connections", json!({}));
+    assert_eq!(all["links"][0]["active"], true, "{all}");
+    let id = all["vehicles"][0]["id"].as_str().unwrap().to_string();
+    ai.ok("select_vehicle", json!({"id": id, "name": "Falcon"}));
+    let all = ai.ok("list_connections", json!({}));
+    assert_eq!(all["vehicles"][0]["name"], "Falcon", "{all}");
+    let why = ai.refused("select_vehicle", json!({"id": id}));
+    assert!(why.contains("choose it themselves"), "{why}");
+    ai.refused("connect_vehicle", json!({"connection": "nonsense"}));
+    let port = free_port();
+    ai.ok(
+        "connect_vehicle",
+        json!({"connection": format!("udp:127.0.0.1:{port}")}),
+    );
+    let all = ai.ok("list_connections", json!({}));
+    let links = all["links"].as_array().unwrap();
+    assert_eq!(links.len(), 2, "{all}");
+    ai.ok("disconnect_vehicle", json!({"link": links[1]["id"]}));
+    assert_eq!(
+        ai.ok("list_connections", json!({}))["links"].as_array().unwrap().len(),
+        1
+    );
+    let port = free_port();
+    let set = ai.ok(
+        "set_forwarding",
+        json!({"enabled": true, "host": "127.0.0.1", "port": port, "allow_commands": false}),
+    );
+    assert_eq!(
+        (set["port"].as_u64(), set["allow_commands"].as_bool()),
+        (Some(u64::from(port)), Some(false)),
+        "{set}"
+    );
+    ai.ok("set_forwarding", json!({"enabled": false}));
 }

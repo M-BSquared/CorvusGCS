@@ -528,17 +528,14 @@ impl MotorsPage {
         }
         // The form edits the fields it was handed; after a write the page reads again.
         if let Some(doc) = &mut self.doc {
-            for m in &mut doc.motors {
-                self.form.take_answers(&mut m.fields);
-                self.form.take_answers(&mut m.output_fields);
-            }
-            for s in &mut doc.sensors {
-                self.form.take_answers(&mut s.fields);
-            }
-            for s in &mut doc.sections {
-                self.form.take_answers(&mut s.fields);
-            }
-            self.form.take_answers(&mut doc.geometry);
+            let motors = doc
+                .motors
+                .iter_mut()
+                .flat_map(|m| m.fields.iter_mut().chain(&mut m.output_fields));
+            let sensors = doc.sensors.iter_mut().flat_map(|s| s.fields.iter_mut());
+            let sections = doc.sections.iter_mut().flat_map(|s| s.fields.iter_mut());
+            self.form
+                .take_answers(motors.chain(sensors).chain(sections).chain(&mut doc.geometry));
         }
         if std::mem::take(&mut self.form.written) {
             self.load(ctx);
@@ -644,7 +641,8 @@ impl MotorsPage {
     /// Stops a motor that is still turning; called when the page is left.
     pub fn stop_on_leave(&mut self) {
         if self.testing != 0 {
-            let _ = http::post_json(&self.server, "/api/motors/test/stop", &json!({}));
+            let s = self.server.clone();
+            std::thread::spawn(move || http::post_json(&s, "/api/motors/test/stop", &json!({})));
             self.testing = 0;
         }
     }

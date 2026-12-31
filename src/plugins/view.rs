@@ -13,7 +13,7 @@ use crate::ui::form::{self, Form};
 use crate::ui::kit::{self, Button, Choice, Variant};
 use crate::ui::message::Tone;
 use crate::ui::style::{self, Weight};
-use crate::ui::{icons, modal, pagekit};
+use crate::ui::{icons, modal, pagekit, popover};
 use corvus_api::plugin::number_text;
 
 /// `.plugin-grid`: 12 px around, 10 px between, columns of at least 200 px.
@@ -28,6 +28,14 @@ const PREPARING: &str = "Plugins are being prepared. They appear here in a momen
 /// How many columns of `minmax(200px, 1fr)` fit in `w`.
 pub fn columns(w: f32) -> usize {
     (((w + GRID_GAP) / (GRID_MIN + GRID_GAP)).floor() as usize).max(1)
+}
+
+/// What a card warns of with its yellow icon, when the plugin carries code of
+/// other people.
+fn third_party(id: &str) -> Option<&'static str> {
+    (id == "remote-id-check").then_some(
+        "This plugin uses third party open source packages. Use it with caution and do not rely on its result alone.",
+    )
 }
 
 /// A plugin was stopped: says so where its view was.
@@ -258,6 +266,12 @@ fn card(ui: &mut egui::Ui, rect: Rect, info: super::Info) -> bool {
         1.45,
     );
     p.galley(Pos2::new(inner.left(), ty + t.size().y + 3.0), d, style::text_3());
+    // Over the card, so a press on it pins the hint and does not open the plugin.
+    if let Some(text) = third_party(info.id) {
+        let at = Pos2::new(inner.right() - 8.0, inner.top() + 8.0);
+        let amber = Some(style::warning());
+        popover::info_tinted(ui, at, "Third party libraries", text, amber, ("pluginthird", info.id));
+    }
     resp.clicked()
 }
 

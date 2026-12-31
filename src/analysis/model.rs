@@ -98,6 +98,29 @@ pub fn mode_color(name: &str) -> u32 {
         "Termination" => 0xFF514D,
         "Follow target" => 0x9ED483,
         "Orbit" => 0xC9A0FF,
+        _ => ardupilot_mode_color(&name.to_lowercase()),
+    }
+}
+
+/// ArduPilot's modes in the colour of the PX4 mode that flies alike. The two
+/// reviews spell them differently ("ALT HOLD", "Alt hold").
+fn ardupilot_mode_color(name: &str) -> u32 {
+    match name {
+        "manual" | "training" => 0xF5A742,
+        "stabilize" | "qstabilize" | "fbwa" => 0xF5C842,
+        "acro" | "qacro" | "sport" | "flip" => 0xFF8A5B,
+        "alt hold" | "qhover" | "fbwb" | "flowhold" => 0x7DDEFF,
+        "poshold" | "cruise" | "steering" | "simple" | "drift" => 0x4CC9FF,
+        "brake" | "hold" => 0x63B4E8,
+        "guided" | "guided nogps" => 0xB98CFF,
+        "auto" => 0x45D483,
+        "loiter" | "qloiter" => 0x63E8A0,
+        "rtl" | "smart rtl" | "auto rtl" | "qrtl" => 0xFF726E,
+        "takeoff" => 0x8CE0B4,
+        "land" | "qland" | "autoland" | "loiter alt qland" | "surface" => 0x8CD0E0,
+        "follow" => 0x9ED483,
+        "circle" | "zigzag" | "thermal" => 0xC9A0FF,
+        "autotune" | "qautotune" | "systemid" => 0xE59BD0,
         _ => 0x8A94A6,
     }
 }
@@ -331,7 +354,7 @@ pub fn review_tile_desc(status: &Value) -> String {
     if n > 0 {
         format!("{n} downloaded log(s) ready to review")
     } else {
-        "Download a ULog first, then review it here.".into()
+        "Download a flight log first, then review it here.".into()
     }
 }
 
@@ -623,7 +646,7 @@ mod tests {
         );
         assert_eq!(
             review_tile_desc(&json!({})),
-            "Download a ULog first, then review it here."
+            "Download a flight log first, then review it here."
         );
         assert_eq!(
             review_tile_desc(&json!({"saved": [1]})),
@@ -680,6 +703,9 @@ mod tests {
         );
         assert_eq!(mode_color("Mission"), 0x45D483);
         assert_eq!(mode_color("Unheard of"), 0x8A94A6);
+        assert_eq!(mode_color("RTL"), mode_color("Return"));
+        assert_eq!(mode_color("Alt hold"), mode_color("ALT HOLD"));
+        assert_ne!(mode_color("LOITER"), mode_color("RTL"));
         assert_eq!(plot_count(1), "1 plot");
         assert_eq!(plot_count(3), "3 plots");
         assert_eq!(tlog_note(75, 60), "Showing 60 of 75 recordings.");

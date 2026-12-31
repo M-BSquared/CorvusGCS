@@ -31,6 +31,17 @@ impl MissionPage {
         let drives = self.plan.drives;
         let units = self.units;
         let now = ctx.input(|i| i.time);
+        // A card leaves the plan editable: an upload asked about another plan is
+        // not the one the operator would be saying yes to.
+        if matches!(self.dialog, Dialog::Upload { .. }) {
+            let key = self.plan.key();
+            if *self.asked_plan.get_or_insert_with(|| key.clone()) != key {
+                self.dialog = Dialog::None;
+            }
+        }
+        if !matches!(self.dialog, Dialog::Upload { .. }) {
+            self.asked_plan = None;
+        }
         match &self.dialog {
             Dialog::None => return,
             Dialog::Upload { fly, warnings } => {
@@ -50,7 +61,8 @@ impl MissionPage {
                     (false, true) => format!("{name} will be written to the vehicle. It will not drive until you start it."),
                     (false, false) => format!("{name} will be written to the vehicle. It will not fly until you start it."),
                 };
-                let close = modal::show(ctx, "mission-upload", Size::Md, title, |ui, x, y, w| {
+                let how = if fly { modal::Ask::IMPORTANT } else { modal::Ask::CORNER };
+                let close = modal::ask(ctx, "mission-upload", Size::Md, title, how, |ui, x, y, w| {
                     let mut cy = y;
                     let g = kit::wrapped_weight(ui, &text, 12.0, Weight::W400, style::text_2(), w, 1.5);
                     ui.painter().galley(Pos2::new(x, cy), g.clone(), style::text_2());
@@ -82,11 +94,12 @@ impl MissionPage {
                 let text = format!(
                     "{name} on screen is replaced by the mission the vehicle holds. What is saved is not touched."
                 );
-                let close = modal::show(
+                let close = modal::ask(
                     ctx,
                     "mission-read",
                     Size::Md,
                     "Read the mission from the vehicle?",
+                    modal::Ask::CORNER,
                     |ui, x, y, w| {
                         let g = kit::wrapped_weight(ui, &text, 12.0, Weight::W400, style::text_2(), w, 1.5);
                         ui.painter().galley(Pos2::new(x, y), g.clone(), style::text_2());
@@ -117,26 +130,33 @@ impl MissionPage {
                     "{name} holds {count} item{}. Clearing it here does not touch what is already saved or on the vehicle.",
                     if count == 1 { "" } else { "s" }
                 );
-                let close = modal::show(ctx, "mission-clear", Size::Md, "Clear this mission?", |ui, x, y, w| {
-                    let g = kit::wrapped_weight(ui, &text, 12.0, Weight::W400, style::text_2(), w, 1.5);
-                    ui.painter().galley(Pos2::new(x, y), g.clone(), style::text_2());
-                    let (hit, bottom) = modal::actions(
-                        ui,
-                        x,
-                        y + g.size().y + 16.0,
-                        w,
-                        vec![
-                            Button::new("Keep it", Variant::Secondary),
-                            Button::new("Clear the plan", Variant::Danger).icon("trash-2"),
-                        ],
-                    );
-                    match hit {
-                        Some(0) => pick = Some(Pick::Close),
-                        Some(_) => pick = Some(Pick::Clear),
-                        None => {}
-                    }
-                    bottom
-                });
+                let close = modal::ask(
+                    ctx,
+                    "mission-clear",
+                    Size::Md,
+                    "Clear this mission?",
+                    modal::Ask::CORNER,
+                    |ui, x, y, w| {
+                        let g = kit::wrapped_weight(ui, &text, 12.0, Weight::W400, style::text_2(), w, 1.5);
+                        ui.painter().galley(Pos2::new(x, y), g.clone(), style::text_2());
+                        let (hit, bottom) = modal::actions(
+                            ui,
+                            x,
+                            y + g.size().y + 16.0,
+                            w,
+                            vec![
+                                Button::new("Keep it", Variant::Secondary),
+                                Button::new("Clear the plan", Variant::Danger).icon("trash-2"),
+                            ],
+                        );
+                        match hit {
+                            Some(0) => pick = Some(Pick::Close),
+                            Some(_) => pick = Some(Pick::Clear),
+                            None => {}
+                        }
+                        bottom
+                    },
+                );
                 if close && pick.is_none() {
                     pick = Some(Pick::Close);
                 }

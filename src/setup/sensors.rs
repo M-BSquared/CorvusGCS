@@ -431,7 +431,7 @@ pub struct Extras {
 impl Extras {
     /// The list from the default file; an unreadable one is an empty list.
     pub fn load_default() -> Extras {
-        let path = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".corvus").join("safety-extra.json"));
+        let path = corvus_core::paths::user_home().map(|h| h.join(".corvus").join("safety-extra.json"));
         match path {
             Some(p) => Extras::load(p),
             None => Extras::default(),

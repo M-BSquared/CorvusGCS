@@ -961,7 +961,7 @@ impl ParamsPage {
             return;
         };
         let raw = d.path.trim();
-        let path = match (raw.strip_prefix("~/"), std::env::var_os("HOME")) {
+        let path = match (raw.strip_prefix("~/"), corvus_core::paths::user_home()) {
             (Some(rest), Some(home)) => std::path::Path::new(&home).join(rest),
             _ => std::path::PathBuf::from(raw),
         };

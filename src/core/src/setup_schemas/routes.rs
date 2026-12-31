@@ -63,6 +63,7 @@ impl Module for SetupSchemasModule {
         reg.post("/api/motors/assign", control_routes::api_motors_assign);
         reg.post("/api/rc/calibrate", control_routes::api_rc_calibrate);
         reg.post("/api/calibrate", control_routes::api_calibrate);
+        reg.get("/api/calibrate/status", control_routes::api_calibrate_status);
         reg.post("/api/calibrate/position", control_routes::api_calibrate_position);
         reg.post("/api/calibrate/cancel", control_routes::api_calibrate_cancel);
         reg.post("/api/autotune", control_routes::api_autotune);
@@ -74,6 +75,16 @@ impl Module for SetupSchemasModule {
 
 pub(super) fn handles(core: &Core) -> Option<Handles> {
     core.service::<VehicleService>().map(|svc| svc.active())
+}
+
+/// The vehicle a write acts on: the one the request names, else the one being
+/// flown. A page names the vehicle it was read from, so a write that arrives
+/// after a switch never lands on the other one.
+pub(super) fn target(core: &Core, req: &Request) -> Result<Handles, Response> {
+    match core.service::<VehicleService>() {
+        Some(svc) => crate::vehicle::target_of(&svc, req),
+        None => Err(Response::not_ok(503, "not connected")),
+    }
 }
 
 pub(super) fn is_ardupilot(h: &Handles) -> bool {

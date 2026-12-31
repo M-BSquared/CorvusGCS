@@ -59,12 +59,14 @@ pub struct WindowState {
     drag: Option<Vec2>,
     last_host: (f32, f32),
     pub was_armed: Option<bool>,
+    /// Whose arming `was_armed` is.
+    pub armed_vehicle: String,
     ticks_path: Option<PathBuf>,
     pos_path: Option<PathBuf>,
 }
 
 fn corvus_file(name: &str) -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".corvus").join(name))
+    corvus_core::paths::user_home().map(|h| h.join(".corvus").join(name))
 }
 
 fn write(path: &Option<PathBuf>, v: &Value) {
@@ -181,6 +183,11 @@ impl WindowState {
     pub fn arming_warning(&mut self, state: &Value, enabled: bool, active: Option<&List>) -> Option<String> {
         let armed = state.get("armed") == Some(&Value::Bool(true));
         let connected = state.get("connected") == Some(&Value::Bool(true));
+        let vehicle = state.get("vehicle_id").and_then(Value::as_str).unwrap_or("");
+        if self.armed_vehicle != vehicle {
+            self.armed_vehicle = vehicle.to_string();
+            self.was_armed = None;
+        }
         let mut out = None;
         if self.was_armed == Some(false) && armed && enabled {
             if let Some(l) = active {

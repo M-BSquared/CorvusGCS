@@ -221,9 +221,13 @@ fn ask(mut caller: Caller<'_, State>, ptr: u32, len: u32) -> wasmtime::Result<u6
     let Some(query) = read_at(&memory, &caller, ptr, len).and_then(|b| wire::decode::<wire::Query>(&b).ok()) else {
         return Ok(0);
     };
+    let asked = std::time::Instant::now();
     let told = caller.data_mut().answer(query);
     // A dialog may have stood open for minutes: that was not the plugin's time.
-    caller.as_context_mut_deadline(CALL_TICKS);
+    // A question answered at once gives none back, or a loop of them never ends.
+    if asked.elapsed() > std::time::Duration::from_millis(20) {
+        caller.as_context_mut_deadline(CALL_TICKS);
+    }
     let Some(told) = told else {
         return Ok(0);
     };

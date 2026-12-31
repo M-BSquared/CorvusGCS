@@ -466,6 +466,7 @@ impl MissionPage {
                 "Uploading…"
             },
         );
+        self.sent = Some((self.plan.key(), self.vehicle_id.clone()));
         self.send(ctx, Job::Upload { fly });
     }
 

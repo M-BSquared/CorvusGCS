@@ -250,6 +250,8 @@ pub struct FlightBar {
     /// Where the bar ended last frame, in the map's own coordinates: an
     /// unmoved checklist window starts 10 px under it.
     pub bar_bottom: f32,
+    /// Where it ended to the right, likewise.
+    pub bar_right: f32,
     /// `ui.takeoff_land_split`: TAKEOFF and LAND as two buttons.
     pub split: bool,
     /// `ui.flight_bar_shrink`: narrow the bar as soon as it would cover more
@@ -263,6 +265,8 @@ pub struct FlightBar {
     takeoff_text: String,
     mode_open: bool,
     was_connected: bool,
+    /// Whose flight modes are listed.
+    modes_of: String,
     next_token: u64,
     attempts: std::collections::HashMap<u64, u64>,
     /// The token of the plan sent, and whether the vehicle took it.
@@ -275,6 +279,7 @@ impl FlightBar {
         let bar = FlightBar {
             server,
             bar_bottom: 0.0,
+            bar_right: 0.0,
             split: false,
             shrink: false,
             modes: Arc::default(),
@@ -285,6 +290,7 @@ impl FlightBar {
             takeoff_text: String::new(),
             mode_open: false,
             was_connected: false,
+            modes_of: String::new(),
             next_token: 0,
             attempts: std::collections::HashMap::new(),
             plan_token: None,
@@ -397,7 +403,9 @@ impl FlightBar {
     pub fn show(&mut self, ui: &mut egui::Ui, area: Rect, s: &Value, units: &Units, tools: &mut Tools) {
         let ctx = ui.ctx().clone();
         let connected = s.get("connected") == Some(&Value::Bool(true));
-        if connected && !self.was_connected {
+        let vehicle = s.get("vehicle_id").and_then(Value::as_str).unwrap_or("");
+        if connected && (!self.was_connected || self.modes_of != vehicle) {
+            self.modes_of = vehicle.to_string();
             self.load_modes(&ctx);
         }
         self.was_connected = connected;
@@ -500,6 +508,7 @@ impl FlightBar {
         let bar_h = BAR_PAD * 2.0 + btn_h + 2.0;
         let bar = Rect::from_min_size(area.min + Vec2::splat(INSET), Vec2::new(bar_w, bar_h));
         self.bar_bottom = bar.bottom() - area.top();
+        self.bar_right = bar.right() - area.left();
         let painter = ui.painter().clone();
         style::glass_panel(&painter, "flightbar", bar, style::RADIUS, 0.6);
         ui.interact(bar, ui.scope_id().with("flightbar"), egui::Sense::click_and_drag());

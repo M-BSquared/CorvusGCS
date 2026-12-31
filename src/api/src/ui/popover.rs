@@ -454,6 +454,19 @@ pub fn is_open(ctx: &egui::Context, id: Id) -> bool {
 /// sheet it opens. The icon carries the label's muted colour and takes the
 /// accent, on a hover wash, while hovered or open.
 pub fn info(ui: &mut egui::Ui, center: Pos2, title: &str, text: &str, id: impl std::hash::Hash + std::fmt::Debug) {
+    info_tinted(ui, center, title, text, None, id);
+}
+
+/// `info` in a colour of its own, which it keeps while hovered: a warning that
+/// is only an icon.
+pub fn info_tinted(
+    ui: &mut egui::Ui,
+    center: Pos2,
+    title: &str,
+    text: &str,
+    tint: Option<egui::Color32>,
+    id: impl std::hash::Hash + std::fmt::Debug,
+) {
     let rect = Rect::from_center_size(center, Vec2::splat(16.0));
     let id = ui.scope_id().with(("info", id));
     let resp = ui.interact(rect, id, egui::Sense::click());
@@ -465,11 +478,11 @@ pub fn info(ui: &mut egui::Ui, center: Pos2, title: &str, text: &str, id: impl s
         ui,
         "info",
         Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
-        if resp.hovered() || open {
+        tint.unwrap_or(if resp.hovered() || open {
             style::accent()
         } else {
             style::text_3()
-        },
+        }),
     );
     drive(ui.ctx(), id, &resp, &Content::hint(title, text), Look::Hint);
 }

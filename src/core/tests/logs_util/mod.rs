@@ -20,6 +20,19 @@ pub fn unhex(text: &str) -> Vec<u8> {
         .collect()
 }
 
+/// The review without the speed at each point of the ground track. Decided
+/// difference: Python's track was positions alone, the Rust one also says how
+/// fast each was flown, for the speed view of the ground track.
+pub fn without_track_speeds(mut review: Value) -> Value {
+    let plots = review["plots"].as_array_mut().into_iter().flatten();
+    for plot in plots.filter(|p| p["id"] == "track") {
+        for series in plot["series"].as_array_mut().into_iter().flatten() {
+            series.as_object_mut().map(|s| s.remove("speed"));
+        }
+    }
+    review
+}
+
 /// Differences between the Python answer and the Rust one as parsed JSON.
 /// Numbers are equal when the ints are, or the floats are within `tol`
 /// (relative above 1, absolute below); `tol` 0 means bit for bit.

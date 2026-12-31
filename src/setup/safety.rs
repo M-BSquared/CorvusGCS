@@ -330,6 +330,10 @@ impl SafetyPage {
         self.view.is_some()
     }
 
+    pub fn sensor_open(&self) -> Option<&str> {
+        self.view.as_deref()
+    }
+
     pub fn close_sensor(&mut self) {
         self.view = None;
     }
@@ -421,14 +425,9 @@ impl SafetyPage {
             }
         }
         if let Some(doc) = &mut self.doc {
-            for s in &mut doc.sections {
-                self.form.take_answers(&mut s.fields);
-            }
-            let mut extra: Vec<Field> = doc.extra.iter().map(|(f, _)| f.clone()).collect();
-            self.form.take_answers(&mut extra);
-            for ((f, _), live) in doc.extra.iter_mut().zip(extra) {
-                f.value = live.value;
-            }
+            let sections = doc.sections.iter_mut().flat_map(|s| s.fields.iter_mut());
+            self.form
+                .take_answers(sections.chain(doc.extra.iter_mut().map(|(f, _)| f)));
         }
         if let Some((key, p)) = &self.action {
             if let Some(r) = p.take() {

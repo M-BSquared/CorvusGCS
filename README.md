@@ -15,7 +15,7 @@
 
 <div align="center">
   <!-- corvus:version-badge -->
-  <img src="https://img.shields.io/badge/Version-2026.12.14-f7ebe1?style=for-the-badge" height="28" alt="Version 2026.12.14" />
+  <img src="https://img.shields.io/badge/Version-2026.12.37-f7ebe1?style=for-the-badge" height="28" alt="Version 2026.12.37" />
   <img width="8" />
   <a href="https://www.rust-lang.org/" target="_blank"><img src="https://img.shields.io/badge/%E2%80%8B-Rust-CE412B?logo=rust&logoColor=white&style=for-the-badge" height="28" alt="Rust" /></a>
   <img width="8" />
@@ -92,7 +92,8 @@
 **Corvus GCS is a ground control station for autonomous aircraft running PX4 or
 ArduPilot.** It is the software you have open on a laptop while an aircraft is
 in the air: it shows you where the vehicle is, what it is doing, and lets you
-talk to it over a serial telemetry radio, UDP, or TCP.
+talk to it over a serial telemetry radio, UDP, or TCP. INAV and Betaflight
+aircraft are supported in beta, with fewer functions.
 
 It is one native program, written in Rust, with its backend inside. There is
 no server to deploy and no browser tab to manage: one window, one process, one
@@ -104,7 +105,8 @@ clean shutdown.
 - **Prepare the aircraft**: motors on a drawing of your own airframe,
   parameters, calibration, radio, PID tuning and firmware, in the same window.
 - **Review the flight**: download the vehicle's logs, or use the recording
-  Corvus made itself, and read either in the built-in Flight Review.
+  Corvus made itself, and read either in the built-in Flight Review. Add notes,
+  compare flights and print the result.
 - **Work in the field**: nothing loads from the internet. Maps, elevation and
   buildings can be downloaded in advance for a field with no connection.
 
@@ -126,7 +128,7 @@ the documentation that explains it.
 | ⚡ **Ready fast** | Flight telemetry only on connect; parameters when *you* ask for them. [More](https://m-bsquared.github.io/CorvusGCS/guide/index.html#ready-in-seconds) |
 | 🛩️ **Fly** | Live map, floating flight HUD, arm / takeoff / land / return, flight modes, click the map to fly there, on-screen joystick and keyboard control, and an optional preflight checklist. [More](https://m-bsquared.github.io/CorvusGCS/guide/flying.html) |
 | 🚁 **Several vehicles** | Every vehicle on the link, and on extra links such as a second radio, on one map: each with its own name, colour, marker and track. Take control of any of them from the vehicle list. [More](https://m-bsquared.github.io/CorvusGCS/guide/flying.html#vehicles) |
-| 🌍 **See in 3D** | A spinnable globe, real terrain at true scale (or your own GeoTIFF or XYZ surface model, served by Corvus itself), OpenStreetMap buildings, and the aircraft drawn at its real altitude. [More](https://m-bsquared.github.io/CorvusGCS/guide/3d-offline.html) |
+| 🌍 **See in 3D** | A spinnable globe, real terrain at true scale (or your own GeoTIFF or XYZ surface model, served by Corvus itself), buildings and trees from OpenStreetMap, and the aircraft drawn at its real altitude. Fly along from the cockpit or from behind the aircraft, and preview a mission before the upload. [More](https://m-bsquared.github.io/CorvusGCS/guide/3d-offline.html) |
 | 📴 **Work offline** | Nothing loads from the internet. Download named areas with their elevation and buildings in advance. [More](https://m-bsquared.github.io/CorvusGCS/guide/3d-offline.html#offline) |
 | 🧭 **Plan a mission** | Draw it on the map, read it as an altitude profile against the terrain, drag heights on the chart, save, upload, and fly on a second press. [More](https://m-bsquared.github.io/CorvusGCS/guide/mission.html) |
 | 📡 **Connect** | Connects on its own to what is plugged in; serial, UDP and TCP by hand; link quality; automatic reconnect; share the link with other ground stations and programs over UDP and TCP. [More](https://m-bsquared.github.io/CorvusGCS/guide/connect.html) |
@@ -136,11 +138,11 @@ the documentation that explains it.
 | 🛡️ **Set limits** | Maximum distance and height, return profile, a failsafe for every loss, rangefinders and optical flow with one switch, and the battery page. [More](https://m-bsquared.github.io/CorvusGCS/guide/safety.html) |
 | 🛰️ **RTK and Remote ID** | Plug in a base station and corrections flow; NTRIP too. Program SiK radios. Broadcast Remote ID. [More](https://m-bsquared.github.io/CorvusGCS/guide/hardware.html) |
 | 🎥 **Watch the camera** | RTSP or WebRTC cameras in floating windows you can put on a second screen. A frozen picture is never passed off as live. [More](https://m-bsquared.github.io/CorvusGCS/guide/video.html) |
-| 📊 **Review flights** | Flight Review for a ULog, Telemetry Review for the recording that always exists, radio link included. [More](https://m-bsquared.github.io/CorvusGCS/guide/analysis.html) |
+| 📊 **Review flights** | Flight Review for a PX4 ULog or an ArduPilot DataFlash log (`.bin`), Telemetry Review for the recording that always exists, radio link included. Plot any signal, note what happened, compare up to four logs, save it all as a PDF. [More](https://m-bsquared.github.io/CorvusGCS/guide/analysis.html) |
 | 🖥️ **Tools** | MAVLink console, SSH terminal to a companion computer with one press launch buttons, and plugins you install from Settings when you need them, each from its own repository: [Schwalby](https://github.com/M-BSquared/corvus-schwalby), [Map Entities](https://github.com/M-BSquared/corvus-map-entities) (trees, gates and devices with a range, placed on the map), the [Vibration Monitor](https://github.com/M-BSquared/corvus-vibration), [TAK](https://github.com/M-BSquared/corvus-tak) (the contacts, markers, routes and drawings of ATAK, CivTAK and WinTAK on the map, the aircraft on theirs, and its own tab beside the map for the full palette of friend, hostile, neutral and unknown markers, routes drawn click by click, circles and drawings corner by corner), the [NuttX Console](https://github.com/M-BSquared/corvus-nuttx-console) (the PX4 shell over MAVLink, as a console or in a terminal window), the [Trajectory Viewer](https://github.com/M-BSquared/corvus-trajectory-viewer) (a reference route from a file, drawn under the flown track), the [Remote ID Check](https://github.com/M-BSquared/corvus-remote-id-check) (the codes this station sends against the tables of the standard) and [AI Chat](https://github.com/M-BSquared/corvus-ai-chat) (a language model of your choice, local or hosted). A plugin runs code inside Corvus: install only what you trust, at your own risk. A plugin can have a tab of its own, and the console and SSH tabs can be switched off. [More](https://m-bsquared.github.io/CorvusGCS/guide/plugins.html) |
 | 🎨 **Personalise** | Six colour themes, interface scale from 80 % to 150 %, units, your own logo, and English, German or French. A language is one file, so more can be added. [More](https://m-bsquared.github.io/CorvusGCS/guide/settings.html) |
 | 💻 **Just run it** | One standalone app for macOS, Linux and Windows. No install, no server, no browser, clean shutdown every time. [More](https://m-bsquared.github.io/CorvusGCS/guide/install.html) |
-| 🤖 **AI clients** | Switch on the MCP server and an AI client such as OpenCode can read the vehicle and, as far as you allow it, change parameters, fly missions, points and search patterns, or steer it directly. It reads telemetry, draws lines, arrows and areas on your map, can fly along them, and plans missions in your mission planner. The AI Chat plugin has these tools by itself and asks you before anything that changes the aircraft. One switch per kind of act, each can ask you first, and a Stop on the map takes it all back. It can also read the contacts on a TAK network and, if you allow it, send markers, routes, circles, drawings and chat to ATAK, CivTAK and WinTAK. Plugins can add tools, and Schwalby lets the client add launch buttons you then allow. Optional, off for other programs until you switch it on, and at your own risk. [More](https://m-bsquared.github.io/CorvusGCS/guide/mcp.html) |
+| 🤖 **AI clients** | Switch on the MCP server and an AI client such as OpenCode can read the vehicle and, as far as you allow it, change parameters, fly missions, points and search patterns, or steer it directly. It reads telemetry, draws lines, arrows and areas on your map, can fly along them, and plans missions in your mission planner. It reads your flight logs: ask it to compare the last flights, or why one crashed, and it shows you the seconds that matter. It changes settings, downloads offline maps, and helps you set up a vehicle, from calibration to a motor test. The AI Chat plugin has these tools by itself and asks you before anything that changes the aircraft. One switch per kind of act, each can ask you first (once, for the session or for good), and a Stop on the map takes it all back. It can also read the contacts on a TAK network and, if you allow it, send markers, routes, circles, drawings and chat to ATAK, CivTAK and WinTAK. Plugins can add tools, and Schwalby lets the client add launch buttons you then allow. Optional, off for other programs until you switch it on, and at your own risk. [More](https://m-bsquared.github.io/CorvusGCS/guide/mcp.html) |
 
 **Safety is built in:** parameter writes, motor tests, firmware flashing and ESC
 calibration are all refused while the aircraft is armed, and the on-screen

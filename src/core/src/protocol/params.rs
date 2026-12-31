@@ -25,6 +25,7 @@ use corvus_link::plain::{Message, Value};
 use indexmap::IndexMap;
 
 use super::{targeted, RequestHost};
+use crate::priority_lock::PriorityLock;
 
 /// What the engine asks of the bridge it runs on.
 pub trait ParamHost: RequestHost {
@@ -43,6 +44,12 @@ pub trait ParamHost: RequestHost {
     fn notify(&self, status: &Status);
     /// Starts the download watchdog thread (only while the bridge runs).
     fn start_watchdog(&self);
+
+    /// The command lock, taken for one write at a time where many follow one
+    /// another, so an RTL waits for one of them and not for all.
+    fn command_lock(&self) -> Option<&PriorityLock> {
+        None
+    }
 
     /// How long a full download may take before it is called incomplete.
     fn download_budget_s(&self) -> f64 {
@@ -187,12 +194,9 @@ impl Pending {
         true
     }
 
-    fn result(&self) -> Option<i64> {
-        self.lock().1
-    }
-
-    fn clear(&self) {
-        *self.lock() = (false, None);
+    /// The result, cleared in the same step so the next one is not lost.
+    fn take(&self) -> Option<i64> {
+        std::mem::take(&mut *self.lock()).1
     }
 }
 
@@ -587,13 +591,17 @@ impl ParamEngine {
             if state != "downloading" {
                 return;
             }
-            if count <= 0 {
-                continue;
-            }
-            if received >= count {
+            if count > 0 && received >= count {
                 return;
             }
             let now = host.now();
+            if count <= 0 {
+                // Not one answer: given up later than a list that has begun, but given up.
+                if now - started_at > 2.0 * host.download_budget_s() {
+                    return self.finish_incomplete(host);
+                }
+                continue;
+            }
             if now - started_at > host.download_budget_s() {
                 return self.finish_incomplete(host);
             }
@@ -605,7 +613,9 @@ impl ParamEngine {
             }
             let mut missing: Vec<i64> = (0..count).filter(|i| !seen.contains(i)).collect();
             if missing.is_empty() {
-                return;
+                // Every index came, yet a name is missing: PX4 numbers the
+                // parameters anew when a module starts during the download.
+                return self.finish_incomplete(host);
             }
             self.state().retransmit_round = round + 1;
             let (per_round, gap) = if host.slow_link() {
@@ -876,7 +886,8 @@ impl ParamEngine {
                 if !pending.wait(remaining) {
                     break;
                 }
-                if pending.result() == Some(-2) {
+                // Before the cache is read: an echo after that wakes the next wait.
+                if pending.take() == Some(-2) {
                     host.set_error("not connected");
                     return Err(());
                 }
@@ -888,7 +899,6 @@ impl ParamEngine {
                         break;
                     }
                 }
-                pending.clear();
             }
             if confirmed || answered {
                 break;
@@ -984,7 +994,11 @@ impl ParamEngine {
             for _attempt in 0..PARAM_VERIFY_REWRITES {
                 row.rewritten = true;
                 row.error.clear();
-                if !self.set_param(host, name, *value) {
+                let written = {
+                    let _gate = host.command_lock().map(PriorityLock::lock);
+                    self.set_param(host, name, *value)
+                };
+                if !written {
                     let last = host.last_error();
                     row.error = if last.is_empty() {
                         "write failed".to_string()
@@ -1096,6 +1110,7 @@ impl ParamEngine {
             if !host.running() || self.upload_cancel.load(Ordering::SeqCst) {
                 break;
             }
+            let gate = host.command_lock().map(PriorityLock::lock);
             let ok = self.set_param(host, name, *value);
             if ok {
                 self.state().upload_done += 1;
@@ -1117,6 +1132,7 @@ impl ParamEngine {
                 s.value = Some(*value);
                 s
             };
+            drop(gate);
             host.notify(&status);
         }
         let interrupted = self.upload_cancel.load(Ordering::SeqCst) || !host.running();

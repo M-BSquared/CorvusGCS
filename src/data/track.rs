@@ -118,7 +118,7 @@ pub struct Track {
     pub past: Vec<Vec<Point>>,
     pub current: Vec<Point>,
     window: Vec<Point>,
-    last_armed: Option<bool>,
+    pub(crate) last_armed: Option<bool>,
     /// Bumped on every change, so a painter can tell when to redraw.
     pub revision: u64,
 }
@@ -246,6 +246,12 @@ impl Track {
         let previous = self.last_armed.replace(armed);
         previous == Some(false) && armed
     }
+}
+
+/// Did an uptime (ms) that went from `before` to `now` start over? A packet a
+/// radio delivers out of order steps back a little and is no reboot.
+pub fn rebooted(before: f64, now: f64) -> bool {
+    before > 0.0 && now > 0.0 && now + corvus_core::protocol::receive::VEHICLE_REBOOT_BACKSTEP_MS as f64 <= before
 }
 
 /// The track as drawn: `coords` with the curved stretches filled in.

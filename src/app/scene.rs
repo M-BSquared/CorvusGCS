@@ -13,12 +13,15 @@
 //! (the pointer leaves), `scroll` (`[x, y, dy]`), `text`,
 //! `key`, `open` (a page, as an AI client names it), `panel` (a tab of the side panel),
 //! `fit` (`[west, south, east, north]`), `look` (`[lng, lat, zoom]`) and `three_d`
-//! (`{"bearing": 20, "zoom": 0.5}`, from where the map looks).
+//! (`{"bearing": 20, "zoom": 0.5}`, from where the map looks), `fly` (`chase`, `cockpit`, `pip` or
+//! `map`) and `show_logs` (what `show_flight_logs` of the MCP server sends the window).
 
 use std::sync::OnceLock;
 
 use eframe::egui::{self, Pos2, Vec2};
 use serde_json::Value;
+
+use crate::analysis::Shown;
 
 /// The padding a fitted flight keeps from the edges of the map.
 const FIT_PAD: f32 = 90.0;
@@ -36,6 +39,8 @@ pub struct Scene {
 /// What a step asks of the window.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Act {
+    Fly(String),
+    ShowLogs(Shown),
     Open(String),
     Panel(String),
     Fit([f64; 4]),
@@ -197,6 +202,10 @@ impl Scene {
         if let Some(p) = step["panel"].as_str() {
             acts.push(Act::Panel(p.to_string()));
         }
+        if let Some(how) = step["fly"].as_str() {
+            acts.push(Act::Fly(how.to_string()));
+        }
+        acts.extend(step.get("show_logs").and_then(Shown::from_event).map(Act::ShowLogs));
         if let Some(b) = numbers::<4>(&step["fit"]) {
             acts.push(Act::Fit(b));
         }
@@ -256,6 +265,17 @@ mod tests {
                 zoom: 0.0
             }
         );
+    }
+
+    #[test]
+    fn a_flight_view_and_logs_are_staged() {
+        let mut s = Scene::parse(&json!({"steps": [{"at": 1, "fly": "chase"},
+            {"at": 1, "show_logs": {"files": [{"file": "a.ulg"}, {"file": "b.ulg"}], "view": "compare"}},
+            {"at": 1, "show_logs": {"files": []}}]}));
+        let acts = s.input(&mut at(1.0));
+        assert_eq!(acts.len(), 2, "no logs is nothing to show");
+        assert_eq!(acts[0], Act::Fly("chase".into()));
+        assert!(matches!(&acts[1], Act::ShowLogs(l) if l.files.len() == 2));
     }
 
     #[test]

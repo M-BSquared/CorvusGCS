@@ -130,7 +130,7 @@ impl Default for TrackLook {
 
 /// The one flight drawn in the colours of its speed.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum SpeedFlight {
+pub enum SpeedFlight {
     /// The flight in progress until the next arm.
     Current,
     /// The latest earlier flight, by its index.
@@ -148,6 +148,17 @@ fn speed_flight(on: bool, current: usize, past: usize) -> Option<SpeedFlight> {
     } else {
         past.checked_sub(1).map(SpeedFlight::Past)
     }
+}
+
+/// That flight, its points and their scale; none where no speed is known.
+fn coloured_flight(on: bool, track: &Track) -> Option<(SpeedFlight, &[Point], crate::map::speed::Scale)> {
+    let which = speed_flight(on, track.current.len(), track.past.len())?;
+    let flight = match which {
+        SpeedFlight::Current => &track.current,
+        SpeedFlight::Past(i) => track.past.get(i)?,
+    };
+    let scale = crate::map::speed::Scale::of(flight)?;
+    Some((which, flight, scale))
 }
 
 /// The colour of each earlier flight, oldest first (`pastColors`): the same
@@ -452,6 +463,13 @@ impl Map {
         crate::map3d::gpu::request_release();
     }
 
+    /// The 3D map, when it was opened, takes over settings changed elsewhere.
+    pub fn reread_settings(&mut self) {
+        if let Some(t) = &mut self.three {
+            t.reread_settings();
+        }
+    }
+
     /// The 3D view and the source catalogue, for the panel that sets it up.
     pub fn three_settings(&mut self, ctx: &egui::Context) -> (&mut Map3d, &Value) {
         self.ensure_three(ctx);
@@ -509,6 +527,9 @@ impl Map {
         let past_colors = past_colors(&self.look, flown_hex.as_deref().unwrap_or(""), self.track.past.len());
         let vehicle_color = self.others.flown_color.unwrap_or_else(style::vehicle);
         let flat = self.leaving && t.is_flat();
+        let landed = state.get("armed").and_then(Value::as_bool) != Some(true);
+        let by_speed = self.look.speed_colors && landed && !self.planner;
+        let by_speed = coloured_flight(by_speed, &self.track).map(|(which, _, scale)| (which, scale));
         let input = t.show(
             ui,
             rect,
@@ -523,6 +544,7 @@ impl Map {
                 track_color,
                 past_colors,
                 in_air: self.look.in_air,
+                by_speed,
                 track_width: self.look.width,
                 allow_pan: !self.plugins.suppress_map_pan(),
                 pose,
@@ -619,6 +641,12 @@ impl Map {
                     crate::map::flown::paint(&painter, &at, f);
                 }
                 self.tools.paint(&painter, &at, vehicle);
+            }
+            let hover = input.hover.filter(|_| input.over && !self.measure.active);
+            if let Some((q, (which, scale))) = hover.zip(by_speed) {
+                if let Some((at, p)) = t.speed_at(rect, q, which, scale, self.look.in_air) {
+                    crate::map::speed::paint_readout(&painter, at, &p, scale, &units);
+                }
             }
         }
         if std::env::var_os("CORVUS_GUI_3D_PANEL").is_some() {
@@ -725,16 +753,24 @@ impl Map {
     /// markers, and the hand-over of the flown track when the flown vehicle
     /// changes (`noteVehicle`). True while a marker is easing.
     pub fn sync_fleet(&mut self, snap: &crate::fleet::Snapshot, state: &Value, dt: f32) -> bool {
+        self.follow_owner(state);
+        let owner = self.track_owner.clone().unwrap_or_default();
+        self.others.sync(snap, &owner, dt)
+    }
+
+    /// Hands the flown track over when another vehicle is flown.
+    fn follow_owner(&mut self, state: &Value) {
         let id = state.get("vehicle_id").and_then(Value::as_str).unwrap_or("");
         if !id.is_empty() && self.track_owner.as_deref() != Some(id) {
             if let Some(old) = self.track_owner.replace(id.to_string()) {
                 let next = self.others.tracks.take(id).unwrap_or_default();
                 let (current, past) = self.track.swap(next.0, next.1);
                 self.others.tracks.stash(&old, current, past);
+                // The other vehicle's clock and arming say nothing about this one.
+                self.last_boot_ms = None;
+                self.track.last_armed = None;
             }
         }
-        let owner = self.track_owner.clone().unwrap_or_default();
-        self.others.sync(snap, &owner, dt)
     }
 
     /// The operator removed a vehicle.
@@ -745,6 +781,7 @@ impl Map {
     /// Feeds one telemetry state: the track, and the first-fix jump.
     pub fn update(&mut self, state: &Value) {
         self.save_tracks();
+        self.follow_owner(state);
         if state.get("connected") != Some(&Value::Bool(true)) {
             return;
         }
@@ -752,7 +789,7 @@ impl Map {
         if let Some(b) = boot {
             // time_boot_ms restarts near zero on boot, so a value that moves
             // backwards is a new flight session, never a link drop.
-            if self.look.clear_on_restart && self.last_boot_ms.is_some_and(|p| b < p) {
+            if self.look.clear_on_restart && self.last_boot_ms.is_some_and(|p| crate::data::track::rebooted(p, b)) {
                 self.track.clear();
             }
             self.last_boot_ms = Some(b);
@@ -781,8 +818,11 @@ impl Map {
         &self.regions
     }
 
-    /// Longitude, latitude and zoom of the flat view's centre, as last drawn.
+    /// Longitude, latitude and zoom of the view's centre, as last drawn.
     pub fn camera(&self) -> Option<(f64, f64, f64)> {
+        if let Some(t) = self.three.as_ref().filter(|_| self.three_d) {
+            return Some((t.cam.lng, t.cam.lat, t.cam.zoom));
+        }
         self.view
     }
 
@@ -1357,16 +1397,11 @@ impl Plugin for Layers<'_, '_> {
         // arm, else the latest earlier one) in the colours of its speed.
         let last_past = self.track.past.len().checked_sub(1);
         let by_speed = flown && self.look.speed_colors && self.landed;
-        let speed_flight = match speed_flight(by_speed, self.track.current.len(), self.track.past.len()) {
-            Some(SpeedFlight::Current) => Some(&self.track.current),
-            Some(SpeedFlight::Past(i)) => self.track.past.get(i),
-            None => None,
-        };
-        let speed_line = speed_flight.and_then(|f| {
-            let scale = crate::map::speed::Scale::of(f)?;
-            let flight = track::smooth(f);
-            let pts = flight.iter().map(|p| screen(projector, rect, p)).collect();
-            Some(crate::map::speed::Line { pts, flight, scale })
+        let speed_flight = coloured_flight(by_speed, self.track).map(|(_, f, scale)| (track::smooth(f), scale));
+        let speed_line = speed_flight.as_ref().map(|(flight, scale)| crate::map::speed::Line {
+            pts: flight.iter().map(|p| screen(projector, rect, p)).collect(),
+            flight,
+            scale: *scale,
         });
         let past_is_speed = speed_line.is_some() && self.track.current.len() < 2;
         for (i, (flight, color)) in self.track.past.iter().zip(&past).enumerate().filter(|_| flown) {
@@ -1874,5 +1909,18 @@ mod tests {
         assert_eq!(credit_text("Esri", Some("Mapzen")), "Esri | Mapzen");
         assert_eq!(credit_text("Esri", Some("Esri")), "Esri");
         assert_eq!(credit_text("", Some("Mapzen")), "Mapzen");
+    }
+
+    #[test]
+    fn another_vehicle_brings_its_own_clock_and_arming() {
+        let mut m = test_map();
+        m.look.clear_on_restart = true;
+        let state = |id: &str, boot: i64, armed: bool| json!({"connected": true, "vehicle_id": id, "boot_ms": boot, "armed": armed, "position": [11.6, 48.1]});
+        m.update(&state("main:1", 900_000, false));
+        assert_eq!(m.track_owner.as_deref(), Some("main:1"));
+        m.update(&state("main:2", 10_000, true));
+        assert_eq!(m.track_owner.as_deref(), Some("main:2"));
+        assert_eq!(m.last_boot_ms, Some(10_000.0));
+        assert!(m.track.past.is_empty(), "no takeoff was seen");
     }
 }

@@ -127,6 +127,29 @@ impl Backend {
     }
 }
 
+/// The backend of this window. It lives here and not in `main`, because Quit
+/// from the macOS menu ends the process without returning there.
+static OWN: std::sync::Mutex<Option<Backend>> = std::sync::Mutex::new(None);
+
+/// Hands over the backend this window started.
+pub fn keep(backend: Backend) {
+    *OWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(backend);
+}
+
+/// Stops the backend handed over with [`keep`], if it still runs.
+pub fn stop_own() {
+    let Some(own) = OWN.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    // The window is gone already: a backend that hangs may not live on unseen.
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        eprintln!("corvus-gcs: the backend did not stop in time");
+        std::process::exit(1);
+    });
+    drop(own);
+}
+
 impl Drop for Backend {
     fn drop(&mut self) {
         self.stop();

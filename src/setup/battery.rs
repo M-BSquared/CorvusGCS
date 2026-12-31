@@ -196,9 +196,8 @@ impl BatteryPage {
             }
         }
         if let Some(doc) = &mut self.doc {
-            for s in &mut doc.sections {
-                self.form.take_answers(&mut s.fields);
-            }
+            self.form
+                .take_answers(doc.sections.iter_mut().flat_map(|s| s.fields.iter_mut()));
         }
         let mut done = Vec::new();
         for (i, (_, p)) in self.saves.iter().enumerate() {

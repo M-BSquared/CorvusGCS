@@ -83,7 +83,11 @@
   },
   {
    "id": "speed_track",
+   "web": "speed-track",
    "title": "The flown track coloured by speed: slow green, fast red",
+   "ui": {
+    "speed_button": true
+   },
    "page": "home",
    "panel": "collapsed",
    "path": "figure_eight",
@@ -92,10 +96,34 @@
     "alt": 40.0,
     "once": true,
     "land": true,
-    "speeds": [2.0, 5.0, 12.0, 18.0, 18.0, 9.0, 3.0, 1.5, 4.0, 14.0, 20.0, 11.0, 4.0, 2.0]
+    "speeds": [
+     2.0,
+     5.0,
+     12.0,
+     18.0,
+     18.0,
+     9.0,
+     3.0,
+     1.5,
+     4.0,
+     14.0,
+     20.0,
+     11.0,
+     4.0,
+     2.0
+    ]
    },
    "takeoff": 8.0,
-   "settle": 140.0
+   "settle": 140.0,
+   "steps": [
+    {
+     "at": 149.0,
+     "move": [
+      866,
+      322
+     ]
+    }
+   ]
   },
   {
    "id": "three_d",
@@ -106,7 +134,7 @@
    "panel": "collapsed",
    "path": "swoop",
    "takeoff": 8.0,
-   "terrain": "dem_11e6db89d6",
+   "terrain": "own",
    "three_d": {
     "bearing": 20.0,
     "zoom": 0.6
@@ -245,8 +273,26 @@
    "armed": false,
    "mode": "POSCTL",
    "logs": 9,
-   "review_log": true,
-   "settle": 15.0
+   "review_log": [
+    [
+     "log_006_2026-09-14_16-05.ulg",
+     "loose_prop"
+    ],
+    [
+     "log_007_2026-09-15_09-20.ulg",
+     "hop"
+    ],
+    [
+     "log_008_2026-09-15_17-45.ulg",
+     "crash"
+    ],
+    [
+     "log_009_2026-09-16_10-40.ulg",
+     "tuned"
+    ]
+   ],
+   "settle": 15.0,
+   "web": "analysis"
   },
   {
    "id": "flight_review",
@@ -273,8 +319,8 @@
     {
      "at": 18,
      "click": [
-      1471,
-      845
+      1395,
+      906
      ]
     },
     {
@@ -282,7 +328,7 @@
      "scroll": [
       800,
       400,
-      400
+      430
      ]
     },
     {
@@ -379,18 +425,6 @@
    "ui": {
     "windows_in_app": true
    }
-  },
-  {
-   "id": "plugins",
-   "web": "plugins",
-   "title": "A plugin beside the map",
-   "theme": "light",
-   "page": "home",
-   "panel": "plugins",
-   "plugin": "vibration",
-   "path": "swoop",
-   "takeoff": 8.0,
-   "settle": 50.0
   },
   {
    "id": "live_messages",
@@ -550,277 +584,6 @@
      "gone": true
     }
    ]
-  },
-  {
-   "id": "plugin_schwalby",
-   "web": "plugin-schwalby",
-   "title": "Schwalby: programs here or over SSH",
-   "theme": "green",
-   "page": "home",
-   "panel": "plugins",
-   "plugin": "schwalby",
-   "path": "swoop",
-   "takeoff": 8.0,
-   "plugin_settings": {
-    "schwalby": {
-     "companion": {
-      "name": "Companion",
-      "host": "127.0.0.1",
-      "interval_s": 2,
-      "timeout_s": 6,
-      "connection": "Mission computer"
-     },
-     "buttons": [
-      {
-       "id": "mission",
-       "label": "Mission script",
-       "target": "ssh",
-       "connection": "Mission computer",
-       "directory": "~/mission",
-       "command": "./start_mission.sh",
-       "mode": "terminal"
-      },
-      {
-       "id": "sync",
-       "label": "Copy logs to the NAS",
-       "target": "local",
-       "directory": "~/flights",
-       "command": "./sync_logs.sh",
-       "mode": "background"
-      },
-      {
-       "id": "recorder",
-       "label": "Recorder",
-       "target": "ssh",
-       "connection": "Mission computer",
-       "directory": "~/payload",
-       "command": "python3 record.py --out /data/flights",
-       "mode": "terminal",
-       "restart": true
-      },
-      {
-       "id": "disk",
-       "label": "Free space on /data",
-       "target": "ssh",
-       "connection": "Mission computer",
-       "directory": "~",
-       "command": "df -h /data",
-       "mode": "terminal"
-      }
-     ]
-    }
-   },
-   "settle": 50.0,
-   "ssh": true,
-   "steps": [
-    {
-     "at": 16,
-     "click": [
-      1366,
-      271
-     ]
-    },
-    {
-     "at": 20,
-     "click": [
-      1366,
-      360
-     ]
-    },
-    {
-     "at": 24,
-     "gone": true
-    }
-   ]
-  },
-  {
-   "id": "plugin_map_entities",
-   "web": "plugin-map-entities",
-   "title": "Map Entities: a gate, trees and a radar on the map",
-   "readme": "screenshot_map_entities.jpg",
-   "page": "home",
-   "panel": "plugins",
-   "plugin": "map-entities",
-   "path": "swoop",
-   "takeoff": 8.0,
-   "plugin_settings": {
-    "map-entities": {
-     "entities": [
-      {
-       "id": "field-gate",
-       "kind": "gate",
-       "name": "Field gate",
-       "color": "#FFD60A",
-       "lat": 48.0760732,
-       "lng": 11.6433106,
-       "lat2": 48.0758753,
-       "lng2": 11.6434452,
-       "base": 30,
-       "height": 20,
-       "note": "Fly through at 40 m"
-      },
-      {
-       "id": "oak",
-       "kind": "tree",
-       "name": "Oak",
-       "lat": 48.0761901,
-       "lng": 11.6428664,
-       "note": "",
-       "radius": 6,
-       "height": 18
-      },
-      {
-       "id": "lime",
-       "kind": "tree",
-       "name": "Lime",
-       "lat": 48.076244,
-       "lng": 11.6438086,
-       "note": "",
-       "radius": 5,
-       "height": 14
-      },
-      {
-       "id": "radar",
-       "kind": "radar",
-       "name": "Radar",
-       "lat": 48.0752234,
-       "lng": 11.6429932,
-       "note": "",
-       "radius": 70,
-       "alert": true,
-       "angle": 110,
-       "bearing": 15
-      },
-      {
-       "id": "pad",
-       "kind": "pad",
-       "name": "Pad",
-       "lat": 48.075718,
-       "lng": 11.642051,
-       "note": ""
-      },
-      {
-       "id": "pilot",
-       "kind": "person",
-       "name": "Pilot",
-       "lat": 48.0755921,
-       "lng": 11.6419433,
-       "note": ""
-      },
-      {
-       "id": "ground-station",
-       "kind": "vehicle",
-       "name": "Ground station",
-       "lat": 48.075673,
-       "lng": 11.6415799,
-       "note": ""
-      },
-      {
-       "id": "survey-camera",
-       "kind": "camera",
-       "name": "Survey camera",
-       "lat": 48.0766329,
-       "lng": 11.6447493,
-       "note": "",
-       "radius": 35,
-       "alert": false,
-       "angle": 360,
-       "bearing": 0
-      }
-     ]
-    }
-   },
-   "settle": 50.0,
-   "steps": [
-    {
-     "at": 40,
-     "click": [
-      1322,
-      667
-     ]
-    },
-    {
-     "at": 44,
-     "scroll": [
-      1400,
-      800,
-      420
-     ]
-    },
-    {
-     "at": 46,
-     "gone": true
-    }
-   ]
-  },
-  {
-   "id": "plugin_nuttx_console",
-   "web": "plugin-nuttx-console",
-   "title": "NuttX Console: the PX4 shell over MAVLink",
-   "theme": "orange",
-   "page": "home",
-   "panel": "plugins",
-   "plugin": "nuttx-console",
-   "path": "swoop",
-   "takeoff": 8.0,
-   "settle": 50.0,
-   "steps": [
-    {
-     "at": 14,
-     "click": [
-      1382,
-      938
-     ]
-    },
-    {
-     "at": 15,
-     "text": "ver all"
-    },
-    {
-     "at": 15.6,
-     "key": "Enter"
-    },
-    {
-     "at": 19,
-     "text": "param show MPC_XY_VEL_MAX"
-    },
-    {
-     "at": 19.6,
-     "key": "Enter"
-    },
-    {
-     "at": 23,
-     "text": "listener sensor_combined"
-    },
-    {
-     "at": 23.6,
-     "key": "Enter"
-    },
-    {
-     "at": 27,
-     "gone": true
-    }
-   ]
-  },
-  {
-   "id": "plugin_trajectory_viewer",
-   "web": "plugin-trajectory-viewer",
-   "title": "Trajectory Viewer: a reference route under the flown track",
-   "page": "home",
-   "panel": "plugins",
-   "plugin": "trajectory-viewer",
-   "path": "swoop",
-   "takeoff": 8.0,
-   "plugin_settings": {
-    "trajectory-viewer": {
-     "file": "campus_hop_planned.txt",
-     "points": "11.642051 48.075718 40\n11.6420945 48.0757287 40\n11.6421378 48.0757396 40\n11.6421809 48.0757506 40\n11.642224 48.0757618 40\n11.642267 48.075773 40\n11.6423101 48.0757841 40\n11.6423531 48.0757952 40\n11.6423962 48.0758061 40\n11.6424393 48.0758168 40\n11.6424826 48.0758272 40\n11.6425261 48.0758374 40\n11.6425697 48.0758472 40\n11.6426134 48.0758567 40\n11.6426574 48.0758658 40\n11.6427015 48.0758745 40\n11.6427458 48.0758829 40\n11.6427903 48.0758908 40\n11.642835 48.0758984 40\n11.6428799 48.0759057 40\n11.6429249 48.0759126 40\n11.6429701 48.0759193 40\n11.6430154 48.0759257 40\n11.6430608 48.0759318 40\n11.6431062 48.0759379 40\n11.6431516 48.0759438 40\n11.6431971 48.0759497 40\n11.6432425 48.0759556 40\n11.6432878 48.0759616 40\n11.6433329 48.0759678 40\n11.6433779 48.0759742 40\n11.6434227 48.075981 40\n11.6434672 48.0759881 40\n11.6435114 48.0759956 40\n11.6435552 48.0760037 40\n11.6435987 48.0760124 40\n11.6436417 48.0760217 40\n11.6436843 48.0760317 40\n11.6437263 48.0760425 40\n11.6437679 48.0760541 40\n11.6438089 48.0760666 40\n11.6438493 48.07608 40\n11.6438891 48.0760943 40\n11.6439283 48.0761096 40\n11.6439669 48.0761258 40\n11.6440049 48.0761431 40\n11.6440422 48.0761614 40\n11.6440789 48.0761806 40\n11.6441149 48.0762008 40\n11.6441504 48.076222 40\n11.6441852 48.0762442 40\n11.6442195 48.0762672 40\n11.6442533 48.0762911 40\n11.6442865 48.0763158 40\n11.6443192 48.0763413 40\n11.6443514 48.0763675 40\n11.6443832 48.0763944 40\n11.6444146 48.0764218 40\n11.6444457 48.0764498 40\n11.6444765 48.0764782 40\n11.644507 48.076507 40",
-     "frame": "wgs84",
-     "color": "magenta",
-     "drawn": true
-    }
-   },
-   "settle": 50.0
   },
   {
    "id": "geofence",
@@ -1006,7 +769,7 @@
      48.0762306
     ]
    ],
-   "terrain": "dem_11e6db89d6",
+   "terrain": "own",
    "three_d": {
     "bearing": 25.0,
     "zoom": 0.5
@@ -1305,40 +1068,667 @@
    "settle": 45.0
   },
   {
-   "id": "plugin_ai_chat",
-   "web": "plugin-ai-chat",
-   "title": "AI Chat beside the map",
+   "id": "fly_chase",
+   "web": "onboard-chase",
+   "title": "Onboard view from behind the aircraft",
+   "theme": "blue",
    "page": "home",
-   "panel": "plugins",
-   "plugin": "ai-chat",
-   "path": "swoop",
+   "panel": "collapsed",
+   "path": "figure_eight",
    "takeoff": 8.0,
-   "model": true,
-   "plugin_settings": {
-    "ai-chat": {
-     "_options": {
-      "url": "http://127.0.0.1:8979",
-      "model": "local-model",
-      "offer": "all"
-     }
-    }
+   "terrain": "own",
+   "fly": "chase",
+   "settle": 26.0,
+   "path_options": {
+    "alt": 28
    },
-   "settle": 50.0,
    "steps": [
     {
-     "at": 15,
+     "at": 34,
+     "scroll": [
+      700,
+      400,
+      -700
+     ]
+    },
+    {
+     "at": 35,
+     "gone": true
+    }
+   ]
+  },
+  {
+   "id": "fly_cockpit",
+   "web": "onboard-cockpit",
+   "title": "Onboard view from the cockpit",
+   "theme": "blue",
+   "page": "home",
+   "panel": "collapsed",
+   "path": "figure_eight",
+   "takeoff": 8.0,
+   "terrain": "own",
+   "fly": "cockpit",
+   "settle": 26.0,
+   "path_options": {
+    "alt": 28
+   }
+  },
+  {
+   "id": "fly_pip",
+   "web": "onboard-window",
+   "title": "Onboard view in a small window beside the map",
+   "page": "home",
+   "panel": "collapsed",
+   "path": "swoop",
+   "takeoff": 8.0,
+   "terrain": "own",
+   "fly": "pip",
+   "settle": 50.0
+  },
+  {
+   "id": "trees",
+   "web": "map-3d-trees",
+   "title": "OpenStreetMap trees and buildings in 3D",
+   "page": "home",
+   "panel": "collapsed",
+   "path": "swoop",
+   "takeoff": 8.0,
+   "config": {
+    "map": {
+     "three_d_detail": "full",
+     "three_d_trees": "on"
+    }
+   },
+   "three_d": {
+    "bearing": 0.0,
+    "zoom": 0.4
+   },
+   "settle": 60.0
+  },
+  {
+   "id": "mission_preview",
+   "web": "mission-preview",
+   "title": "A planned mission flown before it is uploaded",
+   "theme": "blue",
+   "page": "mission:Campus hop",
+   "panel": "collapsed",
+   "path": "parked",
+   "armed": false,
+   "mode": "POSCTL",
+   "takeoff": 0.0,
+   "terrain": "own",
+   "settle": 24.0,
+   "steps": [
+    {
+     "at": 14,
      "click": [
-      1380,
-      955
+      181,
+      682
      ]
     },
     {
      "at": 16,
-     "text": "Mark a search area on the field and a keep out zone."
+     "gone": true
+    }
+   ]
+  },
+  {
+   "id": "log_plot",
+   "web": "log-plot",
+   "title": "Plot: the signals of one log on one time axis",
+   "page": "analysis",
+   "panel": "collapsed",
+   "path": "parked",
+   "takeoff": 0.0,
+   "armed": false,
+   "mode": "POSCTL",
+   "review_log": [
+    [
+     "log_006_2026-09-14_16-05.ulg",
+     "loose_prop"
+    ],
+    [
+     "log_007_2026-09-15_09-20.ulg",
+     "hop"
+    ],
+    [
+     "log_008_2026-09-15_17-45.ulg",
+     "crash"
+    ],
+    [
+     "log_009_2026-09-16_10-40.ulg",
+     "tuned"
+    ]
+   ],
+   "settle": 18.0,
+   "backstage": [
+    {
+     "at": 8,
+     "post": "/api/mcp/settings",
+     "body": {
+      "preset": "all"
+     }
+    },
+    {
+     "at": 12,
+     "tool": "add_log_note",
+     "args": {
+      "file": "log_009_2026-09-16_10-40.ulg",
+      "text": "Gust at the turn",
+      "from": 70,
+      "around": "takeoff"
+     }
+    }
+   ],
+   "config": {
+    "mcp": {
+     "enabled": true
+    }
+   },
+   "steps": [
+    {
+     "at": 15,
+     "show_logs": {
+      "files": [
+       {
+        "file": "log_009_2026-09-16_10-40.ulg"
+       }
+      ],
+      "view": "plot",
+      "signals": [
+       "altitude",
+       "groundspeed",
+       "roll",
+       "roll_setpoint",
+       "throttle",
+       "voltage"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "log_compare",
+   "web": "log-compare",
+   "title": "Compare: three flights over each other",
+   "page": "analysis",
+   "panel": "collapsed",
+   "path": "parked",
+   "takeoff": 0.0,
+   "armed": false,
+   "mode": "POSCTL",
+   "review_log": [
+    [
+     "log_006_2026-09-14_16-05.ulg",
+     "loose_prop"
+    ],
+    [
+     "log_007_2026-09-15_09-20.ulg",
+     "hop"
+    ],
+    [
+     "log_008_2026-09-15_17-45.ulg",
+     "crash"
+    ],
+    [
+     "log_009_2026-09-16_10-40.ulg",
+     "tuned"
+    ]
+   ],
+   "settle": 18.0,
+   "steps": [
+    {
+     "at": 10,
+     "show_logs": {
+      "files": [
+       {
+        "file": "log_009_2026-09-16_10-40.ulg"
+       },
+       {
+        "file": "log_007_2026-09-15_09-20.ulg"
+       },
+       {
+        "file": "log_006_2026-09-14_16-05.ulg"
+       }
+      ],
+      "view": "compare",
+      "signals": [
+       "vibration",
+       "current"
+      ]
+     }
+    },
+    {
+     "at": 18,
+     "scroll": [
+      800,
+      600,
+      330
+     ]
+    },
+    {
+     "at": 19,
+     "gone": true
+    }
+   ]
+  },
+  {
+   "id": "log_compare_paths",
+   "web": "log-compare-paths",
+   "title": "Compare: the flown paths",
+   "page": "analysis",
+   "panel": "collapsed",
+   "path": "parked",
+   "takeoff": 0.0,
+   "armed": false,
+   "mode": "POSCTL",
+   "review_log": [
+    [
+     "log_006_2026-09-14_16-05.ulg",
+     "loose_prop"
+    ],
+    [
+     "log_007_2026-09-15_09-20.ulg",
+     "hop"
+    ],
+    [
+     "log_008_2026-09-15_17-45.ulg",
+     "crash"
+    ],
+    [
+     "log_009_2026-09-16_10-40.ulg",
+     "tuned"
+    ]
+   ],
+   "settle": 24.0,
+   "steps": [
+    {
+     "at": 10,
+     "show_logs": {
+      "files": [
+       {
+        "file": "log_009_2026-09-16_10-40.ulg"
+       },
+       {
+        "file": "log_007_2026-09-15_09-20.ulg"
+       },
+       {
+        "file": "log_006_2026-09-14_16-05.ulg"
+       }
+      ],
+      "view": "compare",
+      "signals": [
+       "vibration"
+      ]
+     }
+    },
+    {
+     "at": 24,
+     "scroll": [
+      800,
+      600,
+      800
+     ]
+    },
+    {
+     "at": 25,
+     "gone": true
+    }
+   ]
+  },
+  {
+   "id": "log_compare_numbers",
+   "web": "log-compare-numbers",
+   "title": "Compare: the numbers and parameters that differ",
+   "page": "analysis",
+   "panel": "collapsed",
+   "path": "parked",
+   "takeoff": 0.0,
+   "armed": false,
+   "mode": "POSCTL",
+   "review_log": [
+    [
+     "log_006_2026-09-14_16-05.ulg",
+     "loose_prop"
+    ],
+    [
+     "log_007_2026-09-15_09-20.ulg",
+     "hop"
+    ],
+    [
+     "log_008_2026-09-15_17-45.ulg",
+     "crash"
+    ],
+    [
+     "log_009_2026-09-16_10-40.ulg",
+     "tuned"
+    ]
+   ],
+   "settle": 24.0,
+   "steps": [
+    {
+     "at": 10,
+     "show_logs": {
+      "files": [
+       {
+        "file": "log_009_2026-09-16_10-40.ulg"
+       },
+       {
+        "file": "log_007_2026-09-15_09-20.ulg"
+       },
+       {
+        "file": "log_006_2026-09-14_16-05.ulg"
+       }
+      ],
+      "view": "compare",
+      "signals": [
+       "vibration"
+      ]
+     }
+    },
+    {
+     "at": 24,
+     "scroll": [
+      800,
+      600,
+      1500
+     ]
+    },
+    {
+     "at": 25,
+     "gone": true
+    }
+   ]
+  },
+  {
+   "id": "log_crash",
+   "web": "log-crash",
+   "title": "The seconds before a crash",
+   "page": "analysis",
+   "panel": "collapsed",
+   "path": "parked",
+   "takeoff": 0.0,
+   "armed": false,
+   "mode": "POSCTL",
+   "review_log": [
+    [
+     "log_006_2026-09-14_16-05.ulg",
+     "loose_prop"
+    ],
+    [
+     "log_007_2026-09-15_09-20.ulg",
+     "hop"
+    ],
+    [
+     "log_008_2026-09-15_17-45.ulg",
+     "crash"
+    ],
+    [
+     "log_009_2026-09-16_10-40.ulg",
+     "tuned"
+    ]
+   ],
+   "settle": 18.0,
+   "steps": [
+    {
+     "at": 12,
+     "show_logs": {
+      "files": [
+       {
+        "file": "log_008_2026-09-15_17-45.ulg"
+       }
+      ],
+      "view": "plot",
+      "signals": [
+       "roll",
+       "roll_setpoint",
+       "altitude",
+       "throttle"
+      ],
+      "range": [
+       78,
+       90
+      ]
+     }
+    },
+    {
+     "at": 20,
+     "scroll": [
+      900,
+      600,
+      150
+     ]
+    },
+    {
+     "at": 21,
+     "gone": true
+    }
+   ],
+   "theme": "blue"
+  },
+  {
+   "id": "mcp_settings",
+   "web": "mcp-settings",
+   "title": "MCP: how much an AI client may do",
+   "page": "settings:connections",
+   "panel": "collapsed",
+   "path": "parked",
+   "takeoff": 0.0,
+   "armed": false,
+   "mode": "POSCTL",
+   "config": {
+    "mcp": {
+     "enabled": true
+    }
+   },
+   "backstage": [
+    {
+     "at": 8,
+     "post": "/api/mcp/settings",
+     "body": {
+      "preset": "vehicle"
+     }
+    },
+    {
+     "at": 10,
+     "tool": "list_vehicles",
+     "args": {}
+    }
+   ],
+   "settle": 16.0,
+   "steps": [
+    {
+     "at": 14,
+     "scroll": [
+      800,
+      600,
+      900
+     ]
+    },
+    {
+     "at": 15,
+     "gone": true
+    }
+   ]
+  },
+  {
+   "id": "mcp_permissions",
+   "web": "mcp-permissions",
+   "title": "MCP: permissions by section",
+   "page": "settings:connections",
+   "panel": "collapsed",
+   "path": "parked",
+   "takeoff": 0.0,
+   "armed": false,
+   "mode": "POSCTL",
+   "config": {
+    "mcp": {
+     "enabled": true
+    }
+   },
+   "backstage": [
+    {
+     "at": 8,
+     "post": "/api/mcp/settings",
+     "body": {
+      "preset": "vehicle"
+     }
+    },
+    {
+     "at": 10,
+     "tool": "list_vehicles",
+     "args": {}
+    }
+   ],
+   "settle": 22.0,
+   "steps": [
+    {
+     "at": 14,
+     "scroll": [
+      800,
+      600,
+      900
+     ]
     },
     {
      "at": 17,
-     "key": "Enter"
+     "click": [
+      184,
+      835
+     ]
+    },
+    {
+     "at": 19,
+     "gone": true
+    }
+   ]
+  },
+  {
+   "id": "mcp_question",
+   "web": "mcp-question",
+   "title": "MCP: Corvus asks before an AI client flies",
+   "page": "home",
+   "panel": "collapsed",
+   "path": "swoop",
+   "takeoff": 8.0,
+   "config": {
+    "mcp": {
+     "enabled": true
+    }
+   },
+   "backstage": [
+    {
+     "at": 8,
+     "post": "/api/mcp/settings",
+     "body": {
+      "preset": "vehicle"
+     }
+    },
+    {
+     "at": 50,
+     "tool": "fly_to",
+     "args": {
+      "points": [
+       {
+        "lat": 48.0766,
+        "lon": 11.6436,
+        "alt": 40
+       }
+      ]
+     }
+    }
+   ],
+   "settle": 50.0
+  },
+  {
+   "id": "mcp_plan",
+   "web": "mcp-plan",
+   "title": "MCP: a survey planned by an AI client",
+   "page": "home",
+   "panel": "collapsed",
+   "path": "parked",
+   "armed": false,
+   "mode": "POSCTL",
+   "takeoff": 0.0,
+   "config": {
+    "mcp": {
+     "enabled": true
+    }
+   },
+   "backstage": [
+    {
+     "at": 8,
+     "post": "/api/mcp/settings",
+     "body": {
+      "preset": "all"
+     }
+    },
+    {
+     "at": 18,
+     "tool": "plan_survey",
+     "args": {
+      "points": [
+       {
+        "lat": 48.07665,
+        "lon": 11.6419
+       },
+       {
+        "lat": 48.07685,
+        "lon": 11.6444
+       },
+       {
+        "lat": 48.07605,
+        "lon": 11.6446
+       },
+       {
+        "lat": 48.0758,
+        "lon": 11.6421
+       }
+      ],
+      "altitude": 40,
+      "spacing_m": 18
+     }
+    }
+   ],
+   "settle": 26.0,
+   "steps": [
+    {
+     "at": 30,
+     "click": [
+      1219,
+      178
+     ]
+    },
+    {
+     "at": 32,
+     "gone": true
+    }
+   ],
+   "no_fit": true
+  },
+  {
+   "id": "settings_plugins",
+   "web": "settings-plugins",
+   "title": "Settings: the plugins and what each may do",
+   "page": "settings:plugins",
+   "panel": "collapsed",
+   "path": "parked",
+   "takeoff": 0.0,
+   "armed": false,
+   "mode": "POSCTL",
+   "settle": 14.0,
+   "steps": [
+    {
+     "at": 14,
+     "scroll": [
+      800,
+      600,
+      2500
+     ]
+    },
+    {
+     "at": 15,
+     "gone": true
     }
    ]
   }

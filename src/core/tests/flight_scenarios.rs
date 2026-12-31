@@ -537,3 +537,10 @@ fn every_scenario_ends_where_the_python_flight_code_ends() {
         failures.join("\n\n")
     );
 }
+
+#[test]
+fn the_wait_for_arming_ends_when_the_bridge_stops() {
+    let host = Fake::new(&json!({"initial": {}, "stop_at": 1001.0}));
+    assert!(!FlightEngine::new().wait_for_armed_state(&host, true, 5.0));
+    assert!(host.now() < 1001.5, "gave up at {}", host.now());
+}

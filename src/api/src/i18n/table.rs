@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 /// Longest text a pattern is tried on; longer text is exact match only.
-const TEXT_MAX: usize = 400;
+const TEXT_MAX: usize = 700;
 /// How deep a `{name}` is translated inside a `{name}`.
 const DEPTH_MAX: usize = 2;
 
@@ -143,6 +143,8 @@ impl Table {
             if bare.trim().is_empty() {
                 continue;
             }
+            // `tr_fmt` asks for the text with its holes, which no pattern has to vouch for
+            exact.insert(key.clone(), value.clone());
             let suffix = key[last..].to_string();
             source.push_str(&regex::escape(&suffix));
             source.push('$');
@@ -182,6 +184,16 @@ impl Table {
     /// label alone (`Action on RC loss (NAV_RCL_ACT)`).
     pub fn lookup(&self, key: &str) -> Option<String> {
         self.lookup_at(key, 0)
+    }
+
+    /// A list joined with commas, translated part by part. Only when every part
+    /// has an entry, so a sentence with a comma stays as it is.
+    fn list(&self, text: &str, depth: usize) -> Option<String> {
+        if !text.contains(", ") {
+            return None;
+        }
+        let parts: Option<Vec<String>> = text.split(", ").map(|p| self.lookup_at(p, depth)).collect();
+        parts.map(|p| p.join(", "))
     }
 
     fn lookup_at(&self, key: &str, depth: usize) -> Option<String> {
@@ -233,7 +245,11 @@ impl Table {
             let inner: Vec<String> = (0..p.names.len())
                 .map(|n| {
                     let m = caps.get(n + 1).map_or("", |m| m.as_str());
-                    self.lookup_at(&normalize(m), depth + 1)
+                    let m = &normalize(m);
+                    let exact = self.exact.get(m).cloned();
+                    exact
+                        .or_else(|| self.list(m, depth + 1))
+                        .or_else(|| self.lookup_at(m, depth + 1))
                         .unwrap_or_else(|| m.to_string())
                 })
                 .collect();
@@ -304,6 +320,32 @@ mod tests {
         assert_eq!(
             t.lookup("The approach is too steep, so the upload is refused. Lower it."),
             Some("The approach is too steep, deshalb wird das Hochladen abgelehnt. Lower it.".into())
+        );
+    }
+
+    #[test]
+    fn a_text_is_found_with_its_holes() {
+        let t = table(&[("{from} to {to}", "{from} bis {to}")]);
+        assert_eq!(t.lookup("{from} to {to}"), Some("{from} bis {to}".into()));
+        assert_eq!(t.lookup("from here to there"), None);
+    }
+
+    #[test]
+    fn a_list_in_a_hole_is_translated_part_by_part() {
+        let t = table(&[
+            ("Which: {list}. Done.", "Betroffen: {list}. Fertig."),
+            ("{label} {count}\u{d7}", "{label} {count}\u{d7}"),
+            ("height", "H\u{f6}he"),
+            ("heading", "Kurs"),
+        ]);
+        assert_eq!(
+            t.lookup("Which: height 2\u{d7}, heading 1\u{d7}. Done."),
+            Some("Betroffen: H\u{f6}he 2\u{d7}, Kurs 1\u{d7}. Fertig.".into())
+        );
+        // one part without an entry leaves the list alone
+        assert_eq!(
+            t.lookup("Which: height, or not. Done."),
+            Some("Betroffen: height, or not. Fertig.".into())
         );
     }
 
