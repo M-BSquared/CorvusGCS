@@ -121,7 +121,6 @@ Open:
 - [ ] Right after the downloads in the setup one picture showed a light veil over the map. Probably
       the page fade (`kit::enter`), which starts again after 0.3 s without a frame and is unchanged
       since 2026.11.93. See whether it flashes in normal use.
-- [ ] The manual's picture of Settings, Plugins shows no permission lines yet.
 - [ ] `src/plugins/wasm/fixtures/README.md` still says the frozen module may change until the first
       release. Take that part out.
 - [ ] Delete the branches `wasm-plugins` here and in the eight plugin repositories. Each `main` holds

@@ -1,6 +1,7 @@
-//! A script in the place of a language model, for the AI Chat picture: it asks
-//! for two drawing tools and then says what it drew. The tools are the
-//! station's own, what they draw is real.
+//! A script in the place of a language model, for the pictures with AI Chat: the
+//! scene's `script` names the tools it asks for one after another
+//! (`{"tool": ..., "args": {...}}`) and what it says at the end
+//! (`{"say": ...}`). The tools are the station's own, what they do is real.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -27,7 +28,7 @@ impl Drop for Model {
     }
 }
 
-pub fn start() -> Result<Model, String> {
+pub fn start(script: Vec<Value>) -> Result<Model, String> {
     let listener = TcpListener::bind(("127.0.0.1", PORT)).map_err(|e| format!("port {PORT}: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -36,7 +37,7 @@ pub fn start() -> Result<Model, String> {
         while !flag.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((c, _)) => {
-                    let _ = answer(c);
+                    let _ = answer(c, &script);
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
             }
@@ -54,25 +55,19 @@ fn call(name: &str, args: Value) -> Value {
             "function": {"name": name, "arguments": args.to_string()}}]}}]})
 }
 
-fn reply(asked: &Value) -> Value {
+/// The step after the tools that were answered already.
+fn reply(asked: &Value, script: &[Value]) -> Value {
     let answers = asked["messages"].as_array().into_iter().flatten();
-    match answers.filter(|m| m["role"] == "tool").count() {
-        0 => call(
-            "draw_on_map",
-            json!({"shapes": [
-                {"kind": "polygon", "id": "area", "color": "yellow", "text": "Search area", "points": [
-                    {"lat": 48.07655, "lon": 11.6421}, {"lat": 48.07672, "lon": 11.6439},
-                    {"lat": 48.07612, "lon": 11.64405}, {"lat": 48.07594, "lon": 11.6422}]},
-                {"kind": "circle", "id": "keep", "lat": 48.0762, "lon": 11.64135, "radius_m": 22, "color": "red",
-                    "text": "Keep out"}]}),
-        ),
-        1 => call("list_drawings", json!({})),
-        _ => json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content":
-            "Drawn on your map:\n\n- **Search area**, in yellow, over the field\n- **Keep out**, 22 m around the trees\n\nNothing flies before you allow it."}}]}),
+    let done = answers.filter(|m| m["role"] == "tool").count();
+    let step = script.get(done).unwrap_or(&Value::Null);
+    match step["tool"].as_str() {
+        Some(name) => call(name, step["args"].clone()),
+        None => json!({"choices": [{"finish_reason": "stop",
+            "message": {"role": "assistant", "content": step["say"].as_str().unwrap_or("Done.")}}]}),
     }
 }
 
-fn answer(conn: TcpStream) -> std::io::Result<()> {
+fn answer(conn: TcpStream, script: &[Value]) -> std::io::Result<()> {
     conn.set_nonblocking(false)?;
     conn.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut r = BufReader::new(conn.try_clone()?);
@@ -92,7 +87,7 @@ fn answer(conn: TcpStream) -> std::io::Result<()> {
     let out = if first.starts_with("GET") {
         json!({"data": [{"id": "local-model"}]})
     } else {
-        reply(&serde_json::from_slice(&body).unwrap_or(Value::Null))
+        reply(&serde_json::from_slice(&body).unwrap_or(Value::Null), script)
     }
     .to_string();
     let mut conn = conn;
@@ -103,4 +98,18 @@ fn answer(conn: TcpStream) -> std::io::Result<()> {
         )
         .as_bytes(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_script_goes_on_with_every_answer() {
+        let script = [json!({"tool": "a", "args": {"x": 1}}), json!({"say": "Both."})];
+        let first = reply(&json!({"messages": [{"role": "user"}]}), &script);
+        assert_eq!(first["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "a");
+        let last = reply(&json!({"messages": [{"role": "user"}, {"role": "tool"}]}), &script);
+        assert_eq!(last["choices"][0]["message"]["content"], "Both.");
+    }
 }

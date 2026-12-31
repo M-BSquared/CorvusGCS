@@ -915,6 +915,10 @@ html:not(.js) .shot figcaption { grid-column: 1; margin-top: 8px; }
   align-items: center;
 }
 .story-shot { margin: 0; }
+.story-points { margin: 20px 0 22px; padding: 0; list-style: none; }
+.story-points li { padding: 10px 0; border-top: 1px solid var(--border-soft); color: var(--text-2); }
+.story-points strong { color: var(--text-1); }
+@media (min-width: 901px) { .story-flip .story { order: 2; } }
 
 .story-shot figcaption { margin-top: 12px; color: var(--text-3); font-size: 0.8125rem; }
 

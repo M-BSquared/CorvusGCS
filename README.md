@@ -15,7 +15,7 @@
 
 <div align="center">
   <!-- corvus:version-badge -->
-  <img src="https://img.shields.io/badge/Version-2026.12.29-f7ebe1?style=for-the-badge" height="28" alt="Version 2026.12.29" />
+  <img src="https://img.shields.io/badge/Version-2026.12.30-f7ebe1?style=for-the-badge" height="28" alt="Version 2026.12.30" />
   <img width="8" />
   <a href="https://www.rust-lang.org/" target="_blank"><img src="https://img.shields.io/badge/%E2%80%8B-Rust-CE412B?logo=rust&logoColor=white&style=for-the-badge" height="28" alt="Rust" /></a>
   <img width="8" />
@@ -127,7 +127,7 @@ the documentation that explains it.
 | ⚡ **Ready fast** | Flight telemetry only on connect; parameters when *you* ask for them. [More](https://m-bsquared.github.io/CorvusGCS/guide/index.html#ready-in-seconds) |
 | 🛩️ **Fly** | Live map, floating flight HUD, arm / takeoff / land / return, flight modes, click the map to fly there, on-screen joystick and keyboard control, and an optional preflight checklist. [More](https://m-bsquared.github.io/CorvusGCS/guide/flying.html) |
 | 🚁 **Several vehicles** | Every vehicle on the link, and on extra links such as a second radio, on one map: each with its own name, colour, marker and track. Take control of any of them from the vehicle list. [More](https://m-bsquared.github.io/CorvusGCS/guide/flying.html#vehicles) |
-| 🌍 **See in 3D** | A spinnable globe, real terrain at true scale (or your own GeoTIFF or XYZ surface model, served by Corvus itself), OpenStreetMap buildings, and the aircraft drawn at its real altitude. [More](https://m-bsquared.github.io/CorvusGCS/guide/3d-offline.html) |
+| 🌍 **See in 3D** | A spinnable globe, real terrain at true scale (or your own GeoTIFF or XYZ surface model, served by Corvus itself), buildings and trees from OpenStreetMap, and the aircraft drawn at its real altitude. Fly along from the cockpit or from behind the aircraft, and preview a mission before the upload. [More](https://m-bsquared.github.io/CorvusGCS/guide/3d-offline.html) |
 | 📴 **Work offline** | Nothing loads from the internet. Download named areas with their elevation and buildings in advance. [More](https://m-bsquared.github.io/CorvusGCS/guide/3d-offline.html#offline) |
 | 🧭 **Plan a mission** | Draw it on the map, read it as an altitude profile against the terrain, drag heights on the chart, save, upload, and fly on a second press. [More](https://m-bsquared.github.io/CorvusGCS/guide/mission.html) |
 | 📡 **Connect** | Connects on its own to what is plugged in; serial, UDP and TCP by hand; link quality; automatic reconnect; share the link with other ground stations and programs over UDP and TCP. [More](https://m-bsquared.github.io/CorvusGCS/guide/connect.html) |

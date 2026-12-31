@@ -426,6 +426,11 @@ impl App {
                     }
                 }
                 scene::Act::Look([lng, lat, zoom]) => self.map.go_to(lng, lat, zoom),
+                scene::Act::Fly(how) => self.map.stage_flight(ctx, &how),
+                scene::Act::ShowLogs(shown) => {
+                    self.go_to_page(Page::Analysis, ctx);
+                    self.analysis.show_logs(ctx, &shown);
+                }
                 scene::Act::ThreeD { bearing, zoom } => self.map.stage_three_d(ctx, bearing, zoom),
             }
         }

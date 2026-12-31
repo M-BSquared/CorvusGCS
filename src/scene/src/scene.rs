@@ -1,6 +1,8 @@
 //! The scenes (`data/scenes.json`): one picture each, as data. What a scene
 //! does not say is as `defaults` has it.
 
+use std::path::Path;
+
 use serde_json::{json, Map, Value};
 
 use crate::data;
@@ -35,9 +37,13 @@ pub fn mission() -> Value {
     file()["mission"].clone()
 }
 
-pub fn all() -> Vec<Scene> {
-    let base = defaults();
-    file()["scenes"]
+fn scenes_of(file: &Value, plugin: Option<&str>) -> Vec<Scene> {
+    let mut base = defaults();
+    if let Some(id) = plugin {
+        base["panel"] = json!("plugins");
+        base["plugin"] = json!(id);
+    }
+    file["scenes"]
         .as_array()
         .into_iter()
         .flatten()
@@ -48,6 +54,30 @@ pub fn all() -> Vec<Scene> {
             Scene(m)
         })
         .collect()
+}
+
+/// The kit's own scenes, then those each plugin keeps in its folder
+/// (`plugins/<id>/scenes/scenes.json`).
+pub fn all() -> Result<Vec<Scene>, String> {
+    let mut out = scenes_of(&file(), None);
+    let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let mut folders: Vec<_> = std::fs::read_dir(&plugins)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    folders.sort();
+    for folder in folders {
+        let path = folder.join("scenes/scenes.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let id = folder.file_name().map(|n| n.to_string_lossy().into_owned());
+        out.extend(scenes_of(&v, id.as_deref()));
+    }
+    Ok(out)
 }
 
 /// What an aircraft says on a normal sortie.
@@ -95,7 +125,7 @@ impl Scene {
     /// One field of the scene set from the command line, as JSON where it reads as that.
     pub fn set(&mut self, pair: &str) -> Result<(), String> {
         let (key, raw) = pair.split_once('=').ok_or(format!("{pair}: key=value is wanted"))?;
-        const MORE: [&str; 12] = [
+        const MORE: [&str; 16] = [
             "language",
             "plugin",
             "plugin_settings",
@@ -108,6 +138,10 @@ impl Scene {
             "terrain",
             "three_d",
             "params",
+            "config",
+            "backstage",
+            "script",
+            "fly",
         ];
         if !self.0.contains_key(key) && !MORE.contains(&key) {
             return Err(format!("a scene has no field called {key}"));
@@ -124,8 +158,12 @@ impl Scene {
         )
     }
 
+    pub fn home(&self) -> (f64, f64) {
+        Scene::home_of(self.get("home"))
+    }
+
     pub fn model(&self) -> Result<Model, String> {
-        let home = Scene::home_of(self.get("home"));
+        let home = self.home();
         let path = flight::path(self.text("path"), home, self.get("path_options"))?;
         Ok(Model::new(path, home, self.number("takeoff")))
     }
@@ -194,6 +232,16 @@ impl Scene {
             .collect()
     }
 
+    /// The logs in the download folder: the name of the file and the flight in it.
+    pub fn saved_logs(&self) -> Vec<(String, String)> {
+        if self.flag("review_log") {
+            return vec![("log_009_2026-09-16_10-40.ulg".into(), "hop".into())];
+        }
+        let list = self.get("review_log").as_array().into_iter().flatten();
+        list.filter_map(|l| Some((l[0].as_str()?.to_string(), l[1].as_str()?.to_string())))
+            .collect()
+    }
+
     /// West, south, east and north of everything the map must hold, with a margin.
     pub fn bounds(&self) -> Result<[f64; 4], String> {
         let mut b = self.model()?.bounds();
@@ -214,7 +262,7 @@ impl Scene {
     /// The page the window opens on: a setup page is opened later, when there is a vehicle to read.
     pub fn first_page(&self) -> &str {
         let page = self.text("page");
-        let top = ["home", "logs", "setup"].contains(&page) || page.contains(':');
+        let top = ["home", "logs", "setup", "analysis"].contains(&page) || page.contains(':');
         if top {
             page
         } else {
@@ -233,11 +281,14 @@ impl Scene {
             steps.push(json!({"at": 2.0, "panel": panel}));
         }
         if !self.text("plugin").is_empty() {
-            steps.push(json!({"at": 7.0, "open": format!("plugin:{}", self.text("plugin"))}));
+            steps.push(json!({"at": 12.0, "open": format!("plugin:{}", self.text("plugin"))}));
         }
         steps.extend(self.get("steps").as_array().cloned().unwrap_or_default());
         if self.text("page") == "home" && !self.flag("no_fit") {
             steps.push(json!({"at": shot_at - 12.0, "fit": self.bounds()?}));
+        }
+        if !self.text("fly").is_empty() {
+            steps.push(json!({"at": shot_at - 11.0, "fly": self.text("fly")}));
         }
         if self.0.contains_key("three_d") {
             steps.push(json!({"at": shot_at - 10.0, "three_d": self.get("three_d")}));
@@ -258,12 +309,19 @@ mod tests {
     #[test]
     fn every_scene_builds() {
         let mut ids: Vec<String> = Vec::new();
-        for s in all() {
+        for s in all().unwrap() {
             assert!(!s.id().is_empty() && !ids.contains(&s.id().to_string()), "{}", s.id());
             ids.push(s.id().to_string());
             let v = s.vehicle().unwrap_or_else(|e| panic!("{}: {e}", s.id()));
             assert!(v.params.len() > 100, "{}", s.id());
             s.fleet().unwrap();
+            assert!(
+                s.saved_logs()
+                    .iter()
+                    .all(|l| crate::logs::KINDS.contains(&l.1.as_str())),
+                "{}",
+                s.id()
+            );
             let b = s.bounds().unwrap();
             assert!(b[0] < b[2] && b[1] < b[3], "{}", s.id());
             assert!(s.staging(60.0).unwrap()["steps"].is_array());
@@ -275,24 +333,39 @@ mod tests {
     #[test]
     fn the_website_shows_what_the_scenes_make() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let page = std::fs::read_to_string(root.join("docs/index.html")).unwrap();
+        let guide = std::fs::read_dir(root.join("docs/guide"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path());
+        let pages = guide.filter(|p| p.extension().is_some_and(|e| e == "html"));
+        let page: String = pages
+            .chain([root.join("docs/index.html")])
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect();
         let made: Vec<String> = all()
+            .unwrap()
             .iter()
             .map(|s| s.text("web").to_string())
             .filter(|w| !w.is_empty())
             .collect();
-        for part in page.split("data-full=\"assets/images/").skip(1) {
-            let name = part.split(".jpg").next().unwrap_or("");
+        for part in page.split("assets/images/").skip(1) {
+            let file = part.split(['"', ' ', ',']).next().unwrap_or("");
+            let Some(name) = file.strip_suffix(".jpg").filter(|n| *n != "social-preview") else {
+                continue;
+            };
+            let name = name.strip_suffix("-800").unwrap_or(name);
             assert!(made.iter().any(|m| m == name), "no scene makes {name}");
         }
         for name in &made {
+            let shown = |end: &str| page.contains(&format!("assets/images/{name}{end}"));
+            assert!(shown(".jpg") || shown("\""), "no page shows {name}");
             assert!(root.join(format!("docs/assets/images/{name}.jpg")).is_file(), "{name}");
         }
     }
 
     #[test]
     fn a_field_is_set_from_the_command_line() {
-        let mut s = all().remove(0);
+        let mut s = all().unwrap().remove(0);
         s.set("theme=blue").unwrap();
         s.set("armed=false").unwrap();
         s.set(r#"path_options={"alt": 70}"#).unwrap();

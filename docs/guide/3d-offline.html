@@ -177,11 +177,15 @@
 </p>
 <p>
   Rest the pointer on the cube button (or long-press it on a touch screen) and
-  a small panel appears with two settings:
+  a small panel appears:
 </p>
 <dl>
   <dt>Buildings</dt>
   <dd>On, buildings are extruded from OpenStreetMap footprints at their tagged heights, so the things actually in your way are in your way on screen too. Off, 3D shows the terrain alone and asks for no building data, which is the choice for a link you would rather keep for telemetry, or a laptop on battery.</dd>
+  <dt>Trees</dt>
+  <dd>On, the trees OpenStreetMap knows stand in the map; see <a href="#trees">Trees</a>.</dd>
+  <dt>Onboard view</dt>
+  <dd>How far the <a href="#onboard">onboard view</a> sees, and whether it warns of obstacles ahead.</dd>
   <dt>Elevation</dt>
   <dd>Which elevation model the terrain is drawn from; see below.</dd>
 </dl>
@@ -265,6 +269,82 @@
   <div><p>The photorealistic 3D buildings in Google Earth are a licensed product that needs a Google API key and a different renderer, and Google does not allow them to be stored for offline use. Corvus draws real footprints at real heights, not photographed models.</p></div>
 </div>
 
+<h2 id="trees">Trees</h2>
+<p>
+  With <strong>Trees</strong> on, the 3D map draws the trees, tree rows and woods recorded in OpenStreetMap.
+</p>
+
+<figure class="doc-shot">
+  <a href="../assets/images/map-3d-trees.jpg"><img src="../assets/images/map-3d-trees-800.jpg"
+     srcset="../assets/images/map-3d-trees-800.jpg 800w, ../assets/images/map-3d-trees.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The map tilted into 3D: trees as green crowns along the paths and buildings as blocks, with the aircraft and its track above them."></a>
+  <figcaption>Trees and buildings from OpenStreetMap on the free elevation model.</figcaption>
+</figure>
+<p>
+  Single trees, rows of trees and woods are drawn. A height or crown that is
+  tagged is used, and a usual size where it is not. Within a wood the single
+  trees are spread over its area, so there they show that it is wooded and not
+  where each trunk stands. A tree nobody has mapped is missing, so an empty
+  spot is no proof of free airspace. Over a surface model of your own, a mapped
+  tree takes its height from the model instead of standing on top of it.
+</p>
+
+<h2 id="onboard">Onboard view: fly along</h2>
+<p>
+  The eye button on the map's control rail shows the 3D map from the aircraft
+  while it flies. It is drawn from telemetry and map data, not from a camera,
+  so it works without a video link and in the dark.
+</p>
+
+<figure class="doc-shot">
+  <a href="../assets/images/onboard-chase.jpg"><img src="../assets/images/onboard-chase-800.jpg"
+     srcset="../assets/images/onboard-chase-800.jpg 800w, ../assets/images/onboard-chase.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The onboard view from behind the aircraft: a quadcopter model over the field, the horizon ahead, speed and height at the sides and the bar with Cockpit and Chase below."></a>
+  <figcaption>The onboard view from behind the aircraft (Chase).</figcaption>
+</figure>
+<dl>
+  <dt>Chase</dt>
+  <dd>From behind and above the aircraft, which is in the picture with its roll and pitch. The wheel sets the distance.</dd>
+  <dt>Cockpit</dt>
+  <dd>From the aircraft, looking where it heads. The horizon stays level, so the picture is calm in wind.</dd>
+  <dt>Small window</dt>
+  <dd>The button in the bar below moves the view into a window at the lower left, and the map comes back behind it. The arrows in the window make it large again.</dd>
+</dl>
+
+<figure class="doc-shot">
+  <a href="../assets/images/onboard-cockpit.jpg"><img src="../assets/images/onboard-cockpit-800.jpg"
+     srcset="../assets/images/onboard-cockpit-800.jpg 800w, ../assets/images/onboard-cockpit.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The onboard view from the cockpit: the ground ahead as the aircraft would see it, with heading, speed and height drawn over it."></a>
+  <figcaption>The same flight from the cockpit.</figcaption>
+</figure>
+<figure class="doc-shot">
+  <a href="../assets/images/onboard-window.jpg"><img src="../assets/images/onboard-window-800.jpg"
+     srcset="../assets/images/onboard-window-800.jpg 800w, ../assets/images/onboard-window.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The flat map with the flown track, and at its lower left a small window with the onboard view."></a>
+  <figcaption>The onboard view in a small window beside the flat map.</figcaption>
+</figure>
+<p>
+  Drag to look around: when you let go, the view turns back to the direction of
+  flight. Buildings and trees appear in it as far as they are switched on.
+</p>
+<p>
+  <strong>Obstacle warning</strong> in the 3D panel warns while flying when
+  ground, a building or a tree is closer ahead than the distance you set. It is
+  off until you switch it on.
+</p>
+<div class="callout callout-warn">
+  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#i-alert"></use></svg>
+  <div><p>The warning reads stored map data, not a sensor. What is not in the map is not warned of. It does not replace looking at the aircraft.</p></div>
+</div>
+<p>
+  The same view flies a plan before it is uploaded: press
+  <strong>Preview flight</strong> in the <a href="mission.html">mission planner</a>.
+</p>
+
 <h2 id="offline">Offline maps</h2>
 <p>
   Corvus caches every map tile it fetches into a local store, so ground you
@@ -282,10 +362,10 @@
 <ul>
   <li><strong>Named</strong>, so "what do I have offline?" can be answered by name rather than by coordinates.</li>
   <li><strong>Listed and drawn</strong> as outlines on the map. In the Mission planner they stay hidden until you ask for them, one box per area.</li>
-  <li><strong>Complete for 3D by default.</strong> The elevation (the free model plus the one 3D is using) rides along, from the whole world view down to the deepest zoom you download, and so do the area's buildings.</li>
+  <li><strong>Complete for 3D by default.</strong> The elevation (the free model plus the one 3D is using) rides along, from the whole world view down to the deepest zoom you download, and so do the area's buildings and trees.</li>
 </ul>
 <p>
-  Buildings are fetched in the background after the tiles, nearest the centre
+  Buildings and trees are fetched in the background after the tiles, nearest the centre
   first, so leave Corvus online for a few more minutes after a large download.
 </p>
 
@@ -327,6 +407,8 @@
     <li><a href="#elevation">Elevation models</a></li>
     <li><a href="#aircraft-in-3d">The aircraft in the scene</a></li>
     <li><a href="#buildings">Buildings</a></li>
+    <li><a href="#trees">Trees</a></li>
+    <li><a href="#onboard">Onboard view: fly along</a></li>
     <li><a href="#offline">Offline maps</a></li>
   </ul>
 </aside>

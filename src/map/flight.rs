@@ -116,10 +116,18 @@ impl Map {
         if self.view.is_none() || DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        match std::env::var("CORVUS_GUI_FLY").as_deref() {
-            Ok("chase") => self.set_fly_mode(ctx, Mode::Chase),
-            Ok("cockpit") => self.set_fly_mode(ctx, Mode::Cockpit),
-            Ok("pip") => self.pip_on = true,
+        if let Ok(how) = std::env::var("CORVUS_GUI_FLY") {
+            self.stage_flight(ctx, &how);
+        }
+    }
+
+    /// The flight view by its name (`chase`, `cockpit`, `pip`), or `map` to leave it.
+    pub fn stage_flight(&mut self, ctx: &egui::Context, how: &str) {
+        match how {
+            "chase" => self.set_fly_mode(ctx, Mode::Chase),
+            "cockpit" => self.set_fly_mode(ctx, Mode::Cockpit),
+            "pip" => self.pip_on = true,
+            "map" => self.set_fly_mode(ctx, Mode::Map),
             _ => {}
         }
     }

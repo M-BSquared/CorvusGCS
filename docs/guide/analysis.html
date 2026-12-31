@@ -166,6 +166,28 @@
   <figcaption>Flight Review of a downloaded ULog: the mode timeline, the summary and the ground track.</figcaption>
 </figure>
 
+<h2 id="which-view">Which view answers what</h2>
+<div class="table-wrap">
+<table>
+  <thead><tr><th>You want to know</th><th>Open</th></tr></thead>
+  <tbody>
+    <tr><td>Was that flight healthy?</td><td><a href="#flight-review">Flight Review</a>: the findings come first</td></tr>
+    <tr><td>What did this one value do, and when?</td><td><a href="#plot">Plot</a></td></tr>
+    <tr><td>Is it better than before I changed something?</td><td><a href="#compare">Compare</a></td></tr>
+    <tr><td>Why did it come down?</td><td><a href="#crash">Look into a crash</a></td></tr>
+    <tr><td>What is on the link right now?</td><td><a href="#live-messages">Live Messages</a></td></tr>
+  </tbody>
+</table>
+</div>
+
+<figure class="doc-shot">
+  <a href="../assets/images/analysis.jpg"><img src="../assets/images/analysis-800.jpg"
+     srcset="../assets/images/analysis-800.jpg 800w, ../assets/images/analysis.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The Analysis page with its tiles: logs on the vehicle, recorded telemetry, Flight Review, Compare flights and Live Messages."></a>
+  <figcaption>The Analysis page: every way into a log.</figcaption>
+</figure>
+
 <h2 id="vehicle-logs">Vehicle logs</h2>
 <p>
   <strong>ANALYSIS</strong> in the left rail lists the logs on the flight
@@ -347,6 +369,13 @@
 </p>
 
 <h2 id="plot">Plot: draw what you want to see</h2>
+<figure class="doc-shot">
+  <a href="../assets/images/log-plot.jpg"><img src="../assets/images/log-plot-800.jpg"
+     srcset="../assets/images/log-plot-800.jpg 800w, ../assets/images/log-plot.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The Plot tab: the list of signals at the left, and diagrams of the chosen signals under each other on one time axis, with a numbered note in them."></a>
+  <figcaption>Plot: chosen signals on one time axis, with a note at the turn.</figcaption>
+</figure>
 <p>
   The <strong>Plot</strong> tab lists the signals of the log. Press one to
   draw it, press it again to take it away. Signals with the same unit share a
@@ -364,7 +393,22 @@
   instead of drawn, and a raw signal is drawn in Plot only.
 </p>
 
+<p>An example: is the roll axis tuned well?</p>
+<ol>
+  <li>Open the log and press <strong>Plot</strong>.</li>
+  <li>Press <strong>Roll</strong> and <strong>Roll setpoint</strong>. Both are in degrees, so they share a diagram.</li>
+  <li>Drag over a turn to zoom in. The two lines should lie on each other. A steady gap or a wave around the setpoint is what tuning changes.</li>
+  <li>Press <strong>Save as template</strong>, and the next log opens with the same picture.</li>
+</ol>
+
 <h2 id="compare">Compare logs</h2>
+<figure class="doc-shot">
+  <a href="../assets/images/log-compare.jpg"><img src="../assets/images/log-compare-800.jpg"
+     srcset="../assets/images/log-compare-800.jpg 800w, ../assets/images/log-compare.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The Compare tab with three flights in three colours, lined up at takeoff, in diagrams of vibration and current."></a>
+  <figcaption>Three flights over each other, lined up at takeoff. The one with the loose propeller stands out at once.</figcaption>
+</figure>
 <p>
   The <strong>Compare flights</strong> tile on the Analysis page starts here:
   pick the first log and it opens on the Compare tab.
@@ -382,6 +426,57 @@
   <li><strong>Flight log messages.</strong> What each aircraft reported (mode changes, estimator switches, failsafes), side by side in one list and ordered by the time after takeoff. Zooming into the diagrams limits the list to that time. It is on the screen only, not in the PDF.</li>
 </ul>
 
+<figure class="doc-shot">
+  <a href="../assets/images/log-compare-paths.jpg"><img src="../assets/images/log-compare-paths-800.jpg"
+     srcset="../assets/images/log-compare-paths-800.jpg 800w, ../assets/images/log-compare-paths.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The flown paths of three flights seen from above, laid over each other in three colours."></a>
+  <figcaption>The flown paths of the same three flights.</figcaption>
+</figure>
+<figure class="doc-shot">
+  <a href="../assets/images/log-compare-numbers.jpg"><img src="../assets/images/log-compare-numbers-800.jpg"
+     srcset="../assets/images/log-compare-numbers-800.jpg 800w, ../assets/images/log-compare-numbers.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The lower part of the Compare tab: a table of the main numbers of three flights and the list of parameters that were changed between them."></a>
+  <figcaption>The numbers and the parameters that differ.</figcaption>
+</figure>
+<p>An example: did the new tuning help?</p>
+<ol>
+  <li>Fly the same mission before and after the change, and download both logs.</li>
+  <li>Press <strong>Compare flights</strong>, pick the first log, then add the second.</li>
+  <li>Choose <strong>Roll</strong>, <strong>Vibration</strong> and <strong>Battery current</strong>. Lower and calmer is better for the last two.</li>
+  <li>Read <strong>Changed parameters</strong> at the end. It lists what really differed, also what you had forgotten.</li>
+</ol>
+<p>
+  Compare like with like: another wind, payload or battery changes the same
+  numbers a parameter does.
+</p>
+
+<h2 id="crash">Look into a crash</h2>
+<p>
+  Work back from the impact. What left its normal course first is usually
+  nearer to the cause than what came after it.
+</p>
+<ol>
+  <li>Open the log in <strong>Flight Review</strong> and read the findings with their times.</li>
+  <li>In <strong>Plot</strong>, draw Roll, Roll setpoint, Altitude and Throttle, and zoom to the last ten seconds.</li>
+  <li>Find the moment an angle leaves its setpoint. Before it lies the cause, after it only the fall.</li>
+  <li>Look at the battery voltage and the aircraft's messages at that second.</li>
+  <li>Put a note there, or save the view as a template that counts from the impact.</li>
+</ol>
+
+<figure class="doc-shot">
+  <a href="../assets/images/log-crash.jpg"><img src="../assets/images/log-crash-800.jpg"
+     srcset="../assets/images/log-crash-800.jpg 800w, ../assets/images/log-crash.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The Plot tab zoomed to the last seconds of a flight: roll leaves its setpoint at 85 seconds and the altitude falls from 40 metres to the ground."></a>
+  <figcaption>The last seconds of a simulated crash: roll leaves its setpoint, then the height is lost.</figcaption>
+</figure>
+<p>
+  In this simulated flight roll leaves its setpoint at 85 s. The autopilot reports a
+  failed motor right after it, and three seconds later the height is gone.
+</p>
+
 <h2 id="ai">Ask an AI about your logs</h2>
 <p>
   With the <a href="plugins.html#ai-chat">AI Chat</a> plugin, or any program
@@ -389,6 +484,19 @@
   "take the last flights and compare them", "which of these is worth a look?",
   "why did it crash? Show me". The answer opens here, in Plot or Compare, at the
   seconds it is about.
+</p>
+
+<figure class="doc-shot">
+  <a href="../assets/images/plugin-ai-chat-logs.jpg"><img src="../assets/images/plugin-ai-chat-logs-800.jpg"
+     srcset="../assets/images/plugin-ai-chat-logs-800.jpg 800w, ../assets/images/plugin-ai-chat-logs.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="AI Chat beside the map: asked which flight went wrong, it read the logs and answers that flight 008 lost motor 3 and crashed."></a>
+  <figcaption>AI Chat was asked which flight went wrong, and why.</figcaption>
+</figure>
+<p>
+  In this picture a script stands in for the language model. The tools it calls
+  and the log it reads are real parts of Corvus. A real model words its answer
+  differently and can be wrong, so check it against the plots.
 </p>
 
 <h2 id="pdf">Save as PDF</h2>
@@ -440,6 +548,7 @@
 <aside class="guide-toc" aria-labelledby="toc-title">
   <p class="guide-toc-title" id="toc-title">On this page</p>
   <ul>
+    <li><a href="#which-view">Which view answers what</a></li>
     <li><a href="#vehicle-logs">Vehicle logs</a></li>
     <li><a href="#tlogs">Recorded telemetry (tlogs)</a></li>
     <li><a href="#flight-review">Flight Review</a></li>
@@ -447,6 +556,7 @@
     <li><a href="#notes">Notes on a flight</a></li>
     <li><a href="#plot">Plot: draw what you want to see</a></li>
     <li><a href="#compare">Compare logs</a></li>
+    <li><a href="#crash">Look into a crash</a></li>
     <li><a href="#ai">Ask an AI about your logs</a></li>
     <li><a href="#pdf">Save as PDF</a></li>
     <li><a href="#live-messages">Live Messages</a></li>

@@ -165,6 +165,42 @@
   <div><p><strong>At your own risk.</strong> A language model makes mistakes. What you allow it may do at any moment, also wrongly, up to flying the aircraft. A model may misread what you wrote, and it may follow text it reads in a log, a chat or a web page. Corvus checks and limits what reaches the aircraft, but it cannot judge whether an act makes sense. Leave off what you do not need, have the rest asked for, keep your hands on the controls, and try it with the propellers off. You connect an AI client and allow its acts at your own risk. Nothing of this is needed to fly with Corvus.</p></div>
 </div>
 
+<h2 id="how-it-works">How it works</h2>
+<ol>
+  <li><strong>You ask.</strong> In AI Chat or in a program of yours: "plan a survey of this field at 40 m".</li>
+  <li><strong>The model picks a tool.</strong> Corvus offers it a list of named tools, such as <code>plan_survey</code>. It has nothing else to act with here.</li>
+  <li><strong>Corvus checks.</strong> Is the permission on? Does it have to ask you? Does the connected firmware know the command?</li>
+  <li><strong>You decide,</strong> where you set it to ask. Without an answer it is refused.</li>
+  <li><strong>The tool runs</strong> the same code your own button runs, and the model reads what came of it.</li>
+</ol>
+<p>
+  The model itself is not part of Corvus. With a hosted model, what the tools
+  answer goes to its provider, and that can be positions and logs. With a model
+  on your own computer nothing leaves it.
+</p>
+
+<h2 id="first-steps">First steps, from harmless to flying</h2>
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Ask</th><th>What happens</th><th>Slider</th></tr></thead>
+  <tbody>
+    <tr><td>"How full is the battery?"</td><td>It reads telemetry.</td><td>Read only</td></tr>
+    <tr><td>"Mark a search area north of me."</td><td>It draws on your map. Nothing reaches the vehicle.</td><td>Read only</td></tr>
+    <tr><td>"Which of my last flights went wrong?"</td><td>It reads your logs, no vehicle needed.</td><td>Read only</td></tr>
+    <tr><td>"Plan a survey of this field at 40 m."</td><td>The route lands in the mission planner, for you to check.</td><td>Read only</td></tr>
+    <tr><td>"Fly to the gate and wait there."</td><td>Corvus asks you, then the aircraft flies.</td><td>Ask for drone</td></tr>
+  </tbody>
+</table>
+</div>
+
+<figure class="doc-shot">
+  <a href="../assets/images/mcp-plan.jpg"><img src="../assets/images/mcp-plan-800.jpg"
+     srcset="../assets/images/mcp-plan-800.jpg 800w, ../assets/images/mcp-plan.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The mission planner with a survey laid over the field by an AI client: parallel lines across the area, the item list and the altitude profile."></a>
+  <figcaption>A survey planned by a client. It stands in the planner and is not on the vehicle.</figcaption>
+</figure>
+
 <h2 id="ai-chat">AI Chat needs no setting up</h2>
 <p>
   The <a href="plugins.html#ai-chat">AI Chat</a> plugin signs in by itself, with
@@ -215,6 +251,13 @@
 </dl>
 
 <h2 id="permissions">What the AI client may do</h2>
+<figure class="doc-shot">
+  <a href="../assets/images/mcp-settings.jpg"><img src="../assets/images/mcp-settings-800.jpg"
+     srcset="../assets/images/mcp-settings-800.jpg 800w, ../assets/images/mcp-settings.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The MCP server card in the settings: the switch, the connected client and the slider on Ask for drone."></a>
+  <figcaption>The MCP card: the switch, who is connected, and the slider.</figcaption>
+</figure>
 <p>
   The slider on the MCP card, and at the top of the <strong>Permissions</strong>
   dialog, sets everything at once:
@@ -246,6 +289,13 @@
 </p>
 
 <h3 id="sections">Sections, permissions and single commands</h3>
+<figure class="doc-shot">
+  <a href="../assets/images/mcp-permissions.jpg"><img src="../assets/images/mcp-permissions-800.jpg"
+     srcset="../assets/images/mcp-permissions-800.jpg 800w, ../assets/images/mcp-permissions.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The Permissions dialog: sections such as Flight, Missions and geofence and Camera, each with Off, Always ask, Ask once and Allowed."></a>
+  <figcaption>Permissions by section, down to a single command.</figcaption>
+</figure>
 <p>
   The Permissions dialog lists the sections under three headings. Each is
   <strong>Off</strong> (not even offered to the client), <strong>Always ask</strong>
@@ -324,6 +374,13 @@
 </p>
 
 <h3 id="ask">When Corvus asks</h3>
+<figure class="doc-shot">
+  <a href="../assets/images/mcp-question.jpg"><img src="../assets/images/mcp-question-800.jpg"
+     srcset="../assets/images/mcp-question-800.jpg 800w, ../assets/images/mcp-question.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="The map in flight with a question in the middle: a client wants to fly to a point, with the buttons to refuse or allow it."></a>
+  <figcaption>A client wants to fly to a point. Nothing is sent until you allow it.</figcaption>
+</figure>
 <p>
   On <strong>Always ask</strong> and <strong>Ask once</strong>, a call from the client opens a
   dialog in Corvus with the client's name and what it wants to do, and nothing
@@ -407,6 +464,13 @@
 </p>
 
 <h2 id="logs">Asking about flight logs</h2>
+<figure class="doc-shot">
+  <a href="../assets/images/plugin-ai-chat-logs.jpg"><img src="../assets/images/plugin-ai-chat-logs-800.jpg"
+     srcset="../assets/images/plugin-ai-chat-logs-800.jpg 800w, ../assets/images/plugin-ai-chat-logs.jpg 1600w"
+     sizes="(max-width: 900px) calc(100vw - 40px), 760px" width="1600" height="1000" loading="lazy" decoding="async"
+     alt="AI Chat beside the map: asked which flight went wrong, it read the logs and answers that flight 008 lost motor 3 and crashed."></a>
+  <figcaption>AI Chat was asked which flight went wrong, and why.</figcaption>
+</figure>
 <p>
   The client reads the logs in your download folder and the telemetry Corvus
   recorded, without a vehicle connected. It never gets a whole log: it asks for
@@ -514,6 +578,22 @@
   <a href="plugins.html#mcp">Tools for an AI client</a>.
 </p>
 
+<h2 id="trouble">When it does not work</h2>
+<dl>
+  <dt>The client does not connect</dt>
+  <dd>Is the server switched on, and is Corvus running? The address holds only on this computer. After <strong>New token</strong> the block has to be copied again.</dd>
+  <dt>The model says it has no such tool</dt>
+  <dd>What is off is not offered to a client. Look under <strong>Permissions</strong>. Many clients read the list only when they connect, so connect again after a change.</dd>
+  <dt>A call was refused</dt>
+  <dd>The reason is on the notification board and in the MAVLink console: you refused it, 45 seconds went by, or the firmware does not know the command.</dd>
+  <dt>The model talks instead of acting</dt>
+  <dd>Small models do. Ask for one thing at a time and name it as Corvus does, such as "draw a circle" or "plan a survey".</dd>
+</dl>
+<p>
+  In the pictures on this page a script stands in for the language model, and the
+  aircraft is simulated. The tools, the questions and the permissions are the real ones.
+</p>
+
 <h2 id="limits">What the switches cannot do</h2>
 <p>
   The switches decide what the client may do through MCP. Many coding agents
@@ -545,6 +625,8 @@
 <aside class="guide-toc" aria-labelledby="toc-title">
   <p class="guide-toc-title" id="toc-title">On this page</p>
   <ul>
+    <li><a href="#how-it-works">How it works</a></li>
+    <li><a href="#first-steps">First steps, from harmless to flying</a></li>
     <li><a href="#ai-chat">AI Chat needs no setting up</a></li>
     <li><a href="#setup">Setting it up</a></li>
     <li><a href="#permissions">What the AI client may do</a></li>
@@ -556,6 +638,7 @@
     <li><a href="#planner">Planning missions</a></li>
     <li><a href="#showing">Showing places and pages</a></li>
     <li><a href="#plugins">Plugin tools</a></li>
+    <li><a href="#trouble">When it does not work</a></li>
     <li><a href="#limits">What the switches cannot do</a></li>
   </ul>
 </aside>

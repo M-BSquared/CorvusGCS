@@ -509,6 +509,7 @@ mod tests {
         let f = m.sample(down);
         assert!(f.landed && f.touched_down && f.alt_agl == 0.0 && f.ground_speed == 0.0);
         let settle = crate::scene::all()
+            .unwrap()
             .into_iter()
             .find(|s| s.id() == "speed_track")
             .map(|s| s.number("settle"))
