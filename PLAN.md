@@ -582,9 +582,6 @@ findings below were read, not reproduced.
 
 **The user decides**, because a frozen fixture holds the old answer:
 
-- [ ] **P1** ArduPilot failsafe and switch tables (`FS_EKF_THRESH`,
-      `FS_GCS_ENABLE`, `FS_SHORT_ACTN`, `FS_OPTIONS`, Rover, `RCx_OPTION` 17, 29
-      and 41) do not match ArduPilot's own.
 - [ ] **P2** A STATUSTEXT of exactly 50, 100, ... characters, or one with a lost
       part, is dropped (`status.rs`, `chunks_time_out`).
 - [ ] **P2** ArduPilot 4.5 and later: the item total of MISSION_CURRENT is one too low.

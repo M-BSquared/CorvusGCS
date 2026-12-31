@@ -88,7 +88,7 @@ fn ardupilot_pages_and_names_match() {
         let got = ap::build(&values_of(&row[0]), row[1].as_i64().unwrap(), row[2].as_i64().unwrap());
         assert_page(
             &without_surftrak(got),
-            &without_surftrak(corrected(&row[3], "copter")),
+            &without_surftrak(row[3].clone()),
             &format!("ardupilot case {i}: {}", row[0]),
         );
     }

@@ -66,16 +66,14 @@ pub fn assert_page(got: &Value, want: &Value, what: &str) {
 
 /// A frozen page with the answers the Python had wrong put right. Each entry
 /// contradicts the firmware's own source and is held to the official parameter
-/// references by `firmware_versions.rs`; the fixture itself stays as it was.
+/// references by `firmware_versions.rs`; the fixture itself stays as it was. The
+/// ArduPilot failsafe and switch tables are right in the fixtures themselves: they
+/// were corrected there on 2026-12-31, from ArduPilot's source.
 ///
 /// - `COM_QC_ACT` started at 0, one off: PX4 counts from -1, so Return landed.
 /// - `GF_SOURCE` had its two sources the wrong way round.
-/// - `FS_OPTIONS` named bits ArduCopter does not have.
-/// - `FS_SHORT_ACTN` 3 is Disabled, not a return.
 /// - `BATTx_FS_VOLTSRC` started with a Disabled that does not exist.
-/// - `FS_EKF_THRESH` is a variance of 0.6 to 1.0 and was a picker of 0 to 3.
 /// - `RTL_CLIMB_MIN` is in metres on a plane, `RTL_SPEED` in m/s on a rover.
-/// - `RCx_OPTION` 17 is Autotune, and 41 has done nothing since 4.2.
 pub fn corrected(page: &Value, vehicle: &str) -> Value {
     let mut page = page.clone();
     correct(&mut page, vehicle);
@@ -104,54 +102,14 @@ fn correct(node: &mut Value, vehicle: &str) {
         m["options"] = choice(&[(-1, "Warning only"), (0, "Return"), (1, "Land"), (2, "Hold")]);
     } else if name == "GF_SOURCE" {
         m["options"] = choice(&[(0, "Global position"), (1, "GPS")]);
-    } else if name == "FS_SHORT_ACTN" {
-        m["options"] = choice(&[
-            (0, "Circle, unless in Auto, Guided or Loiter"),
-            (1, "Circle"),
-            (2, "Glide in FBWA without throttle"),
-            (3, "Disabled"),
-            (4, "Fly on in FBWB"),
-        ]);
     } else if name.ends_with("_FS_VOLTSRC") {
         m["options"] = choice(&[(0, "Raw voltage"), (1, "Voltage compensated for current draw")]);
-    } else if name == "FS_OPTIONS" {
-        let bits = [
-            "Continue the mission if RC is lost",
-            "Continue the mission if the GCS link is lost",
-            "Continue in Guided if RC is lost",
-            "Continue a landing on any failsafe",
-            "Continue in pilot controlled modes if the GCS link is lost",
-            "Release the gripper",
-        ];
-        m["bits"] = bits
-            .iter()
-            .enumerate()
-            .map(|(i, l)| json!({"bit": i, "label": l}))
-            .collect();
-    } else if name == "FS_EKF_THRESH" {
-        m.remove("options");
-        m.insert("kind".into(), json!("number"));
-        m.insert("step".into(), json!(0.1));
-        m.insert("min".into(), json!(0));
-        m.insert("max".into(), json!(1));
-        m.insert("hint".into(), json!("0.6 is strict, 0.8 the default, 1.0 relaxed."));
     } else if name == "RTL_CLIMB_MIN" && vehicle == "plane" {
         m.insert("unit".into(), json!("m"));
         m.insert("step".into(), json!(1));
     } else if name == "RTL_SPEED" && vehicle == "rover" {
         m.insert("unit".into(), json!("m/s"));
         m.insert("step".into(), json!(1));
-    } else if name.starts_with("RC") && name.ends_with("_OPTION") {
-        for option in m["options"].as_array_mut().unwrap() {
-            let label = match option["value"].as_i64() {
-                Some(17) => "Autotune",
-                Some(29) => "Landing gear",
-                Some(41) => "Arm / disarm (does nothing since 4.2)",
-                Some(153) => "Arm / disarm",
-                _ => continue,
-            };
-            option["label"] = json!(label);
-        }
     }
 }
 

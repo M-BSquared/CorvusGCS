@@ -106,7 +106,7 @@
   },
   {
    "value": 2,
-   "label": "Continue the mission in Auto, otherwise RTL"
+   "label": "RTL, in Auto too (since 4.0)"
   },
   {
    "value": 3,
@@ -127,6 +127,58 @@
   {
    "value": 7,
    "label": "Brake, or land"
+  }
+ ],
+ "COPTER_GCS_FAILSAFE_OPTIONS": [
+  {
+   "value": 0,
+   "label": "Disabled"
+  },
+  {
+   "value": 1,
+   "label": "Always RTL"
+  },
+  {
+   "value": 2,
+   "label": "RTL, in Auto too (since 4.0)"
+  },
+  {
+   "value": 3,
+   "label": "SmartRTL, or RTL"
+  },
+  {
+   "value": 4,
+   "label": "SmartRTL, or land"
+  },
+  {
+   "value": 5,
+   "label": "Always land"
+  },
+  {
+   "value": 6,
+   "label": "Auto landing sequence, or RTL"
+  },
+  {
+   "value": 7,
+   "label": "Brake, or land"
+  }
+ ],
+ "PLANE_GCS_FAILSAFE_OPTIONS": [
+  {
+   "value": 0,
+   "label": "Disabled"
+  },
+  {
+   "value": 1,
+   "label": "No heartbeat"
+  },
+  {
+   "value": 2,
+   "label": "No heartbeat, or the radio reports a one way link"
+  },
+  {
+   "value": 3,
+   "label": "No heartbeat, in Auto only"
   }
  ],
  "PLANE_SHORT_FAILSAFE_OPTIONS": [

@@ -1262,11 +1262,24 @@ fn failsafe_section(values: &Values, vehicle: &str) -> Option<Value> {
             .unit("PWM")
             .step(1)
             .hint("A throttle channel below this counts as a lost receiver."),
-        enum_("FS_GCS_ENABLE", "Ground station link loss", values, &copter),
+        // The same actions as for a lost receiver under other numbers.
+        enum_(
+            "FS_GCS_ENABLE",
+            "Ground station link loss",
+            values,
+            &table_options("COPTER_GCS_FAILSAFE_OPTIONS"),
+        ),
         number("FS_GCS_TIMEOUT", "Link-loss timeout", values)
             .unit("s")
             .step(0.5)
             .min(0),
+        enum_(
+            "FS_GCS_ENABL",
+            "Ground station link loss",
+            values,
+            &table_options("PLANE_GCS_FAILSAFE_OPTIONS"),
+        )
+        .hint("Runs the long failsafe action after the long failsafe timeout. On the ground it can start the motor of an electric plane that needs no arming."),
         enum_("THR_FAILSAFE", "Throttle failsafe", values, &on_off),
         number("THR_FS_VALUE", "Throttle failsafe threshold", values)
             .unit("PWM")

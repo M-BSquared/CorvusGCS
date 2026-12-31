@@ -318,6 +318,36 @@ fn failsafe_codes_mean_what_the_firmware_does() {
         let page = ardupilot_safety::build(&Values::from([(name.to_string(), 0.0)]), &[], vehicle);
         labels(page, vehicle, name)
     };
+    // `defines.h`: 3, 4 and 5 are other actions for the ground station than for the receiver.
+    assert_eq!(
+        safety_of("FS_THR_ENABLE", "copter")[1..6],
+        [
+            "1 Always RTL",
+            "2 RTL, in Auto too (since 4.0)",
+            "3 Always land",
+            "4 SmartRTL, or RTL",
+            "5 SmartRTL, or land"
+        ]
+    );
+    assert_eq!(
+        safety_of("FS_GCS_ENABLE", "copter")[1..6],
+        [
+            "1 Always RTL",
+            "2 RTL, in Auto too (since 4.0)",
+            "3 SmartRTL, or RTL",
+            "4 SmartRTL, or land",
+            "5 Always land"
+        ]
+    );
+    assert_eq!(
+        safety_of("FS_GCS_ENABL", "plane"),
+        [
+            "0 Disabled",
+            "1 No heartbeat",
+            "2 No heartbeat, or the radio reports a one way link",
+            "3 No heartbeat, in Auto only"
+        ]
+    );
     assert!(safety_of("FS_SHORT_ACTN", "plane").contains(&"3 Disabled".to_string()));
     assert!(safety_of("FS_OPTIONS", "copter").contains(&"5 Release the gripper".to_string()));
     assert_eq!(safety_of("FS_OPTIONS", "rover").len(), 1);
