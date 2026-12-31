@@ -19,7 +19,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
@@ -54,6 +54,10 @@ pub const SURFACE_FRACTION: f64 = 0.0007;
 pub const CLASSIFY_MAX_RES_M: f64 = 5.0;
 pub const CLASSIFY_PAIRS: usize = 300_000;
 pub const CLASSIFY_MIN_PAIRS: usize = 2_000;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The free default elevation around a model: heights in metres for the 256 by
 /// 256 pixels of a tile, or None.
@@ -249,7 +253,8 @@ impl Level {
         // write a new file under a fresh name), and the map is dropped before a
         // model's files are deleted.
         let map = unsafe { Mmap::map(&file) }.map_err(|e| DemImportError(e.to_string()))?;
-        if map.len() < 4 * width * height {
+        let need = width.checked_mul(height).and_then(|n| n.checked_mul(4));
+        if need.is_none_or(|n| n == 0 || map.len() < n) {
             return Err(DemImportError(
                 "a stored elevation grid is shorter than its size".into(),
             ));
@@ -298,6 +303,7 @@ impl LoadedGrid {
         for level in meta
             .get("levels")
             .and_then(Value::as_array)
+            .filter(|l| !l.is_empty())
             .ok_or_else(|| DemImportError("model.json lacks levels".into()))?
         {
             let file = level.get("file").and_then(Value::as_str).unwrap_or("");
@@ -531,7 +537,7 @@ impl CustomDemStore {
                 summarise(&mut meta);
                 let _ = save(&self.root, &meta);
             }
-            self.inner.lock().unwrap().models.insert(
+            lock(&self.inner).models.insert(
                 name,
                 Model {
                     meta,
@@ -556,19 +562,12 @@ impl CustomDemStore {
     }
 
     pub fn has(&self, model_id: &str) -> bool {
-        self.inner.lock().unwrap().models.contains_key(model_id)
+        lock(&self.inner).models.contains_key(model_id)
     }
 
     /// Every model, newest first, as the settings page shows it.
     pub fn list_models(&self) -> Vec<Value> {
-        let mut metas: Vec<Value> = self
-            .inner
-            .lock()
-            .unwrap()
-            .models
-            .values()
-            .map(|m| m.meta.clone())
-            .collect();
+        let mut metas: Vec<Value> = lock(&self.inner).models.values().map(|m| m.meta.clone()).collect();
         metas.sort_by(|a, b| {
             let (x, y) = (
                 a["created_at"].as_str().unwrap_or(""),
@@ -650,7 +649,7 @@ impl CustomDemStore {
             return Err(DemImportError("the elevation store is shut down".into()));
         }
         {
-            let inner = self.inner.lock().unwrap();
+            let inner = lock(&self.inner);
             if let Some(id) = model_id {
                 match inner.models.get(id) {
                     None => return Err(DemImportError("that elevation model no longer exists".into())),
@@ -768,7 +767,7 @@ impl CustomDemStore {
             }
         };
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if creating {
             let stem_name = splitext_stem(basename(filename));
             let meta = json!({
@@ -789,7 +788,7 @@ impl CustomDemStore {
             return Err(DemImportError("that elevation model no longer exists".into()));
         };
         model.meta["grids"].as_array_mut().unwrap().push(grid_meta);
-        model.grids.lock().unwrap().push(loaded);
+        lock(&model.grids).push(loaded);
         summarise(&mut model.meta);
         let meta = model.meta.clone();
         inner.forget(&model_id);
@@ -804,7 +803,7 @@ impl CustomDemStore {
 
     /// Give `model_id` a new name. The name that stands, or None if unknown.
     pub fn rename(&self, model_id: &str, name: &str) -> Option<String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         let model = inner.models.get_mut(model_id)?;
         let current = model.meta["name"].as_str().unwrap_or("").to_string();
         let cleaned = clean_name(name, &current);
@@ -817,14 +816,14 @@ impl CustomDemStore {
     /// Delete `model_id` and its files. False when there is no such model.
     pub fn remove(&self, model_id: &str) -> bool {
         let model = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock(&self.inner);
             let Some(model) = inner.models.shift_remove(model_id) else {
                 return false;
             };
             inner.forget(model_id);
             model
         };
-        model.grids.lock().unwrap().clear();
+        lock(&model.grids).clear();
         let _ = std::fs::remove_dir_all(self.root.join(model_id));
         true
     }
@@ -833,21 +832,21 @@ impl CustomDemStore {
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let models: Vec<Model> = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock(&self.inner);
             inner.rendered.clear();
             inner.provisional.clear();
             let drained: Vec<Model> = inner.models.drain(..).map(|(_, m)| m).collect();
             drained
         };
         for m in models {
-            m.grids.lock().unwrap().clear();
+            lock(&m.grids).clear();
         }
     }
 
     /// Does tile (`z`, `x`, `y`) overlap the model at all?
     pub fn covers(&self, model_id: &str, z: i64, x: i64, y: i64) -> bool {
         let b = {
-            let inner = self.inner.lock().unwrap();
+            let inner = lock(&self.inner);
             let Some(m) = inner.models.get(model_id) else {
                 return false;
             };
@@ -866,7 +865,7 @@ impl CustomDemStore {
     pub fn tile(&self, model_id: &str, z: i64, x: i64, y: i64, base: Option<BaseFn<'_>>) -> Option<(Vec<u8>, bool)> {
         let key: Key = (model_id.to_string(), z, x, y);
         let grids = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock(&self.inner);
             if !inner.models.contains_key(model_id) {
                 return None;
             }
@@ -884,7 +883,7 @@ impl CustomDemStore {
             }
         }
         let (values, filled) = {
-            let guard = grids.lock().unwrap();
+            let guard = lock(&grids);
             if guard.is_empty() || guard[0].levels.is_empty() {
                 return None;
             }
@@ -895,7 +894,7 @@ impl CustomDemStore {
         };
         let blob = encode_heights(TILE_SIZE, &values, ENCODING)?;
         let complete = base_values.is_some() || filled;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if inner.models.contains_key(model_id) {
             if complete {
                 inner.rendered.put(key, Arc::new(blob.clone()));
@@ -907,7 +906,7 @@ impl CustomDemStore {
     }
 
     fn provisional_hit(&self, key: &Key) -> Option<Vec<u8>> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         let (blob, made) = inner.provisional.get(key)?;
         if made.elapsed() > Duration::from_secs_f64(PROVISIONAL_TTL_S) {
             inner.provisional.retain(|k| k != key);

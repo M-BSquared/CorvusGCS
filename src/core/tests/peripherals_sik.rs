@@ -598,3 +598,14 @@ fn the_status_lists_every_port_with_its_kind_and_the_links_own() {
     *host.conn.lock().unwrap() = "serial:/dev/cu.usbserial-1:57600".into();
     assert_eq!(service(&w, &host).status()["transport"], "unknown");
 }
+
+#[test]
+fn a_session_that_panics_does_not_leave_the_service_busy() {
+    let host = Arc::new(Host::default());
+    let svc = SikService::new(host, Arc::new(|_, _| panic!("the port broke")), quick());
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = svc.load("/dev/ttyUSB0", None, true);
+    }));
+    assert!(ran.is_err());
+    assert_eq!(svc.status()["busy"], false);
+}

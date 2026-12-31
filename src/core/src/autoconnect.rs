@@ -114,6 +114,8 @@ struct SessionInner {
 /// Auto connect state that lives for one process and is never persisted.
 pub struct SessionState {
     inner: Mutex<SessionInner>,
+    /// Held while the main link is dialled or closed ([`SessionState::hold_dial`]).
+    dial: Mutex<()>,
 }
 
 impl Default for SessionState {
@@ -141,7 +143,19 @@ impl SessionState {
                 reason: String::new(),
                 winner: String::new(),
             }),
+            dial: Mutex::new(()),
         }
+    }
+
+    /// One at a time: the watcher from its last look at the session to the end
+    /// of the dial, the operator's connect or disconnect from the mark on.
+    pub fn hold_dial(&self) -> MutexGuard<'_, ()> {
+        lock(&self.dial)
+    }
+
+    /// Sets the manual mark alone and returns what it was, for a connect that is refused.
+    pub fn mark_manual(&self, manual: bool) -> bool {
+        std::mem::replace(&mut lock(&self.inner).manual_override, manual)
     }
 
     /// Refreshes the toggles from a coerced `autoconnect` config block.
@@ -670,6 +684,14 @@ impl AutoConnectWatcher {
             return "noop: invalid".into();
         }
         let reason = if *kind == "usb" { REASON_USB } else { REASON_SIK };
+        // The operator may have chosen or closed the link since this pass began.
+        let _dial = self.session.hold_dial();
+        if self.session.manual_override() {
+            return "noop: manual-override".into();
+        }
+        if !self.bridge.is_running() {
+            return "noop: bridge-stopped".into();
+        }
         self.session.set_last_dial_key(Some(conn.clone()));
         if self.bridge.switch_connection(&conn).is_err() {
             return "dial-failed".into();
@@ -690,6 +712,14 @@ impl AutoConnectWatcher {
         }
         if self.bridge.validate_connection(&conn).is_err() {
             return "noop: invalid".into();
+        }
+        // The link that moved may have been closed or replaced since this pass began.
+        let _dial = self.session.hold_dial();
+        if !self.bridge.is_running() {
+            return "noop: bridge-stopped".into();
+        }
+        if self.bridge.connection_string() != link {
+            return "noop: link-changed".into();
         }
         self.session.set_last_dial_key(Some(conn.clone()));
         if self.bridge.switch_connection(&conn).is_err() {

@@ -7,10 +7,11 @@
 /// its kin.
 pub fn check(text: &str) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
-    let mut s = Scan { c: &chars };
+    let mut s = Scan { c: &chars, depth: 0 };
     let start = s.ws(0);
     let end = match s.value(start) {
         Ok(end) => end,
+        Err((TOO_DEEP, _)) => return None,
         Err((msg, at)) => return Some(s.message(msg, at)),
     };
     let end = s.ws(end);
@@ -22,8 +23,14 @@ pub fn check(text: &str) -> Option<String> {
 
 type Fail = (&'static str, usize);
 
+/// serde_json refuses this nesting itself, in its own words, so a document
+/// that reaches it is left to serde_json instead of the stack.
+const MAX_DEPTH: usize = 128;
+const TOO_DEEP: &str = "too deep";
+
 struct Scan<'a> {
     c: &'a [char],
+    depth: usize,
 }
 
 impl Scan<'_> {
@@ -56,8 +63,17 @@ impl Scan<'_> {
         match self.at(i) {
             None => Err(("Expecting value", i)),
             Some('"') => self.string(i + 1),
-            Some('{') => self.object(i + 1),
-            Some('[') => self.array(i + 1),
+            Some('{' | '[') if self.depth >= MAX_DEPTH => Err((TOO_DEEP, i)),
+            Some(open @ ('{' | '[')) => {
+                self.depth += 1;
+                let end = if open == '{' {
+                    self.object(i + 1)
+                } else {
+                    self.array(i + 1)
+                };
+                self.depth -= 1;
+                end
+            }
             Some('n') if self.starts(i, "null") => Ok(i + 4),
             Some('t') if self.starts(i, "true") => Ok(i + 4),
             Some('f') if self.starts(i, "false") => Ok(i + 5),
@@ -208,5 +224,25 @@ mod tests {
             "Invalid \\escape: line 1 column 8 (char 7)"
         );
         assert!(check("{\"a\": [1, 2.5e3, -0, NaN, \"\\u00e4\", null, true]}").is_none());
+    }
+
+    #[test]
+    fn nesting_past_serde_jsons_limit_is_left_to_serde_json() {
+        for depth in [1, 126, 127, 128, 129, 100_000] {
+            for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+                let text = format!("{}1{}", open.repeat(depth), close.repeat(depth));
+                assert_eq!(check(&text), None, "{depth} of {open}");
+                let read = serde_json::from_str::<serde_json::Value>(&text);
+                assert_eq!(read.is_ok(), depth < 128, "{depth} of {open}");
+            }
+        }
+        let shallow = format!("{}x{}", "[".repeat(127), "]".repeat(127));
+        assert!(check(&shallow).is_some_and(|m| m.starts_with("Expecting value")));
+        let deep = format!("{{\"image\": {}", "[".repeat(100_000));
+        let refused = crate::firmware::image::parse_firmware_image(deep.as_bytes()).unwrap_err();
+        assert!(
+            refused.starts_with("invalid firmware JSON: recursion limit exceeded"),
+            "{refused}"
+        );
     }
 }

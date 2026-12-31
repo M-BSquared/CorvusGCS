@@ -312,7 +312,8 @@ pub struct StreamQueue {
 impl StreamQueue {
     fn put(&self, item: Option<Value>) {
         let mut q = lock(&self.items);
-        if q.len() < STREAM_QUEUE {
+        // The end always fits, or a slow reader would never hear of it.
+        if item.is_none() || q.len() < STREAM_QUEUE {
             q.push_back(item);
             self.wake.notify_all();
         }
@@ -774,13 +775,7 @@ impl McpService {
                 .as_ref()
                 .filter(|c| c.who == who)
                 .map(|c| c.kind);
-            let tool = flying.and_then(|k| {
-                tools::find(if k == "manual" {
-                    "manual_control"
-                } else {
-                    "set_velocity"
-                })
-            });
+            let tool = flying.and_then(control_tool);
             if tool.is_some_and(|t| McpService::tool_level_of(settings, t, who) == "off") {
                 self.end_control_of(who, "direct control switched off");
             }
@@ -1984,20 +1979,37 @@ impl McpService {
         if let Some(v) = &vehicle {
             frame_body.insert("vehicle".into(), v.clone().into());
         }
-        {
+        let closing = {
             let mut st = lock(&self.state);
-            st.control = Some(Control {
-                kind,
-                who,
-                vehicle,
-                path,
-                body: frame_body,
-                until: self.now() + seconds,
-            });
+            if !st.stopping {
+                st.control = Some(Control {
+                    kind,
+                    who,
+                    vehicle: vehicle.clone(),
+                    path,
+                    body: frame_body,
+                    until: self.now() + seconds,
+                });
+            }
+            st.stopping
+        };
+        if closing {
+            self.hold(vehicle.as_deref(), "Corvus GCS is closing");
+            return Err(ToolError("Corvus GCS is closing.".into()));
+        }
+        // Stop may have been pressed during the first frame, when there was no
+        // control to end yet. It takes the permission away before it looks.
+        let settings = self.settings();
+        if !McpService::admitted(&settings, who)
+            || control_tool(kind).is_some_and(|t| McpService::tool_level_of(&settings, t, who) == "off")
+        {
+            self.end_control_of(who, "stopped by the operator");
+            return Err(ToolError("The operator stopped the AI client.".into()));
         }
         {
             let mut thread = lock(&self.control_thread);
-            if thread.as_ref().is_none_or(JoinHandle::is_finished) {
+            // Asked with the slot locked: `shutdown` joins what is in it after it has said so.
+            if thread.as_ref().is_none_or(JoinHandle::is_finished) && !lock(&self.state).stopping {
                 if let Some(me) = self.me.upgrade() {
                     *thread = std::thread::Builder::new()
                         .name("corvus-mcp-control".into())
@@ -2162,6 +2174,15 @@ pub enum UpdateError {
     Save(std::io::Error),
 }
 
+/// The tool that begins direct control of this kind.
+fn control_tool(kind: &str) -> Option<&'static Tool> {
+    tools::find(if kind == "manual" {
+        "manual_control"
+    } else {
+        "set_velocity"
+    })
+}
+
 fn live_windows(st: &mut State, now: f64) -> &IndexMap<String, Window> {
     st.windows.retain(|_, w| now - w.seen <= WINDOW_TTL_S);
     &st.windows
@@ -2294,5 +2315,22 @@ mod tests {
             whole.ends_with(&"x".repeat(200)),
             "a whole shell command is always shown"
         );
+    }
+
+    #[test]
+    fn a_full_stream_still_hears_that_it_is_over() {
+        let q = StreamQueue {
+            items: Mutex::default(),
+            wake: Condvar::new(),
+        };
+        for i in 0..STREAM_QUEUE + 5 {
+            q.put(Some(json!(i)));
+        }
+        q.put(None);
+        for i in 0..STREAM_QUEUE {
+            assert_eq!(q.next(Duration::ZERO), Some(Some(json!(i))));
+        }
+        assert_eq!(q.next(Duration::ZERO), Some(None));
+        assert_eq!(q.next(Duration::ZERO), None);
     }
 }

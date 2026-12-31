@@ -1199,6 +1199,8 @@ impl Fleet {
     }
 
     fn switch_link(&self, link_id: &str) {
+        // Held over both steps: of two choices at once, the one that stands is told last.
+        let hook = lock(&self.switch_hook);
         let link = {
             let mut st = lock(&self.state);
             if st.active == link_id {
@@ -1210,7 +1212,7 @@ impl Fleet {
             st.active = link_id.to_string();
             link
         };
-        if let Some(hook) = lock(&self.switch_hook).as_ref() {
+        if let Some(hook) = hook.as_ref() {
             hook(&link);
         }
     }

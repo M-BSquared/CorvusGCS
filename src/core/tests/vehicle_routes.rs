@@ -343,3 +343,43 @@ fn autostart_honours_autoconnect_switch() {
     core_custom.stop();
     let _ = std::fs::remove_dir_all(&dir_custom);
 }
+
+#[test]
+fn a_link_chosen_or_closed_by_hand_is_marked_so_before_anything_is_torn_down() {
+    let dir = std::env::temp_dir().join(format!("corvus-manual-first-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (path, body) in [
+        ("/api/mavlink/disconnect", json!({})),
+        (
+            "/api/mavlink/connect",
+            json!({"connection": format!("udp:127.0.0.1:{}", free_port())}),
+        ),
+    ] {
+        let core = CoreBuilder::new(CoreOptions::in_dir(&dir))
+            .module(VehicleModule::new())
+            .build()
+            .unwrap();
+        core.start().unwrap();
+        let svc = core.service::<VehicleService>().expect("the vehicle service");
+        svc.active().bridge.set_connection("udp:127.0.0.1:0").unwrap();
+        svc.active().bridge.start();
+        wait_for("the link to open", Duration::from_secs(5), || {
+            core.store().get("link_status").is_some_and(|v| v == "connecting")
+        });
+        let first: Arc<Mutex<Option<bool>>> = Arc::default();
+        let (seen, session) = (Arc::clone(&first), Arc::clone(&svc.session));
+        core.store().add_listener(Arc::new(move |snapshot| {
+            if snapshot["link_status"] == "disconnected" {
+                seen.lock().unwrap().get_or_insert(session.manual_override());
+            }
+        }));
+        let (status, answer) = core.internal_call("POST", path, body.as_object().cloned());
+        assert_eq!((status, &answer["ok"]), (200, &json!(true)), "{answer}");
+        assert_eq!(*first.lock().unwrap(), Some(true), "{path}");
+        let (_, auto) = core.internal_call("GET", "/api/mavlink/auto", None);
+        assert_eq!(auto["auto"]["reason"], "manual");
+        core.stop();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

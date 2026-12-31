@@ -225,3 +225,51 @@ fn rolling_a_tlog_never_leaves_a_moment_without_one() {
     session.stop_tlog(host.as_ref());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_disk_that_takes_nothing_does_not_hold_the_stop() {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::Duration;
+
+    let dir = std::env::temp_dir().join(format!("corvus-tlog-stuck-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("stuck.tlog");
+    // A pipe nobody reads: a write into it waits once it is full.
+    let made = std::process::Command::new("mkfifo").arg(&path).status().unwrap();
+    assert!(made.success());
+    let mut pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .unwrap();
+    let writer = corvus_core::tlog::TlogWriter::new(&path, |_| {}).unwrap();
+    for _ in 0..1000 {
+        writer.write_frame(&[0x55; 280]);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let (done, stopped) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        writer.stop();
+        drop(writer);
+        let _ = done.send(());
+    });
+    let in_time = stopped.recv_timeout(Duration::from_secs(4)).is_ok();
+    // Lets the writer finish: the pipe is drained until it has nothing more to say.
+    let (mut buf, mut quiet, mut total) = ([0u8; 65536], 0, 0);
+    while quiet < 20 {
+        match pipe.read(&mut buf) {
+            Ok(n) => (quiet, total) = (0, total + n),
+            Err(_) => {
+                quiet += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(in_time, "stop waited for the disk");
+    assert!(total > 280_000, "what was queued is still written: {total}");
+}

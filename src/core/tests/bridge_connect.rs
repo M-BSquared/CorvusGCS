@@ -231,3 +231,27 @@ fn what_a_camera_says_of_itself_is_not_the_aircraft() {
     drop(vehicle);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_disconnect_ends_the_dialling_and_nothing_is_said_on_the_link_after_it() {
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (bridge, _store, dir) = station("late", &format!("tcp:127.0.0.1:{port}"));
+    bridge.start();
+    std::thread::sleep(Duration::from_millis(300));
+    // The far end comes up between two tries, while the operator disconnects.
+    let far = Worker::new(move |stop| {
+        std::thread::sleep(Duration::from_millis(100));
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        while !stop.load(Ordering::SeqCst) {
+            assert!(listener.accept().is_err(), "dialled after the disconnect");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let began = Instant::now();
+    bridge.stop();
+    assert!(began.elapsed() < Duration::from_millis(500), "{:?}", began.elapsed());
+    std::thread::sleep(Duration::from_millis(1000));
+    drop(far);
+    let _ = std::fs::remove_dir_all(&dir);
+}

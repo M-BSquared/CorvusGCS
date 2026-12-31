@@ -406,25 +406,28 @@ impl Bridge {
     pub fn start(&self) {
         let sh = &self.shared;
         let _life = sh.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        sh.stop_event.store(false, Ordering::SeqCst);
-        let mut threads = sh.threads.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = threads.cycle.as_ref() {
-            if !t.is_finished() {
-                if sh.running.load(Ordering::SeqCst) {
-                    // A healthy thread is already running; do not spawn a second.
-                    return;
-                }
-                // stop() was just called but the old thread has not died yet.
-                join_bounded(threads.cycle.take(), Duration::from_secs(1));
+        let old = {
+            let mut threads = sh.threads.lock().unwrap_or_else(|e| e.into_inner());
+            if threads.cycle.as_ref().is_some_and(|t| !t.is_finished()) && sh.running.load(Ordering::SeqCst) {
+                // A healthy thread is already running; do not spawn a second.
+                return;
             }
-        }
-        sh.running.store(true, Ordering::SeqCst);
+            threads.cycle.take()
+        };
+        // stop() was just called but the old thread has not died yet. Joined
+        // without the lock, which that thread may be waiting for.
+        join_bounded(old, Duration::from_secs(1));
+        // Counted up before the flags allow work again, so a cycle that was
+        // given up never takes itself for the new one.
         let generation = sh.run_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        sh.stop_event.store(false, Ordering::SeqCst);
+        sh.running.store(true, Ordering::SeqCst);
         let me = Arc::clone(sh);
-        threads.cycle = std::thread::Builder::new()
+        let cycle = std::thread::Builder::new()
             .name("mavlink".into())
             .spawn(move || me.run(generation))
             .ok();
+        sh.threads.lock().unwrap_or_else(|e| e.into_inner()).cycle = cycle;
     }
 
     /// Stops everything and joins every thread, bounded. Idempotent.
@@ -448,11 +451,14 @@ impl Bridge {
             sh.generation.fetch_add(1, Ordering::SeqCst);
         }
         self.join_workers();
-        let mut threads = sh.threads.lock().unwrap_or_else(|e| e.into_inner());
-        join_bounded(threads.version_retry.take(), Duration::from_secs(2));
-        join_bounded(threads.intervals.take(), Duration::from_secs(2));
-        join_bounded(threads.cycle.take(), Duration::from_secs(3));
-        join_bounded(threads.heartbeat.take(), Duration::from_secs(2));
+        // Joined without the lock: the cycle needs it on its way out.
+        let threads = std::mem::take(&mut *sh.threads.lock().unwrap_or_else(|e| e.into_inner()));
+        join_bounded(threads.version_retry, Duration::from_secs(2));
+        join_bounded(threads.intervals, Duration::from_secs(2));
+        join_bounded(threads.cycle, Duration::from_secs(3));
+        join_bounded(threads.heartbeat, Duration::from_secs(2));
+        // Again: the cycle may have heard its vehicle between the first time and its end.
+        sh.store.set_disconnected();
     }
 
     pub fn is_connected(&self) -> bool {
@@ -737,6 +743,33 @@ impl Shared {
         generation != self.run_generation.load(Ordering::SeqCst)
     }
 
+    /// Whether `stop` has begun. Asked with a worker's slot locked, so `stop`
+    /// joins every worker that is started.
+    fn ending(&self) -> bool {
+        self.stopping() || !self.running.load(Ordering::SeqCst)
+    }
+
+    /// Whether the cycle `generation` has to end. The generation is read last:
+    /// `start` counts it up before it sets `running`.
+    fn is_over(&self, generation: u64) -> bool {
+        self.ending() || self.superseded(generation)
+    }
+
+    /// Makes `opened` the link's connection, or closes it when the cycle that
+    /// opened it is over. Decided under the lock `stop` takes the connection
+    /// with, so it either finds this one or was seen here.
+    fn adopt(&self, opened: Connection, generation: u64) -> Result<Arc<Connection>, String> {
+        let mut conn = self.conn.write().unwrap_or_else(|e| e.into_inner());
+        if self.is_over(generation) {
+            drop(conn);
+            opened.close();
+            return Err("superseded by a restart".into());
+        }
+        let opened = Arc::new(opened);
+        *conn = Some(Arc::clone(&opened));
+        Ok(opened)
+    }
+
     /// Sleep that returns early when the stop event is set.
     fn interruptible_sleep(&self, seconds: f64) {
         let mut slept = 0.0;
@@ -903,7 +936,25 @@ impl Shared {
         } else {
             crate::serial_ports::connection_base(&conn_str).to_string()
         };
-        let opened = match open(&device, &opts) {
+        // The tries of a TCP link are made here, where the wait between them ends on stop.
+        let mut tries = if device.starts_with("tcp:") {
+            std::mem::replace(&mut opts.retries, 1)
+        } else {
+            1
+        };
+        let opened = loop {
+            tries -= 1;
+            match open(&device, &opts) {
+                Err(corvus_link::plain::connection::ConnectError::Io(_)) if tries > 0 => {
+                    self.interruptible_sleep(opts.reconnect_delay);
+                    if self.is_over(generation) {
+                        return Err("superseded by a restart".into());
+                    }
+                }
+                other => break other,
+            }
+        };
+        let opened = match opened {
             Ok(c) => c,
             Err(e) => {
                 let message = if self.is_serial() {
@@ -922,12 +973,7 @@ impl Shared {
         };
         // Opening can block long enough for stop() to give up on this thread
         // and a new start() to begin. Then this connection is nobody's.
-        if self.superseded(generation) {
-            opened.close();
-            return Err("superseded by a restart".into());
-        }
-        let opened = Arc::new(opened);
-        *self.conn.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&opened));
+        let opened = self.adopt(opened, generation)?;
         self.generation.fetch_add(1, Ordering::SeqCst);
         // The transmit mirror is armed per connection: a reconnect must not
         // silently stop it. Before the first heartbeat, so that one is
@@ -1009,6 +1055,10 @@ impl Shared {
                 dialect.label()
             ),
         );
+        // A cycle stop() gave up on says nothing about the link any more.
+        if self.is_over(generation) {
+            return Err("superseded by a restart".into());
+        }
         self.store.update([
             ("connected", json!(true)),
             ("vehicle_type", json!(crate::protocol::receive::mav_type_name(mav_type))),
@@ -1181,7 +1231,7 @@ impl Shared {
 
     fn start_gcs_heartbeat(self: &Arc<Self>) {
         let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
-        if threads.heartbeat.as_ref().is_some_and(|t| !t.is_finished()) {
+        if self.ending() || threads.heartbeat.as_ref().is_some_and(|t| !t.is_finished()) {
             return;
         }
         let me = Arc::clone(self);
@@ -1281,7 +1331,7 @@ impl Shared {
     /// running: sent from connect, every COMMAND_ACK timed out.
     fn schedule_message_intervals(self: &Arc<Self>) {
         let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
-        if threads.intervals.as_ref().is_some_and(|t| !t.is_finished()) {
+        if self.ending() || threads.intervals.as_ref().is_some_and(|t| !t.is_finished()) {
             return;
         }
         let me = Arc::clone(self);
@@ -1302,11 +1352,8 @@ impl Shared {
     /// One delayed AUTOPILOT_VERSION retry if the first got no reply: PX4
     /// v1.18 SITL answers the capabilities command with UNSUPPORTED.
     fn schedule_version_retry_thread(self: &Arc<Self>) {
-        if !self.running.load(Ordering::SeqCst) {
-            return;
-        }
         let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
-        if threads.version_retry.as_ref().is_some_and(|t| !t.is_finished()) {
+        if self.ending() || threads.version_retry.as_ref().is_some_and(|t| !t.is_finished()) {
             return;
         }
         let me = Arc::clone(self);
@@ -1365,7 +1412,7 @@ fn signing_key_from_file() -> Result<Option<Vec<u8>>, String> {
     let trimmed: Vec<u8> = data.trim_ascii().to_vec();
     let key = if data.len() == 32 {
         data
-    } else if trimmed.len() == 64 {
+    } else if trimmed.len() == 64 && trimmed.is_ascii() {
         let text = std::str::from_utf8(&trimmed)
             .map_err(|_| "MAVLink signing key must be 32 raw bytes or 64 hex characters")?;
         (0..32)
@@ -2210,11 +2257,8 @@ impl ParamHost for Shared {
     }
     fn start_watchdog(&self) {
         let Some(me) = self.me.upgrade() else { return };
-        if !self.running.load(Ordering::SeqCst) {
-            return;
-        }
         let mut slot = self.engines.watchdog.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_some_and(|t| !t.is_finished()) {
+        if self.ending() || slot.as_ref().is_some_and(|t| !t.is_finished()) {
             return;
         }
         let engine = Arc::clone(&self.engines.params);
@@ -3077,24 +3121,12 @@ impl Bridge {
     fn join_workers(&self) {
         self.shared.engines.params.abort();
         self.shared.engines.metadata.stop();
-        join_bounded(
-            self.shared
-                .engines
-                .upload
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take(),
-            Duration::from_secs(2),
-        );
-        join_bounded(
-            self.shared
-                .engines
-                .watchdog
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take(),
-            Duration::from_secs(2),
-        );
+        // Each taken in a statement of its own, so the lock is not held while it is joined.
+        let engines = &self.shared.engines;
+        let upload = engines.upload.lock().unwrap_or_else(|e| e.into_inner()).take();
+        join_bounded(upload, Duration::from_secs(2));
+        let watchdog = engines.watchdog.lock().unwrap_or_else(|e| e.into_inner()).take();
+        join_bounded(watchdog, Duration::from_secs(2));
     }
 }
 
@@ -3224,5 +3256,78 @@ mod tests {
             let d = reconnect_delay(3, jitter_unit());
             assert!((1.5..=2.5).contains(&d), "{d}");
         }
+    }
+
+    #[test]
+    fn stop_joins_a_cycle_that_is_about_to_start_its_workers_and_none_starts_after() {
+        let bridge = Bridge::new(
+            Arc::new(VehicleStateStore::new()),
+            BridgeConfig::new("udp:127.0.0.1:1", std::env::temp_dir()),
+        );
+        let sh = Arc::clone(&bridge.shared);
+        sh.running.store(true, Ordering::SeqCst);
+        let ended = Arc::new(AtomicBool::new(false));
+        let (me, end) = (Arc::clone(&sh), Arc::clone(&ended));
+        let cycle = std::thread::spawn(move || {
+            while !me.stopping() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            me.start_gcs_heartbeat();
+            me.schedule_message_intervals();
+            end.store(true, Ordering::SeqCst);
+        });
+        sh.threads.lock().unwrap().cycle = Some(cycle);
+        let began = std::time::Instant::now();
+        bridge.stop();
+        assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+        assert!(ended.load(Ordering::SeqCst), "the cycle was joined, not given up");
+        let threads = sh.threads.lock().unwrap();
+        assert!(threads.heartbeat.is_none() && threads.intervals.is_none());
+    }
+
+    #[test]
+    fn a_vehicle_heard_while_the_link_is_closed_does_not_stay_connected() {
+        let bridge = Bridge::new(
+            Arc::new(VehicleStateStore::new()),
+            BridgeConfig::new("udp:127.0.0.1:1", std::env::temp_dir()),
+        );
+        let sh = Arc::clone(&bridge.shared);
+        sh.running.store(true, Ordering::SeqCst);
+        let me = Arc::clone(&sh);
+        let cycle = std::thread::spawn(move || {
+            while !me.stopping() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            me.store
+                .update([("connected", json!(true)), ("link_status", json!("connected"))]);
+        });
+        sh.threads.lock().unwrap().cycle = Some(cycle);
+        bridge.stop();
+        assert_eq!(sh.store.get("connected"), Some(json!(false)));
+        assert_eq!(sh.store.get("link_status"), Some(json!("disconnected")));
+    }
+
+    #[test]
+    fn a_connection_that_opens_after_a_stop_or_a_restart_is_closed_and_not_kept() {
+        let bridge = Bridge::new(
+            Arc::new(VehicleStateStore::new()),
+            BridgeConfig::new("udp:127.0.0.1:1", std::env::temp_dir()),
+        );
+        let sh = &bridge.shared;
+        let late = || open("udpin:127.0.0.1:0", &Options::default()).unwrap();
+        sh.running.store(true, Ordering::SeqCst);
+        let first = sh.adopt(late(), 0).expect("a running cycle keeps its connection");
+        assert!(sh.conn().is_some());
+        bridge.stop();
+        assert!(first.is_closed() && sh.conn().is_none());
+        assert!(sh.adopt(late(), 0).is_err() && sh.conn().is_none(), "after a stop");
+        sh.run_generation.store(1, Ordering::SeqCst);
+        sh.stop_event.store(false, Ordering::SeqCst);
+        sh.running.store(true, Ordering::SeqCst);
+        assert!(sh.adopt(late(), 0).is_err() && sh.conn().is_none(), "after a restart");
+        assert!(sh.adopt(late(), 1).is_ok());
+        bridge.stop();
     }
 }

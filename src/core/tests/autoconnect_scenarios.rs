@@ -258,3 +258,103 @@ fn the_watcher_decides_like_python() {
         failures.join("\n\n")
     );
 }
+
+/// A watcher whose port list runs `during` first: what the operator does while a pass looks at the ports.
+fn interrupted(
+    state: &Arc<Mutex<State>>,
+    session: &Arc<SessionState>,
+    during: impl Fn() + Send + Sync + 'static,
+) -> AutoConnectWatcher {
+    let (rows_state, busy_state) = (Arc::clone(state), Arc::clone(state));
+    AutoConnectWatcher::new(
+        Arc::new(Fake(Arc::clone(state))),
+        Arc::new(Fake(Arc::clone(state))),
+        Arc::clone(session),
+        Arc::new(move || {
+            during();
+            rows_state.lock().unwrap().rows.clone()
+        }),
+        Arc::new(move || busy_state.lock().unwrap().busy.clone()),
+        WatcherConfig::default(),
+    )
+}
+
+fn board(device: &str) -> PortRow {
+    PortRow {
+        device: device.into(),
+        description: "PX4 FMU v6X".into(),
+        hwid: "USB VID:PID=26AC:0032 SER=0001".into(),
+    }
+}
+
+fn idle_state(conn: &str, device: &str) -> Arc<Mutex<State>> {
+    Arc::new(Mutex::new(State {
+        rows: vec![board(device)],
+        snapshot: [("link_status".to_string(), json!("reconnecting"))]
+            .into_iter()
+            .collect(),
+        stale: true,
+        running: true,
+        conn: conn.into(),
+        busy: Vec::new(),
+        fails: false,
+        log: Vec::new(),
+    }))
+}
+
+fn dials(state: &Arc<Mutex<State>>) -> usize {
+    state.lock().unwrap().log.iter().filter(|e| e[0] == "switch").count()
+}
+
+#[test]
+fn a_pass_that_has_begun_does_not_undo_what_the_operator_did_meanwhile() {
+    let udp = "udp:0.0.0.0:14550";
+    let device = "/dev/ttyACM97";
+    let state = idle_state(udp, device);
+    let session = Arc::new(SessionState::new());
+    assert_eq!(
+        interrupted(&state, &session, || {}).tick(),
+        "dialled: usb-direct",
+        "undisturbed it dials"
+    );
+
+    let state = idle_state(udp, device);
+    let session = Arc::new(SessionState::new());
+    let chosen = Arc::clone(&session);
+    let watcher = interrupted(&state, &session, move || chosen.note_manual_connect());
+    watcher.tick();
+    assert_eq!(dials(&state), 0, "the operator chose a link");
+
+    let state = idle_state(udp, device);
+    let session = Arc::new(SessionState::new());
+    let closed = Arc::clone(&state);
+    let watcher = interrupted(&state, &session, move || closed.lock().unwrap().running = false);
+    watcher.tick();
+    assert_eq!(dials(&state), 0, "the operator closed the link");
+}
+
+#[test]
+fn a_moved_port_is_followed_under_a_manual_choice_but_not_once_the_link_is_closed_or_another() {
+    let link = "serial:/dev/ttyACM97:57600";
+    for (what, want) in [("nothing", 1), ("closed", 0), ("another", 0)] {
+        let state = idle_state(link, "/dev/ttyACM97");
+        let session = Arc::new(SessionState::new());
+        session.note_manual_connect();
+        let (acts, moved) = (Arc::clone(&state), std::sync::atomic::AtomicBool::new(false));
+        let watcher = interrupted(&state, &session, move || {
+            if moved.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let mut s = acts.lock().unwrap();
+                match what {
+                    "closed" => s.running = false,
+                    "another" => s.conn = "udp:0.0.0.0:14550".into(),
+                    _ => {}
+                }
+            }
+        });
+        watcher.tick();
+        assert_eq!(dials(&state), 0);
+        state.lock().unwrap().rows = vec![board("/dev/ttyACM98")];
+        watcher.tick();
+        assert_eq!(dials(&state), want, "{what}");
+    }
+}

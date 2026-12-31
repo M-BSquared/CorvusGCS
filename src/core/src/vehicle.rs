@@ -613,11 +613,17 @@ fn api_fleet_vehicle_remove(core: &Core, req: &Request) -> Response {
     } else {
         "\u{0}"
     };
+    let main = key.starts_with("main:");
+    let _dial = main.then(|| svc.session.hold_dial());
+    let before = main.then(|| svc.session.mark_manual(true));
     let (error, status) = svc.fleet.remove_vehicle(key, confirm);
     if !error.is_empty() {
+        if let Some(before) = before {
+            svc.session.mark_manual(before);
+        }
         return Response::not_ok(status, &error);
     }
-    if key.starts_with("main:") {
+    if main {
         note_manual_link(&svc, "");
     }
     Response::json(json!({"ok": true, "fleet": svc.fleet.snapshot()}))
@@ -1039,7 +1045,13 @@ fn api_mavlink_connect(core: &Core, req: &Request) -> Response {
     if !in_use.is_empty() {
         return Response::not_ok(409, &format!("{conn} is already open as {in_use}"));
     }
+    // Marked before the link is touched, so the watcher does not dial over it.
+    let _dial = (!extra_link).then(|| svc.session.hold_dial());
+    let before = (!extra_link).then(|| svc.session.mark_manual(true));
     if let Err(why) = svc.active().bridge.switch_connection(&conn) {
+        if let Some(before) = before {
+            svc.session.mark_manual(before);
+        }
         return Response::not_ok(400, &why);
     }
     if extra_link {
@@ -1054,8 +1066,13 @@ fn api_mavlink_disconnect(core: &Core, _req: &Request) -> Response {
     let Some(svc) = service(core) else {
         return Response::not_ok(503, "mavlink not ready");
     };
+    let main = svc.fleet.active_is_main();
+    let _dial = main.then(|| svc.session.hold_dial());
+    if main {
+        svc.session.mark_manual(true);
+    }
     svc.active().bridge.stop();
-    if svc.fleet.active_is_main() {
+    if main {
         note_manual_link(&svc, "");
     }
     Response::json(json!({"ok": true}))

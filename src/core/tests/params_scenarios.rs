@@ -463,3 +463,69 @@ fn floats_read_as_python_prints_them() {
     assert_eq!(float_text(f64::NAN), "nan");
     assert_eq!(float_text(f64::NEG_INFINITY), "-inf");
 }
+
+/// A vehicle that echoes the old value and, a moment later, the new one.
+struct Twice(Arc<Fake>, Mutex<Option<std::thread::JoinHandle<()>>>, AtomicUsize);
+
+impl RequestHost for Twice {
+    fn connection_ready(&self) -> bool {
+        true
+    }
+    fn armed(&self) -> bool {
+        false
+    }
+    fn send(&self, _msg: Message) -> Result<bool, String> {
+        let (fake, gap) = (Arc::clone(&self.0), self.2.fetch_add(1, Ordering::SeqCst) % 400);
+        let echo = std::thread::spawn(move || {
+            fake.deliver_raw("GAIN", 1.0, 9, 0, 1, 1.0f32.to_bits());
+            for _ in 0..gap {
+                std::hint::spin_loop();
+            }
+            fake.deliver_raw("GAIN", 2.0, 9, 0, 1, 2.0f32.to_bits());
+        });
+        *self.1.lock().unwrap() = Some(echo);
+        Ok(true)
+    }
+    fn target(&self) -> (u8, u8) {
+        (1, 1)
+    }
+    fn set_error(&self, _text: &str) {}
+    fn last_error(&self) -> String {
+        String::new()
+    }
+    fn console(&self, _source: &str, _text: &str, _level: &str) {}
+}
+
+impl ParamHost for Twice {
+    fn now(&self) -> f64 {
+        0.0
+    }
+    fn sleep(&self, _seconds: f64) {}
+    fn interruptible_sleep(&self, _seconds: f64) {}
+    fn running(&self) -> bool {
+        true
+    }
+    fn stopping(&self) -> bool {
+        false
+    }
+    fn encoding(&self) -> String {
+        "bytewise".into()
+    }
+    fn slow_link(&self) -> bool {
+        false
+    }
+    fn notify(&self, _status: &Status) {}
+    fn start_watchdog(&self) {}
+}
+
+#[test]
+fn an_echo_right_behind_another_is_never_lost() {
+    let fake = Fake::new(&json!({"vehicle": {"params": []}}));
+    let engine = Arc::clone(&fake.engine);
+    let host = Twice(Arc::clone(&fake), Mutex::default(), AtomicUsize::new(0));
+    for round in 0..3000 {
+        fake.deliver_raw("GAIN", 1.0, 9, 0, 1, 1.0f32.to_bits());
+        assert!(engine.set_param(&host, "GAIN", 2.0), "round {round}");
+        host.1.lock().unwrap().take().unwrap().join().unwrap();
+    }
+}

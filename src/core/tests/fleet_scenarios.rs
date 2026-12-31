@@ -444,3 +444,37 @@ fn the_vehicle_list_answers_like_python() {
         failures.join("\n\n")
     );
 }
+
+#[test]
+fn two_vehicles_chosen_at_once_end_with_one_answer() {
+    let w = world();
+    assert_eq!(w.fleet.add_link("udp:127.0.0.1:14551").0.as_deref(), Some("link-2"));
+    assert_eq!(w.fleet.add_link("udp:127.0.0.1:14552").0.as_deref(), Some("link-3"));
+    for link in ["link-2", "link-3"] {
+        w.bridge(link).tracker.bind(1, 1);
+        w.observe(
+            link,
+            &json!({"name": "HEARTBEAT", "vh": true, "system": 1, "component": 1,
+                    "fields": {"type": 2, "autopilot": 12, "base_mode": 81, "custom_mode": 0,
+                               "system_status": 4, "mavlink_version": 3}}),
+        );
+    }
+    // While the hook tells of one choice, the next one has to wait.
+    let (inside, entered) = std::sync::mpsc::channel();
+    let fleet = Arc::downgrade(&w.fleet);
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let told = Arc::clone(&seen);
+    w.fleet.set_switch_hook(Box::new(move |link| {
+        let _ = inside.send(());
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let active = fleet.upgrade().unwrap().active_link().id.clone();
+        told.lock().unwrap().push((link.id.clone(), active));
+    }));
+    let first = Arc::clone(&w.fleet);
+    let first = std::thread::spawn(move || first.select("link-2:1"));
+    entered.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(w.fleet.select("link-3:1"), "");
+    assert_eq!(first.join().unwrap(), "");
+    let both = |id: &str| (id.to_string(), id.to_string());
+    assert_eq!(*seen.lock().unwrap(), [both("link-2"), both("link-3")]);
+}

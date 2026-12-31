@@ -199,6 +199,9 @@ impl FlightEngine {
     pub fn wait_for_armed_state(&self, host: &dyn FlightHost, armed: bool, timeout: f64) -> bool {
         let deadline = host.now() + timeout;
         while host.now() < deadline {
+            if host.stopping() {
+                return false;
+            }
             let snap = host.snapshot();
             if snap.connected && snap.armed == armed {
                 return true;

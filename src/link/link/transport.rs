@@ -314,7 +314,6 @@ impl Udp {
         };
         let mut resolved = lock(&self.resolved_host);
         let target = if resolved.as_deref() != Some(host.as_str()) {
-            *resolved = Some(host.clone());
             let addr = resolve_v4(&host, port)?;
             *lock(&self.destination) = Some((addr.ip().to_string(), port));
             *resolved = Some(addr.ip().to_string());
@@ -1562,5 +1561,21 @@ mod tests {
             matches!(write_frame(Narrow(7), None, &frame), Some(TcpEvent::Disconnect)),
             "a cut frame would spoil the next one"
         );
+    }
+
+    #[test]
+    fn a_name_that_did_not_resolve_is_not_taken_for_resolved() {
+        let udp = Udp::open("no\0host", 9, false, false, 0.0).unwrap();
+        for _ in 0..2 {
+            assert!(udp.try_write(b"x").is_err());
+            assert_eq!(
+                *lock(&udp.resolved_host),
+                None,
+                "the next send tries again and keeps the answer"
+            );
+        }
+        *lock(&udp.destination) = Some(("localhost".into(), 9));
+        let _ = udp.try_write(b"x");
+        assert_eq!(udp.destination(), Some(("127.0.0.1".into(), 9)));
     }
 }

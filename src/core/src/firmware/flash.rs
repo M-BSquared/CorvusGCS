@@ -333,10 +333,17 @@ impl FlashService {
                 return false;
             };
             let (image, board_id) = (parsed.image, parsed.board_id);
-            g.worker = std::thread::Builder::new()
+            let worker = std::thread::Builder::new()
                 .name("firmware-flash".into())
-                .spawn(move || me.run(&conn, &image, board_id, &bootloader))
-                .ok();
+                .spawn(move || me.run(&conn, &image, board_id, &bootloader));
+            match worker {
+                Ok(worker) => g.worker = Some(worker),
+                Err(_) => {
+                    drop(g);
+                    self.set("failed", 0, "flash failed unexpectedly");
+                    return self.refuse("flash failed unexpectedly");
+                }
+            }
         }
         self.notify(&entry("flashing", 0, preparing));
         true
@@ -379,10 +386,17 @@ impl FlashService {
             let Some(me) = self.me.upgrade() else {
                 return false;
             };
-            g.worker = std::thread::Builder::new()
+            let worker = std::thread::Builder::new()
                 .name("firmware-download".into())
-                .spawn(move || me.run_release(&conn, &found, &bootloader))
-                .ok();
+                .spawn(move || me.run_release(&conn, &found, &bootloader));
+            match worker {
+                Ok(worker) => g.worker = Some(worker),
+                Err(_) => {
+                    drop(g);
+                    self.set("failed", 0, "firmware download failed unexpectedly");
+                    return self.refuse("firmware download failed unexpectedly");
+                }
+            }
         }
         self.notify(&entry("downloading", 0, &message));
         true
@@ -394,7 +408,7 @@ impl FlashService {
             return;
         };
         let name = super::util::py_str(Some(found.get("name").unwrap_or(&json!(""))));
-        let fetched = (|| -> Result<Fetched, DownloadError> {
+        let fetch = || -> Result<Fetched, DownloadError> {
             let cached = catalog.is_cached(found);
             if cached {
                 self.set("downloading", 100, &format!("Using cached {name}"));
@@ -418,7 +432,9 @@ impl FlashService {
                 return Ok(None);
             }
             Ok(Some((parsed.image, parsed.board_id)))
-        })();
+        };
+        let fetched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fetch))
+            .unwrap_or_else(|_| Err(DownloadError::Crash("panic".into())));
         let (image, board_id) = match fetched {
             Ok(Some(pair)) => pair,
             Ok(None) => return,

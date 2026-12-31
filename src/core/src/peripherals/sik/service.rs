@@ -208,7 +208,7 @@ impl SikSession {
             if !config::parse_version(&self.command("ATI", None)?).is_empty() {
                 return Ok(true);
             }
-            lock(&self.log).push(format!("sik: +++ attempt {attempt} got {reply:?}"));
+            note(&self.log, format!("sik: +++ attempt {attempt} got {reply:?}"));
         }
         Ok(false)
     }
@@ -216,7 +216,7 @@ impl SikSession {
     /// `ATO`: hands the port back to the telemetry stream; best effort.
     fn leave_command_mode(&self) {
         if let Err(e) = self.command("ATO", Some(0.4)) {
-            lock(&self.log).push(format!("sik: ATO failed: {e:?}"));
+            note(&self.log, format!("sik: ATO failed: {e:?}"));
         }
     }
 
@@ -279,6 +279,26 @@ impl SikSession {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Lines the log keeps; the oldest go first.
+const MAX_LOG_LINES: usize = 1000;
+
+fn note(log: &Mutex<Vec<String>>, line: String) {
+    let mut log = lock(log);
+    if log.len() >= MAX_LOG_LINES {
+        log.remove(0);
+    }
+    log.push(line);
+}
+
+/// Clears the busy flag however the session ends, a panic included.
+struct Release<'a>(&'a AtomicBool);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Do two port names refer to the same device? Case insensitive for Windows
@@ -434,9 +454,8 @@ impl SikService {
         if self.busy.swap(true, Ordering::SeqCst) {
             return Err(sik(BUSY_MESSAGE));
         }
-        let result = self.run_locked(device, baud, body);
-        self.busy.store(false, Ordering::SeqCst);
-        result
+        let _release = Release(&self.busy);
+        self.run_locked(device, baud, body)
     }
 
     /// Opens `device` and escapes into command mode, finding the baud if
@@ -498,7 +517,10 @@ impl SikService {
         let owns_link = same_device(device, &link_device) && self.host.link_running();
         let restore = if owns_link { conn } else { String::new() };
         if owns_link {
-            lock(&self.log).push(format!("sik: stopping the MAVLink bridge to configure {device}"));
+            note(
+                &self.log,
+                format!("sik: stopping the MAVLink bridge to configure {device}"),
+            );
             self.host.stop_link();
         }
         let mut opened: Option<(Arc<dyn SikPort>, SikSession)> = None;
@@ -524,8 +546,8 @@ impl SikService {
             return;
         }
         match self.host.restart_link(conn) {
-            Ok(()) => lock(&self.log).push(format!("sik: MAVLink bridge restarted on {conn}")),
-            Err(e) => lock(&self.log).push(format!("sik: restarting the MAVLink bridge failed: {e}")),
+            Ok(()) => note(&self.log, format!("sik: MAVLink bridge restarted on {conn}")),
+            Err(e) => note(&self.log, format!("sik: restarting the MAVLink bridge failed: {e}")),
         }
     }
 
@@ -655,5 +677,21 @@ impl SikService {
     /// Stops restarting the bridge; a session in flight finishes its close.
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_keeps_the_newest_lines() {
+        let log = Mutex::default();
+        for i in 0..MAX_LOG_LINES + 5 {
+            note(&log, i.to_string());
+        }
+        let log = lock(&log);
+        assert_eq!(log.len(), MAX_LOG_LINES);
+        assert_eq!((log[0].as_str(), log[MAX_LOG_LINES - 1].as_str()), ("5", "1004"));
     }
 }

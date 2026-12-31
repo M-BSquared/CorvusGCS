@@ -194,12 +194,9 @@ impl Pending {
         true
     }
 
-    fn result(&self) -> Option<i64> {
-        self.lock().1
-    }
-
-    fn clear(&self) {
-        *self.lock() = (false, None);
+    /// The result, cleared in the same step so the next one is not lost.
+    fn take(&self) -> Option<i64> {
+        std::mem::take(&mut *self.lock()).1
     }
 }
 
@@ -889,7 +886,8 @@ impl ParamEngine {
                 if !pending.wait(remaining) {
                     break;
                 }
-                if pending.result() == Some(-2) {
+                // Before the cache is read: an echo after that wakes the next wait.
+                if pending.take() == Some(-2) {
                     host.set_error("not connected");
                     return Err(());
                 }
@@ -901,7 +899,6 @@ impl ParamEngine {
                         break;
                     }
                 }
-                pending.clear();
             }
             if confirmed || answered {
                 break;

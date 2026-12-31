@@ -813,3 +813,69 @@ fn a_tool_can_be_set_apart_from_its_permission() {
         assert!(r.svc.update_settings(wrong.as_object().unwrap()).is_err(), "{wrong}");
     }
 }
+
+/// Direct control during whose first frame `during` happens: its answer, and what was sent.
+fn control_while(during: impl Fn(&McpService) + Send + Sync + 'static) -> (Value, Vec<String>, Value) {
+    let tmp = Tmp::new("mcp-control");
+    let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+    let me: Arc<Mutex<Option<std::sync::Weak<McpService>>>> = Arc::default();
+    let (seen, own) = (Arc::clone(&sent), Arc::clone(&me));
+    let dispatch: Dispatch = Arc::new(move |_, path, _| {
+        let first = {
+            let mut s = seen.lock().unwrap();
+            s.push(path.to_string());
+            s.len() == 1
+        };
+        if first {
+            let svc = own.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade);
+            during(&svc.unwrap());
+        }
+        (200, json!({"ok": true}))
+    });
+    let raw = Arc::new(Mutex::new(Some(
+        json!({"enabled": true, "permissions": {"control": true}, "confirm": {"control": false}}),
+    )));
+    let (r1, r2) = (Arc::clone(&raw), raw);
+    let load: LoadSettings = Arc::new(move || r1.lock().unwrap().clone());
+    let save: SaveSettings = Arc::new(move |block: Option<Map<String, Value>>| {
+        *r2.lock().unwrap() = block.map(Value::Object);
+        Ok(())
+    });
+    let timing = Timing {
+        confirm: Duration::from_secs(10),
+        plugin_call: Duration::from_millis(30),
+    };
+    let clock: Clock = Arc::new(|| 100.0);
+    let svc = McpService::new(dispatch, load, save, tmp.0.join("mcp-token"), clock, timing);
+    *me.lock().unwrap() = Some(Arc::downgrade(&svc));
+    let out = svc.call_tool("manual_control", &Map::new(), None).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let control = svc.status()["control"].clone();
+    let sent = sent.lock().unwrap().clone();
+    svc.shutdown();
+    (out, sent, control)
+}
+
+#[test]
+fn a_stop_during_the_first_frame_of_direct_control_is_not_lost() {
+    let (out, sent, control) = control_while(|svc| {
+        svc.stop().unwrap();
+    });
+    assert_eq!(out["isError"], true, "{out}");
+    assert_eq!(control, Value::Null);
+    assert_eq!(sent, ["/api/mavlink/manual", "/api/mavlink/hold"]);
+    let off = json!({"enabled": false});
+    let (out, sent, control) = control_while(move |svc| {
+        svc.update_settings(off.as_object().unwrap()).unwrap();
+    });
+    assert_eq!((&out["isError"], &control), (&json!(true), &Value::Null));
+    assert_eq!(sent, ["/api/mavlink/manual", "/api/mavlink/hold"]);
+}
+
+#[test]
+fn direct_control_that_begins_while_corvus_closes_holds_and_starts_no_thread() {
+    let (out, sent, control) = control_while(McpService::shutdown);
+    assert_eq!(out["isError"], true, "{out}");
+    assert_eq!(control, Value::Null);
+    assert_eq!(sent, ["/api/mavlink/manual", "/api/mavlink/hold"]);
+}

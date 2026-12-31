@@ -638,6 +638,7 @@ impl ImageSource for Catalog {
         match self.fail.as_str() {
             "value" => return Err(DownloadError::Value("bad release file".into())),
             "crash" => return Err(DownloadError::Crash("network on fire".into())),
+            "panic" => panic!("the catalogue broke"),
             "cancel" => cancel.set(),
             "arm" => self.world.armed.store(true, Ordering::SeqCst),
             "unplug" => self.world.connected.store(true, Ordering::SeqCst),
@@ -806,4 +807,38 @@ fn the_service_does_what_python_does() {
         got["writes"] = fake.summary();
         same(name, want, &got);
     }
+}
+
+#[test]
+fn a_download_that_panics_does_not_leave_the_service_busy() {
+    let world = Arc::new(World {
+        connected: AtomicBool::new(true),
+        armed: AtomicBool::new(false),
+    });
+    let host = Arc::new(Mavlink {
+        world: Arc::clone(&world),
+        usb: true,
+        reboot: true,
+        conn: "serial:/dev/ttyACM0:115200".into(),
+        device: "/dev/ttyACM0".into(),
+        rows: Vec::new(),
+        raises: String::new(),
+        events: Mutex::default(),
+    });
+    let catalog = Arc::new(Catalog {
+        world,
+        known: true,
+        cached: false,
+        fail: "panic".into(),
+        image: Vec::new(),
+        calls: Mutex::default(),
+    });
+    let fake = Bootloader::new(Options::from(&json!({})), None);
+    let svc = FlashService::new(host, Some(catalog), Env::new(&fake, false, true, 0));
+    assert!(svc.start_release("v1.16.0", "fmu-v6x"));
+    assert!(wait_for(|| !svc.is_busy()));
+    let status = svc.status();
+    assert_eq!(status["state"], "failed");
+    assert_eq!(status["message"], "firmware download failed unexpectedly");
+    svc.shutdown();
 }

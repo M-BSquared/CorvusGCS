@@ -94,6 +94,10 @@ impl Task {
             *lock(&d.0) = true;
             d.1.notify_all();
         });
+        // No thread will say it ended; without this the stream waits for ever.
+        if handle.is_err() {
+            *lock(&done.0) = true;
+        }
         Task {
             handle: Mutex::new(handle.ok()),
             done,
